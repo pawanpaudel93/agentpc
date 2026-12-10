@@ -1,6 +1,6 @@
 //! Guest-side scripts for checkpoint_vm's flush, for create_vm(from_checkpoint)'s job-record
-//! cleanup, for copying folders to and from macOS, and for what every start sets in the guest
-//! (clock, time zone, FEX). No `crate::` dependencies, so tests/guest.rs runs them for real (bash, and pwsh when
+//! cleanup, for copying folders to and from macOS, for the viewer's paste, and for what every
+//! start sets in the guest (clock, time zone, FEX). No `crate::` dependencies, so tests/guest.rs runs them for real (bash, and pwsh when
 //! this machine has it). The Windows ones are raw PowerShell 5.1: `ops::windows_command` wraps
 //! them for the guest's SSH shell.
 
@@ -193,3 +193,67 @@ if ($w) {{ '{ZONE_NAME}' + $w }}
     }
     s + "exit 0"
 }
+
+/// What the Linux paste script prints when the image has no xclip.
+pub const NO_XCLIP: &str = "AGENTPC_NO_XCLIP";
+
+/// Bash, run with the desktop session's environment (`DISPLAY` and the rest): put the text on
+/// stdin on both X selections for the viewer's paste: CLIPBOARD (what Ctrl+V and menus paste)
+/// and PRIMARY (what terminals paste on Shift+Insert, the key the viewer presses). xclip keeps a
+/// selection: it reads the file, then forks a child that holds it until something else takes
+/// it. Its parent can exit before the child owns the selection, so this waits (up to ~2 s)
+/// until each selection reads back what was sent. The text only ever sits in a 0600 temp file,
+/// removed on exit. Prints NO_XCLIP and exits 3 when the image lacks xclip; exits 1 on any
+/// other failure.
+pub const LINUX_PASTE: &str = r#"umask 077
+command -v xclip >/dev/null 2>&1 || { cat >/dev/null; echo AGENTPC_NO_XCLIP; exit 3; }
+f=$(mktemp "${TMPDIR:-/tmp}/agentpc-paste.XXXXXX") || exit 1
+trap 'rm -f "$f" "$f.got"' EXIT
+cat >"$f" || exit 1
+for sel in clipboard primary; do
+  xclip -selection "$sel" -i "$f" </dev/null >/dev/null 2>&1 || { echo "xclip could not set the $sel selection"; exit 1; }
+done
+for sel in clipboard primary; do
+  i=0
+  until xclip -selection "$sel" -o 2>/dev/null | head -c 4096 >"$f.got" && head -c 4096 "$f" | cmp -s - "$f.got"; do
+    i=$((i + 1))
+    [ "$i" -lt 40 ] || { echo "the $sel selection did not take the text"; exit 1; }
+    sleep 0.05
+  done
+done"#;
+
+/// PowerShell 5.1: the same in a Windows guest. The clipboard belongs to the logged-in
+/// desktop session, which SSH (Session 0) can't reach, so the text goes to a temp file and a
+/// one-off scheduled task in the interactive session runs `Set-Clipboard` (under a headless
+/// console, so no window takes the focus the following paste key needs). The task, the file and
+/// its folder are removed whatever happens. Exits 1 with the reason on failure.
+pub const WINDOWS_PASTE: &str = r#"$d = Join-Path $env:TEMP ('agentpc-paste-' + [guid]::NewGuid().ToString('N'))
+$text = Join-Path $d 'text'; $done = Join-Path $d 'done'; $ps = Join-Path $d 'set.ps1'
+New-Item -ItemType Directory -Force $d | Out-Null
+$err = $null
+try {
+  $ms = New-Object IO.MemoryStream
+  [Console]::OpenStandardInput().CopyTo($ms)
+  [IO.File]::WriteAllBytes($text, $ms.ToArray())
+  $set = "try { Set-Clipboard -Value ([IO.File]::ReadAllText('$text', [Text.Encoding]::UTF8)); `$r = 'ok' } catch { `$r = 'Set-Clipboard failed: ' + `$_ }; [IO.File]::WriteAllText('$done.tmp', `$r); Move-Item '$done.tmp' '$done'"
+  [IO.File]::WriteAllText($ps, $set, (New-Object Text.UTF8Encoding $true))
+  $task = Split-Path $d -Leaf
+  $a = New-ScheduledTaskAction -Execute 'conhost.exe' -Argument "--headless powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$ps`""
+  $p = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive
+  $s = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Minutes 1)
+  Register-ScheduledTask -TaskName $task -Action $a -Principal $p -Settings $s -Force | Out-Null
+  try {
+    Start-ScheduledTask -TaskName $task
+    $until = (Get-Date).AddSeconds(15)
+    while (-not (Test-Path $done) -and (Get-Date) -lt $until) { Start-Sleep -Milliseconds 100 }
+  } finally {
+    Unregister-ScheduledTask -TaskName $task -Confirm:$false -ErrorAction SilentlyContinue
+  }
+  if (-not (Test-Path $done)) { $err = 'the clipboard task did not finish within 15 s' }
+  elseif (($r = [IO.File]::ReadAllText($done)) -ne 'ok') { $err = $r }
+} catch {
+  $err = "$_"
+} finally {
+  Remove-Item -Recurse -Force $d -ErrorAction SilentlyContinue
+}
+if ($err) { $err; exit 1 }"#;

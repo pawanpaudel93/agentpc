@@ -161,7 +161,19 @@ Then ask your agent something like:
 - *"Reset ubuntu-1 and check that my install script works on a clean machine."*
 - *"Open Notepad on windows-1, type a short note and show me a screenshot."*
 
-To watch a VM yourself, open the viewer URL printed by `agentpc info <name>`.
+To watch a VM yourself, open the viewer URL printed by `agentpc info <name>`. To paste text
+from the Mac into the VM, press Cmd+V on the VM's screen in the viewer (or use its Paste
+button): agentpc puts the text on the VM's clipboard and presses Shift+Insert there, which
+pastes in apps and Linux terminals alike. In Chromium browsers (Chrome, Brave, Edge), a
+right-click on the VM's screen also brings along text newly copied on the Mac, so the VM's own
+right-click Paste uses it; the browser asks once to let the viewer see the clipboard. In Safari and
+Firefox, which would ask on every click, the VM's own paste uses Mac text only after a Cmd+V or the
+button. Cmd+A, X, Z, Shift+Z, F and S act as their Ctrl versions in the VM, and Cmd+C copies with
+Ctrl+Insert, which also works in terminals (in a Linux terminal, Cmd+Z suspends the running program
+as Ctrl+Z does, `fg` resumes it, and Cmd+S pauses output until Ctrl+Q). Other Cmd keys reach the VM
+as its Windows/Super key; Cmd+W, T, N, Q and Tab stay with the browser and the Mac. Ubuntu and Arch images need
+`xclip` for this: an image made by an older agentpc gets it with `agentpc image snapshot ubuntu`
+(Ubuntu) or `agentpc image build arch` (Arch).
 
 ## Using it with AI agents
 

@@ -477,6 +477,98 @@ pub fn serve() -> Result<()> {
     Ok(())
 }
 
+/// The page script that adds paste to noVNC (its header says how).
+const PASTE_JS: &str = include_str!("viewer-paste.js");
+const PASTE_JS_PATH: &str = "agentpc-paste.js";
+/// Where that script sends the text: POST, from the viewer page only (see `paste_target`).
+const PASTE_PATH: &str = ".agentpc-paste";
+
+/// noVNC's page, loading the paste script after noVNC's own module (module scripts run in
+/// order, so the script imports the same, already started, noVNC UI).
+fn with_paste_script(html: &str) -> String {
+    html.replacen(
+        "</head>",
+        &format!("<script type=\"module\" src=\"{PASTE_JS_PATH}\"></script>\n</head>"),
+        1,
+    )
+}
+
+/// Equal without an early exit, so timing doesn't reveal how much of a password matched.
+fn same_secret(a: &str, b: &str) -> bool {
+    a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |d, (x, y)| d | (x ^ y)) == 0
+}
+
+/// The VM a paste request may write to: the one whose viewer (WebSocket) port the page names,
+/// with that VM's VNC password. Only the viewer page has it: noVNC reads it from the URL's
+/// fragment, which a browser never sends. Its custom headers also make any other site's
+/// request a CORS preflight, which this server never answers.
+fn paste_target<T>(
+    port: Option<&str>,
+    password: Option<&str>,
+    find: impl FnOnce(u16) -> Option<(T, String)>,
+) -> Option<T> {
+    let (port, password) = (port?.trim().parse().ok()?, password?);
+    let (target, expected) = find(port)?;
+    (!expected.is_empty() && same_secret(password, &expected)).then_some(target)
+}
+
+fn header<'a>(req: &'a tiny_http::Request, name: &str) -> Option<&'a str> {
+    req.headers()
+        .iter()
+        .find(|h| h.field.as_str().as_str().eq_ignore_ascii_case(name))
+        .map(|h| h.value.as_str())
+}
+
+/// Answer a paste request: authorize it, read the text, put it on the VM's clipboard.
+fn paste(mut req: tiny_http::Request) {
+    use std::io::Read;
+    let reply = |req: tiny_http::Request, code: u16, text: String| {
+        let _ = req.respond(
+            tiny_http::Response::from_string(text)
+                .with_status_code(code)
+                .with_header(tiny_http::Header::from_bytes("Cache-Control", "no-store").unwrap()),
+        );
+    };
+    if *req.method() != tiny_http::Method::Post {
+        return reply(req, 405, "POST only".into());
+    }
+    let target = paste_target(
+        header(&req, "X-Agentpc-Port"),
+        header(&req, "X-Agentpc-Password"),
+        |port| {
+            let inst = Instance::list()
+                .ok()?
+                .into_iter()
+                .find(|i| i.ws_port() == port)?;
+            let password = inst.vnc_password()?;
+            Some((inst, password))
+        },
+    );
+    let Some(inst) = target else {
+        return reply(req, 403, "this page may not paste into that VM".into());
+    };
+    let mut body = Vec::new();
+    let limit = crate::ops::PASTE_LIMIT;
+    if req
+        .as_reader()
+        .take(limit as u64 + 1)
+        .read_to_end(&mut body)
+        .is_err()
+    {
+        return reply(req, 400, "could not read the text".into());
+    }
+    if body.len() > limit {
+        return reply(req, 413, format!("a paste is at most {} KiB", limit / 1024));
+    }
+    let Ok(text) = String::from_utf8(body) else {
+        return reply(req, 400, "the text is not UTF-8".into());
+    };
+    match crate::ops::paste(&inst, &text) {
+        Ok(()) => reply(req, 200, "ok".into()),
+        Err(e) => reply(req, 502, format!("{e:#}")),
+    }
+}
+
 fn serve_on(server: &tiny_http::Server, key: &str, root: &Path) {
     for req in server.incoming_requests() {
         let path = req
@@ -491,8 +583,25 @@ fn serve_on(server: &tiny_http::Server, key: &str, root: &Path) {
         } else {
             path
         };
+        if path == PASTE_PATH {
+            // Its own thread: a paste waits on the guest (seconds on Windows), and the page
+            // and other viewers' files must keep loading meanwhile.
+            std::thread::spawn(move || paste(req));
+            continue;
+        }
         let file = root.join(&path);
-        let resp = if path == ".agentpc-viewer" {
+        let resp = if path == PASTE_JS_PATH {
+            tiny_http::Response::from_string(PASTE_JS)
+                .with_header(
+                    tiny_http::Header::from_bytes("Content-Type", "text/javascript").unwrap(),
+                )
+                .boxed()
+        } else if path == "vnc.html" && file.is_file() {
+            let html = std::fs::read_to_string(&file).unwrap_or_default();
+            tiny_http::Response::from_string(with_paste_script(&html))
+                .with_header(tiny_http::Header::from_bytes("Content-Type", "text/html").unwrap())
+                .boxed()
+        } else if path == ".agentpc-viewer" {
             match identity_response(req.url(), key.as_bytes()) {
                 Some(proof) => tiny_http::Response::from_string(proof)
                     .with_header(
@@ -806,5 +915,52 @@ mod tests {
         assert!(out.starts_with(info));
         assert!(out.contains("warning: VM is ready"));
         assert!(!out.contains("private launcher diagnostics"));
+    }
+
+    #[test]
+    fn a_paste_needs_the_named_vms_own_password() {
+        let vms = |port: u16| match port {
+            47201 => Some(("vm1", "pw-one".to_string())),
+            47202 => Some(("vm2", "pw-two".to_string())),
+            47203 => Some(("nopass", String::new())),
+            _ => None,
+        };
+        assert_eq!(
+            paste_target(Some("47201"), Some("pw-one"), vms),
+            Some("vm1")
+        );
+        assert_eq!(
+            paste_target(Some(" 47202 "), Some("pw-two"), vms),
+            Some("vm2")
+        );
+        // Another VM's password, a prefix, a longer one, none, an unknown or bad port.
+        assert_eq!(paste_target(Some("47201"), Some("pw-two"), vms), None);
+        assert_eq!(paste_target(Some("47201"), Some("pw-on"), vms), None);
+        assert_eq!(paste_target(Some("47201"), Some("pw-one!"), vms), None);
+        assert_eq!(paste_target(Some("47201"), None, vms), None);
+        assert_eq!(paste_target(Some("47299"), Some("pw-one"), vms), None);
+        assert_eq!(paste_target(Some("x"), Some("pw-one"), vms), None);
+        assert_eq!(paste_target(None, Some("pw-one"), vms), None);
+        // A VM without a password takes no paste, even with an empty one.
+        assert_eq!(paste_target(Some("47203"), Some(""), vms), None);
+    }
+
+    #[test]
+    fn the_viewer_page_loads_the_paste_script_once_after_novnc() {
+        let page =
+            "<html><head><script type=\"module\">UI.start()</script>\n</head><body></body></html>";
+        let out = with_paste_script(page);
+        let ours = format!("<script type=\"module\" src=\"{PASTE_JS_PATH}\"></script>");
+        assert_eq!(out.matches(&ours).count(), 1);
+        assert!(out.find("UI.start()").unwrap() < out.find(&ours).unwrap());
+        assert!(out.find(&ours).unwrap() < out.find("</head>").unwrap());
+        // The script imports noVNC 1.6.0's own modules by these paths (a noVNC bump must keep them).
+        for module in [
+            "./app/ui.js",
+            "./core/input/keysym.js",
+            "./core/util/browser.js",
+        ] {
+            assert!(PASTE_JS.contains(&format!("from '{module}'")), "{module}");
+        }
     }
 }
