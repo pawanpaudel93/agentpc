@@ -164,10 +164,12 @@ Then ask your agent something like:
 To watch a VM yourself, open the viewer URL printed by `agentpc info <name>`. To paste text
 from the Mac into the VM, press Cmd+V on the VM's screen in the viewer (or use its Paste
 button): agentpc puts the text on the VM's clipboard and presses Shift+Insert there, which
-pastes in apps and Linux terminals alike. In Chromium browsers (Chrome, Brave, Edge), a
-right-click on the VM's screen also brings along text newly copied on the Mac, so the VM's own
-right-click Paste uses it; the browser asks once to let the viewer see the clipboard. In Safari and
-Firefox, which would ask on every click, the VM's own paste uses Mac text only after a Cmd+V or the
+pastes in apps and Linux terminals alike. In Chromium browsers (Chrome, Brave, Edge), a switch in
+the Paste panel (off by default, remembered per browser) makes a right-click on the VM's screen
+also bring along text newly copied on the Mac, so the VM's own right-click Paste uses it; the
+browser asks once to let the viewer see the clipboard. Leave it off if you copy secrets on the Mac
+while untrusted software runs in the VM: every right-click then hands it the Mac clipboard.
+Otherwise, and in Safari and Firefox, the VM's own paste uses Mac text only after a Cmd+V or the
 button. Cmd+A, X, Z, Shift+Z, F and S act as their Ctrl versions in the VM, and Cmd+C copies with
 Ctrl+Insert, which also works in terminals (in a Linux terminal, Cmd+Z suspends the running program
 as Ctrl+Z does, `fg` resumes it, and Cmd+S pauses output until Ctrl+Q). Other Cmd keys reach the VM

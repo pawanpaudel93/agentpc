@@ -15,10 +15,13 @@
 // where Ctrl+C would stop the running program. Other Cmd keys still reach the VM as Windows/
 // Super shortcuts. Cmd+W, T, N, Q and Tab belong to the browser and the Mac and never get here.
 //
-// Right-click on the VM's screen (Chromium browsers, once the page may read the clipboard):
-// the VM's own Paste reads the VM's clipboard, so the right-click is held back while the Mac's
+// Right-click on the VM's screen, only once switched on in the Paste panel (off by default,
+// remembered per browser; Chromium browsers, once the page may read the clipboard): the VM's
+// own Paste reads the VM's clipboard, so the right-click is held back while the Mac's
 // clipboard is read and, if it changed since the page last saw it, sent to the VM. Then the
-// click goes on to noVNC. Firefox and Safari ask on every read, so there it is left alone.
+// click goes on to noVNC. It is opt-in because a right-click meant for something else would
+// still hand the Mac clipboard (say, a password just copied) to whatever runs in the VM.
+// Firefox and Safari ask on every read, so there it is not offered.
 import UI from './app/ui.js';
 import KeyTable from './core/input/keysym.js';
 import { isMac } from './core/util/browser.js';
@@ -42,6 +45,7 @@ style.textContent = `
 #agentpc_paste_panel.open { display: flex; }
 #agentpc_paste_panel textarea { height: 120px; resize: vertical; font: 12px ui-monospace, monospace; }
 #agentpc_paste_panel .row { display: flex; gap: 8px; justify-content: flex-end; }
+#agentpc_paste_panel label { display: flex; gap: 6px; align-items: flex-start; }
 #agentpc_paste_panel button { padding: 4px 12px; border-radius: 4px; cursor: pointer; }
 #agentpc_paste_toast { position: fixed; left: 50%; bottom: 12px; transform: translateX(-50%);
   z-index: 10001; max-width: calc(100vw - 24px); padding: 8px 14px; border-radius: 6px;
@@ -80,7 +84,12 @@ const send = document.createElement('button');
 send.type = 'button';
 send.textContent = 'Paste into VM';
 row.append(cancel, send);
-panel.append(box, row);
+const syncLabel = document.createElement('label');
+syncLabel.hidden = true; // shown where the browser can grant clipboard reads (Chromium)
+const sync = document.createElement('input');
+sync.type = 'checkbox';
+syncLabel.append(sync, 'Also send the Mac clipboard to the VM when I right-click its screen');
+panel.append(box, syncLabel, row);
 
 document.body.append(catcher, toast, panel, button);
 
@@ -269,7 +278,35 @@ catcher.addEventListener('paste', (e) => {
 
 // --- Right-click: bring the Mac clipboard along -------------------------------------------
 const RIGHT_WAIT_MS = 4000; // a slow VM never holds the click longer than this
+const SYNC_KEY = 'agentpc.rightClickSync';
 let clipboardRead = 'off'; // 'off' (not offered), 'prompt' (the browser will ask) or 'granted'
+let rightSync = false; // the user's switch in the Paste panel
+try {
+    rightSync = localStorage.getItem(SYNC_KEY) === 'on';
+} catch {
+    // Storage blocked: the switch starts off and isn't remembered.
+}
+sync.checked = rightSync;
+
+// What the Mac clipboard holds now becomes "already seen", so only a later copy is sent.
+async function readBaseline() {
+    try {
+        macSeen = await navigator.clipboard.readText();
+    } catch {
+        // Not focused, or not allowed: the first right-click then sends what is there.
+    }
+}
+sync.addEventListener('change', () => {
+    rightSync = sync.checked;
+    try {
+        localStorage.setItem(SYNC_KEY, rightSync ? 'on' : 'off');
+    } catch {
+        // Not remembered; it still applies to this page.
+    }
+    if (rightSync) {
+        readBaseline(); // within the click, so the browser asks for permission now if it must
+    }
+});
 
 async function watchClipboardPermission() {
     let status;
@@ -284,12 +321,9 @@ async function watchClipboardPermission() {
     };
     status.addEventListener('change', update);
     update();
-    if (status.state === 'granted') {
-        try {
-            macSeen = await navigator.clipboard.readText();
-        } catch {
-            // The page isn't focused yet; the first right-click then sends what is there.
-        }
+    syncLabel.hidden = false;
+    if (rightSync && status.state === 'granted') {
+        readBaseline();
     }
 }
 if (navigator.clipboard && navigator.clipboard.readText && navigator.permissions) {
@@ -362,7 +396,7 @@ function swallow(e) {
 
 window.addEventListener('mousedown', (e) => {
     // Our own replayed events are untrusted and go straight on to noVNC.
-    if (!e.isTrusted || e.button !== 2 || clipboardRead === 'off' || !onVmCanvas(e)) {
+    if (!e.isTrusted || e.button !== 2 || !rightSync || clipboardRead === 'off' || !onVmCanvas(e)) {
         return;
     }
     if (held) {
