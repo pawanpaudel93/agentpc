@@ -691,19 +691,46 @@ else {{ 'missing' }}"#
 
 /// `ssh` that gives up after `limit`: a wedged guest command would otherwise block forever.
 pub(crate) fn ssh_within(inst: &Instance, remote: &str, limit: Duration) -> Option<Output> {
+    ssh_feeding(inst, remote, None, limit)
+}
+
+/// `ssh_within` that also writes `input` to the remote command's stdin (then closes it).
+fn ssh_feeding(
+    inst: &Instance,
+    remote: &str,
+    input: Option<&[u8]>,
+    limit: Duration,
+) -> Option<Output> {
     let mut ssh = Command::new("ssh");
     ssh.args(ssh_args(inst, remote)).stderr(Stdio::null());
-    run_within(&mut ssh, limit)
+    feed_within(&mut ssh, input, limit)
 }
 
 /// Run `cmd`, killing it at `limit`; None if it didn't finish. For short replies: output is read
 /// only once it has exited, so a guest that never stops talking fills a pipe, not our memory.
 fn run_within(cmd: &mut Command, limit: Duration) -> Option<Output> {
+    feed_within(cmd, None, limit)
+}
+
+fn feed_within(cmd: &mut Command, input: Option<&[u8]>, limit: Duration) -> Option<Output> {
     let mut child = cmd
-        .stdin(Stdio::null())
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .spawn()
         .ok()?;
+    if let (Some(input), Some(mut stdin)) = (input, child.stdin.take()) {
+        // A thread, so a guest that stops reading can't block past `limit`; dropping the
+        // pipe when it's done is the remote command's end of input.
+        let input = input.to_vec();
+        std::thread::spawn(move || {
+            use std::io::Write;
+            let _ = stdin.write_all(&input);
+        });
+    }
     let start = Instant::now();
     loop {
         match child.try_wait() {
@@ -716,6 +743,70 @@ fn run_within(cmd: &mut Command, limit: Duration) -> Option<Output> {
             }
         }
     }
+}
+
+/// Most text one paste puts on a VM's clipboard.
+pub const PASTE_LIMIT: usize = 1 << 20;
+
+/// Put `text` on the VM's desktop clipboard, ready for the viewer's Shift+Insert: both X
+/// selections (xclip) on Linux, `Set-Clipboard` in the logged-in session on Windows
+/// (`guest::*_PASTE`).
+/// The text travels on SSH's stdin and never appears in an error, a log or a command line.
+pub fn paste(inst: &Instance, text: &str) -> Result<()> {
+    if text.is_empty() {
+        bail!("nothing to paste");
+    }
+    if text.len() > PASTE_LIMIT {
+        bail!(
+            "that is {} KiB; a paste is at most {} KiB (upload_file a bigger text)",
+            text.len() / 1024,
+            PASTE_LIMIT / 1024
+        );
+    }
+    if !inst.running() {
+        bail!("{} is not running", inst.name);
+    }
+    let remote = match inst.os {
+        Os::Windows => windows_command(crate::guest::WINDOWS_PASTE),
+        Os::Ubuntu | Os::Arch => {
+            format!("export {LINUX_SESSION_ENV}; {}", crate::guest::LINUX_PASTE)
+        }
+    };
+    let out = ssh_feeding(
+        inst,
+        &remote,
+        Some(text.as_bytes()),
+        Duration::from_secs(30),
+    )
+    .with_context(|| format!("could not reach {} in 30 s", inst.name))?;
+    if out.status.success() {
+        return Ok(());
+    }
+    if out.status.code() == Some(255) {
+        bail!("could not reach {} over SSH", inst.name);
+    }
+    let said = String::from_utf8_lossy(&out.stdout);
+    if said.contains(crate::guest::NO_XCLIP) {
+        let fix = match inst.os {
+            Os::Arch => format!("rebuild the image (agentpc image build {})", inst.image),
+            _ => format!(
+                "update the image (agentpc image snapshot {}; delete its VMs first)",
+                inst.image
+            ),
+        };
+        bail!(
+            "{}'s image has no xclip, which pasting needs: {fix}, then create the VM again",
+            inst.name
+        );
+    }
+    bail!(
+        "pasting into {} failed: {}",
+        inst.name,
+        said.lines()
+            .map(str::trim)
+            .rfind(|l| !l.is_empty())
+            .unwrap_or("no reason given")
+    )
 }
 
 /// Why a Windows VM from an image built by agentpc 0.1.0 (Windows-MCP, no cua-driver) can't be

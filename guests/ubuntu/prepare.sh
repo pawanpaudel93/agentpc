@@ -41,6 +41,11 @@ rm -f /etc/apt/sources.list.d/google-chrome.list /etc/apt/sources.list.d/google-
     /var/lib/apt/lists/dl.google.com_*
 apt-mark hold google-chrome-stable >/dev/null
 
+# The viewer's paste (Cmd+V) puts text on the desktop clipboard with xclip, which holds the
+# X selection; nothing else in the image can.
+command -v xclip >/dev/null 2>&1 ||
+    apt-get -o DPkg::Lock::Timeout=300 install -y -q xclip >/dev/null
+
 # A new profile opens Chrome's Additional Terms of Service dialog, which blocks agents.
 # The "First Run" marker skips first-run UI. (cua-driver's own isolated browsers pass
 # --no-first-run themselves.)

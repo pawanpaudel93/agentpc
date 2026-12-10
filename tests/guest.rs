@@ -75,8 +75,10 @@ fn parses_in_pwsh(script: &str) {
         .unwrap();
     assert!(
         out.status.success(),
-        "{}\n{script}",
-        String::from_utf8_lossy(&out.stdout)
+        "{:?}\n{}\n{}\n{script}",
+        out.status,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
     );
 }
 
@@ -507,4 +509,209 @@ fn a_windows_guest_looks_its_zone_up_only_when_no_guest_has() {
         run(&windows_settle(1, None, None), ok),
         ["clock 1970-01-01T00:00:00"]
     );
+
+/// `script` under bash with `path` as PATH, `tmp` as TMPDIR, `input` on stdin and `env` set.
+fn bash_fed(script: &str, path: &str, tmp: &Path, input: &[u8], env: &[(&str, &Path)]) -> Output {
+    use std::io::Write;
+    use std::process::Stdio;
+    let mut cmd = Command::new("bash");
+    cmd.args(["-c", script])
+        .env("PATH", path)
+        .env("TMPDIR", tmp)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    let mut child = cmd.spawn().unwrap();
+    child.stdin.take().unwrap().write_all(input).unwrap();
+    child.wait_with_output().unwrap()
+}
+
+/// A stand-in xclip, called as `xclip -selection SEL -i FILE` or `xclip -selection SEL -o`:
+/// `-i` keeps FILE's bytes in `$XCLIP_STORE.SEL` (or fails when XCLIP_FAIL is set), `-o` prints
+/// them (or XCLIP_OTHER's, as if another program owned that selection).
+fn fake_xclip(dir: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let bin = dir.join("xclip");
+    std::fs::write(
+        &bin,
+        r#"#!/bin/sh
+[ "$1" = -selection ] || exit 2
+sel=$2
+case "$3" in
+  -o) if [ -n "$XCLIP_OTHER" ]; then cat "$XCLIP_OTHER"; else cat "$XCLIP_STORE.$sel"; fi ;;
+  -i) [ -z "$XCLIP_FAIL" ] || exit 1; cp "$4" "$XCLIP_STORE.$sel" ;;
+  *) exit 2 ;;
+esac
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+fn empty(dir: &Path) -> bool {
+    std::fs::read_dir(dir).unwrap().next().is_none()
+}
+
+#[test]
+fn linux_paste_puts_the_exact_text_on_both_selections_and_leaves_no_file() {
+    let t = tempdir();
+    let (bin, tmp) = (t.0.join("bin"), t.0.join("tmp"));
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::create_dir_all(&tmp).unwrap();
+    fake_xclip(&bin);
+    let store = t.0.join("clipboard");
+    // Long enough to pass the 4 KiB read-back, with multibyte text, quotes and newlines.
+    let text = format!(
+        "héllo «wörld» 🙂 $HOME `x` 'q' \"d\"\n{}\nend\n",
+        "z".repeat(5000)
+    );
+    let out = bash_fed(
+        LINUX_PASTE,
+        &format!("{}:/usr/bin:/bin", bin.display()),
+        &tmp,
+        text.as_bytes(),
+        &[("XCLIP_STORE", &store)],
+    );
+    assert!(out.status.success(), "{out:?}");
+    // Both selections: CLIPBOARD for apps and menus, PRIMARY for terminals' Shift+Insert.
+    for sel in ["clipboard", "primary"] {
+        let kept = std::fs::read(format!("{}.{sel}", store.display())).unwrap();
+        assert_eq!(kept, text.as_bytes(), "{sel}");
+    }
+    assert!(empty(&tmp), "temp files left behind");
+}
+
+#[test]
+fn linux_paste_names_a_missing_xclip_and_fails_when_xclip_does() {
+    let t = tempdir();
+    let (bin, tmp) = (t.0.join("bin"), t.0.join("tmp"));
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::create_dir_all(&tmp).unwrap();
+    let store = t.0.join("clipboard");
+
+    let out = bash_fed(LINUX_PASTE, "/usr/bin:/bin", &tmp, b"secret", &[]);
+    assert_eq!(out.status.code(), Some(3), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stdout).contains(NO_XCLIP));
+    assert!(empty(&tmp));
+
+    fake_xclip(&bin);
+    let path = format!("{}:/usr/bin:/bin", bin.display());
+    let out = bash_fed(
+        LINUX_PASTE,
+        &path,
+        &tmp,
+        b"secret",
+        &[("XCLIP_STORE", &store), ("XCLIP_FAIL", &store)],
+    );
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(empty(&tmp));
+
+    // Another program keeps the clipboard: the paste gives up instead of claiming success.
+    let other = t.0.join("other");
+    std::fs::write(&other, "someone else's").unwrap();
+    let out = bash_fed(
+        LINUX_PASTE,
+        &path,
+        &tmp,
+        b"secret",
+        &[("XCLIP_STORE", &store), ("XCLIP_OTHER", &other)],
+    );
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stdout).contains("did not take"));
+    assert!(empty(&tmp));
+    // Nothing the script printed carries the text.
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("secret"));
+}
+
+/// Task Scheduler and the clipboard exist only on Windows: stand-ins. Starting the task runs
+/// its script here, in this session (where `Set-Clipboard` is the stand-in, never this Mac's
+/// real clipboard). `$global:clipFails` makes Set-Clipboard throw.
+const PASTE_STUBS: &str = r#"$global:clip = $null; $global:registered = @(); $global:unregistered = @()
+function Set-Clipboard { param($Value) if ($global:clipFails) { throw 'clipboard busy' }; $global:clip = $Value }
+function New-ScheduledTaskAction { param($Execute, $Argument) [pscustomobject]@{ Execute = $Execute; Argument = $Argument } }
+function New-ScheduledTaskPrincipal { param($UserId, $LogonType) [pscustomobject]@{ LogonType = $LogonType } }
+function New-ScheduledTaskSettingsSet { param([switch]$AllowStartIfOnBatteries, [switch]$DontStopIfGoingOnBatteries, $ExecutionTimeLimit) 'settings' }
+function Register-ScheduledTask { param($TaskName, $Action, $Principal, $Settings, [switch]$Force) $global:registered += $TaskName; $global:action = $Action; $global:principal = $Principal }
+function Start-ScheduledTask { param($TaskName) if ($global:action.Argument -match '-File "([^"]+)"') { & $Matches[1] } }
+function Unregister-ScheduledTask { param($TaskName, [switch]$Confirm, $ErrorAction) $global:unregistered += $TaskName }"#;
+
+/// WINDOWS_PASTE under pwsh with `input` on stdin and `temp` as TEMP; (status ok, stdout).
+fn pwsh_paste(stubs: &str, temp: &Path, input: &[u8], tail: &str) -> (bool, String) {
+    use std::io::Write;
+    use std::process::Stdio;
+    let (mut cmd, _cache) = pwsh_command();
+    let mut child = cmd
+        .args(["-NoProfile", "-NonInteractive", "-Command"])
+        .arg(format!(
+            "{PASTE_STUBS}\n{stubs}\n& {{\n{WINDOWS_PASTE}\n}}\n{tail}"
+        ))
+        .env("TEMP", temp)
+        .env("USERNAME", "agent")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(input).unwrap();
+    let out = child.wait_with_output().unwrap();
+    (
+        out.status.success(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+    )
+}
+
+#[test]
+fn the_windows_paste_parses() {
+    if !have_pwsh() {
+        return;
+    }
+    parses_in_pwsh(WINDOWS_PASTE);
+}
+
+#[test]
+fn windows_paste_sets_the_clipboard_from_the_desktop_session_and_cleans_up() {
+    if !have_pwsh() {
+        return;
+    }
+    let t = tempdir();
+    let text = "héllo «wörld» 🙂 $env:PATH `n 'q' \"d\"\r\nline two\n";
+    let (ok, out) = pwsh_paste(
+        "",
+        &t.0,
+        text.as_bytes(),
+        "\"CLIP=$([Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($global:clip)))\"
+         \"TASKS=$($global:registered -join ',')|$($global:unregistered -join ',')\"
+         \"RUN=$($global:action.Execute) $($global:principal.LogonType)\"",
+    );
+    assert!(ok, "{out}");
+    use base64::Engine;
+    let clip = out
+        .lines()
+        .find_map(|l| l.strip_prefix("CLIP="))
+        .expect("no CLIP line");
+    let clip = base64::engine::general_purpose::STANDARD
+        .decode(clip.trim())
+        .unwrap();
+    assert_eq!(String::from_utf8(clip).unwrap(), text);
+    let tasks = out.lines().find_map(|l| l.strip_prefix("TASKS=")).unwrap();
+    let (made, removed) = tasks.split_once('|').unwrap();
+    assert!(made.starts_with("agentpc-paste-"), "{out}");
+    assert_eq!(made, removed, "the task must be unregistered");
+    assert!(out.contains("RUN=conhost.exe Interactive"), "{out}");
+    assert!(empty(&t.0), "temp files left behind");
+}
+
+#[test]
+fn windows_paste_reports_a_clipboard_failure_and_still_cleans_up() {
+    if !have_pwsh() {
+        return;
+    }
+    let t = tempdir();
+    let (ok, out) = pwsh_paste("$global:clipFails = $true", &t.0, b"secret", "");
+    assert!(!ok, "{out}");
+    assert!(out.contains("Set-Clipboard failed"), "{out}");
+    assert!(!out.contains("secret"), "{out}");
+    assert!(empty(&t.0), "temp files left behind");
 }

@@ -91,7 +91,7 @@ pacman-key --populate archlinuxarm
 sed -i 's/^#ParallelDownloads.*/ParallelDownloads = 8/' /etc/pacman.conf
 pacman -Syu --noconfirm
 pacman -S --noconfirm --needed xorg-server xfce4 lightdm lightdm-gtk-greeter chromium \
-    openssh sudo dmidecode libxi at-spi2-core xdotool curl git
+    openssh sudo dmidecode libxi at-spi2-core xdotool xclip curl git
 
 # The tarball's default user would hold uid 1000, which agentpc's desktop session paths use.
 userdel -r alarm 2>/dev/null || true
