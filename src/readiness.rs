@@ -1213,6 +1213,23 @@ pub fn linux_probe_script(q: &Query, budget: Duration) -> String {
     )
 }
 
+/// GNU `timeout -s KILL <seconds> <command>` for macOS, which has none: the command's exit
+/// code, 137 once it was killed. The watcher holds none of the output, so it delays nothing.
+const MACOS_TIMEOUT: &str = r#"timeout() {
+  shift 2; local secs=$1 p w rc; shift
+  "$@" & p=$!
+  ( sleep "$secs"; kill -KILL "$p" ) >/dev/null 2>&1 & w=$!
+  wait "$p"; rc=$?
+  pkill -P "$w" 2>/dev/null; kill "$w" 2>/dev/null
+  return $rc
+}
+"#;
+
+/// `linux_probe_script` for macOS, whose bash 3.2 has `/dev/tcp` too.
+pub fn macos_probe_script(q: &Query, budget: Duration) -> String {
+    MACOS_TIMEOUT.to_string() + &linux_probe_script(q, budget)
+}
+
 /// Windows PowerShell 5.1 (and 7): a raw `TcpClient` to the literal 127.0.0.1, which no proxy
 /// setting touches. Connect and reads share one stopwatch; an exception is classified and its
 /// text thrown away.

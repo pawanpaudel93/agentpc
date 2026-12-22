@@ -452,6 +452,7 @@ enum OsArg {
     Windows,
     Ubuntu,
     Arch,
+    Macos,
 }
 
 impl From<OsArg> for Os {
@@ -460,6 +461,7 @@ impl From<OsArg> for Os {
             OsArg::Windows => Os::Windows,
             OsArg::Ubuntu => Os::Ubuntu,
             OsArg::Arch => Os::Arch,
+            OsArg::Macos => Os::Macos,
         }
     }
 }
@@ -1895,8 +1897,13 @@ async fn connect(name: &str) -> Result<RunningService<RoleClient, ()>> {
                 });
                 Ok(().serve(TokioChildProcess::new(cmd)?).await?)
             }
-            Os::Ubuntu | Os::Arch => {
-                let remote = format!("{} ~/.local/bin/cua-driver mcp", ops::LINUX_SESSION_ENV);
+            Os::Ubuntu | Os::Arch | Os::Macos => {
+                // On macOS this proxies to the daemon in the desktop, which has the grants.
+                let remote = if inst.os == Os::Macos {
+                    format!("{} mcp", ops::MACOS_CUA_DRIVER)
+                } else {
+                    format!("{} ~/.local/bin/cua-driver mcp", ops::LINUX_SESSION_ENV)
+                };
                 let cmd = tokio::process::Command::new("ssh").configure(|c| {
                     c.args(ops::ssh_args(&inst, &remote));
                 });
@@ -1957,10 +1964,11 @@ async fn exec(name: &str, command: &str, timeout: u64, desktop_env: bool) -> Res
     }
     // A foreground bash command needs the logged-in desktop session's env to reach the display
     // (xdotool, GUI apps); the background path sets it itself, so it opts out.
-    let command = match (inst.os.is_linux(), desktop_env) {
-        (true, true) => format!("export {}; {command}", ops::LINUX_SESSION_ENV),
-        (true, false) => command.to_string(),
-        (false, _) => ops::windows_command(command),
+    let command = match (inst.os, desktop_env) {
+        (Os::Windows, _) => ops::windows_command(command),
+        (Os::Ubuntu | Os::Arch, true) => format!("export {}; {command}", ops::LINUX_SESSION_ENV),
+        (Os::Macos, true) => format!("export {}; {command}", ops::MACOS_SESSION_ENV),
+        (Os::Ubuntu | Os::Arch | Os::Macos, false) => command.to_string(),
     };
     let raw = ssh_raw(&inst, &command, timeout).await?;
     let text = raw.text(timeout);
@@ -2047,7 +2055,7 @@ async fn run_tracked(
         Err(e) => return Reply::not_started(format!("{e:#}"), None),
     };
     // Too big to send: refused before any id is issued or anything reaches the VM.
-    if matches!(inst.os, Os::Ubuntu | Os::Arch)
+    if matches!(inst.os, Os::Ubuntu | Os::Arch | Os::Macos)
         && let Some(refused) = execution::linux_foreground_too_large(command)
     {
         return refused;
@@ -2061,6 +2069,7 @@ async fn run_tracked(
     let id = job_id();
     let remote = match inst.os {
         Os::Ubuntu | Os::Arch => execution::linux_foreground(id, command, ops::LINUX_SESSION_ENV),
+        Os::Macos => execution::macos_foreground(id, command, ops::MACOS_SESSION_ENV),
         Os::Windows => execution::windows_foreground(id, command),
     };
     // The VM this run starts in: a stop or check for it never reaches a reset or restored
@@ -2132,7 +2141,7 @@ async fn cancel_execution(
     }
     let script = cancel_script(inst.os, id, cause);
     let remote = match inst.os {
-        Os::Ubuntu | Os::Arch => script,
+        Os::Ubuntu | Os::Arch | Os::Macos => script,
         Os::Windows => ops::windows_command(&script),
     };
     let raw = match ssh_raw(inst, &remote, deadline.as_secs()).await {
@@ -2157,6 +2166,7 @@ async fn probe_execution(inst: &Instance, id: u64, generation: &str, deadline: D
     }
     let remote = match inst.os {
         Os::Ubuntu | Os::Arch => execution::linux_probe(id),
+        Os::Macos => execution::macos_probe(id),
         Os::Windows => ops::windows_command(&execution::windows_probe(id)),
     };
     match ssh_raw(inst, &remote, deadline.as_secs()).await {
@@ -2201,12 +2211,13 @@ async fn exec_background(name: &str, command: &str, id: u64) -> Reply {
             "Set-Content -Encoding ascii \"$env:USERPROFILE\\agentpc-bg\\{id}.pid\" \"$PID $([Diagnostics.Process]::GetCurrentProcess().StartTime.ToFileTimeUtc())\"\n\
              {command}\n$__agentpc_ok = $?\nif (-not $__agentpc_ok) {{ if ($LASTEXITCODE) {{ exit $LASTEXITCODE }}; exit 1 }}"
         ),
-        Os::Ubuntu | Os::Arch => command.to_string(),
+        Os::Ubuntu | Os::Arch | Os::Macos => command.to_string(),
     };
     let b64 = base64::engine::general_purpose::STANDARD.encode(script);
     let script = match inst.os {
         // See `execution::linux_background`.
         Os::Ubuntu | Os::Arch => execution::linux_background(id, &b64, ops::LINUX_SESSION_ENV),
+        Os::Macos => execution::macos_background(id, &b64, ops::MACOS_SESSION_ENV),
         Os::Windows => ops::windows_command(&format!(
             r#"$d = "$env:USERPROFILE\agentpc-bg"; New-Item -ItemType Directory -Force $d | Out-Null
 $ps = "$d\{id}.ps1"; $log = "$d\{id}.log"; $exit = "$d\{id}.exit"; $task = 'agentpc-bg-{id}'
@@ -2240,7 +2251,7 @@ $log"#
         lines.last().copied().unwrap_or("?")
     );
     let (text, log) = match (inst.os, lines.as_slice()) {
-        (Os::Ubuntu | Os::Arch, [pid, log]) => (
+        (Os::Ubuntu | Os::Arch | Os::Macos, [pid, log]) => (
             format!("started in the background (id {id}, pid {pid}). {hints}"),
             Some(log.to_string()),
         ),
@@ -2328,6 +2339,7 @@ async fn guest_probe(
     use readiness::ProbeFailure;
     let script = match inst.os {
         Os::Ubuntu | Os::Arch => readiness::linux_probe_script(q, budget),
+        Os::Macos => readiness::macos_probe_script(q, budget),
         Os::Windows => ops::windows_command(&readiness::windows_probe_script(q, budget)),
     };
     let secs = (budget + readiness::Pacing::DEFAULT.transport)
@@ -2465,6 +2477,7 @@ async fn guest_list(
 ) -> Result<jobs::GuestList, jobs::Failure> {
     let script = match inst.os {
         Os::Ubuntu | Os::Arch => jobs::linux_list_script(&query),
+        Os::Macos => jobs::macos_list_script(&query),
         Os::Windows => ops::windows_command(&jobs::windows_list_script(&query)),
     };
     let secs = timeout.as_secs_f64().ceil().max(1.0) as u64;
@@ -2514,6 +2527,7 @@ async fn guest_status(
 ) -> Result<jobs::GuestReport, jobs::Failure> {
     let script = match inst.os {
         Os::Ubuntu | Os::Arch => jobs::linux_script(id, &query),
+        Os::Macos => jobs::macos_script(id, &query),
         Os::Windows => ops::windows_command(&jobs::windows_script(id, &query)),
     };
     let secs = timeout.as_secs_f64().ceil().max(1.0) as u64;
@@ -2576,6 +2590,7 @@ async fn stop_job(name: &str, id: u64) -> Result<String> {
 fn stop_job_script(os: Os, id: u64, cancel: bool) -> String {
     match os {
         Os::Ubuntu | Os::Arch => execution::linux_stop_script(id, cancel),
+        Os::Macos => execution::macos_stop_script(id, cancel),
         Os::Windows => execution::windows_stop_script(id, cancel),
     }
 }
@@ -2584,6 +2599,7 @@ fn stop_job_script(os: Os, id: u64, cancel: bool) -> String {
 fn cancel_script(os: Os, id: u64, cause: execution::StopCause) -> String {
     match os {
         Os::Ubuntu | Os::Arch => execution::linux_stop_for(id, Some(cause)),
+        Os::Macos => execution::macos_stop_for(id, Some(cause)),
         Os::Windows => execution::windows_stop_for(id, Some(cause)),
     }
 }

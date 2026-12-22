@@ -5,6 +5,7 @@ mod guest;
 mod image;
 mod instance;
 mod jobs;
+mod macos;
 mod mcp;
 mod ops;
 mod qemu;
@@ -13,6 +14,7 @@ mod registry;
 mod setup;
 mod update;
 mod viewer;
+mod vz;
 
 use std::path::PathBuf;
 
@@ -227,6 +229,25 @@ enum Cmd {
     },
     #[command(name = "__viewer", hide = true)]
     Viewer,
+    /// Run a macOS VM (its background process, see `vz`)
+    #[command(name = vz::RUN_COMMAND, hide = true)]
+    VzRun {
+        dir: PathBuf,
+        #[arg(long)]
+        state: Option<PathBuf>,
+        #[arg(long, conflicts_with = "state")]
+        recovery: bool,
+        #[arg(long, conflicts_with_all = ["state", "recovery"])]
+        provision: bool,
+    },
+    #[command(name = vz::INSTALL_COMMAND, hide = true)]
+    VzInstall {
+        dir: PathBuf,
+        ipsw: PathBuf,
+        disk_gb: u64,
+    },
+    #[command(name = vz::RESTORE_IMAGE_COMMAND, hide = true)]
+    VzRestoreImage { ipsw: Option<PathBuf> },
 }
 
 #[derive(Subcommand)]
@@ -462,6 +483,21 @@ fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Cmd::Viewer => viewer::serve(),
+        Cmd::VzRun {
+            dir,
+            state,
+            recovery,
+            provision,
+        } => {
+            let boot = match (recovery, provision) {
+                (true, _) => vz::Boot::Recovery,
+                (_, true) => vz::Boot::Provision,
+                _ => vz::Boot::Normal,
+            };
+            vz::run_main(&dir, state.as_deref(), boot)
+        }
+        Cmd::VzInstall { dir, ipsw, disk_gb } => vz::install_main(&dir, &ipsw, disk_gb),
+        Cmd::VzRestoreImage { ipsw } => vz::restore_image_main(ipsw.as_deref()),
     }
 }
 

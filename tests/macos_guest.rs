@@ -1,0 +1,296 @@
+//! The scripts agentpc runs in a macOS guest, run for real by this machine's bash: on a Mac
+//! (CI) by its own bash 3.2 and tools, elsewhere with stand-ins for the few that differ
+//! (`sysctl`, BSD `stat`, `ps -E`).
+
+#[allow(dead_code)]
+#[path = "../src/execution.rs"]
+mod execution;
+#[allow(dead_code)]
+#[path = "../src/jobs.rs"]
+mod jobs;
+#[allow(dead_code)]
+#[path = "../src/readiness.rs"]
+mod readiness;
+
+use std::path::PathBuf;
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
+
+use base64::Engine;
+use execution::*;
+use jobs::*;
+
+const SYSCTL: &str = r#"#!/bin/bash
+[ "$*" = "-n kern.bootsessionuuid" ] && cat "$HOME/boot"
+"#;
+
+const STAT: &str = r#"#!/bin/bash
+l=; [ "$1" = -L ] && { l=-L; shift; }
+[ "$1" = -f ] || exit 1
+f=$(printf %s "$2" | sed 's/%z/%s/; s/%m/%Y/')
+PATH=/usr/bin:/bin exec stat $l -c "$f" "$3"
+"#;
+
+const PS: &str = r#"#!/bin/bash
+[ "$1" = -axEww ] || PATH=/usr/bin:/bin exec ps "$@"
+for d in /proc/[0-9]*; do
+  echo "${d#/proc/} $(tr '\0\n' '  ' < $d/cmdline) $(tr '\0\n' '  ' < $d/environ)"
+done 2>/dev/null
+"#;
+
+/// A directory standing for a macOS VM's home.
+struct Mac(PathBuf);
+
+impl Drop for Mac {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+impl Mac {
+    fn new(name: &str) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        let home = std::env::temp_dir().join(format!("agentpc-mac-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(home.join("bin")).unwrap();
+        if !cfg!(target_os = "macos") {
+            for (tool, body) in [("sysctl", SYSCTL), ("bsdstat", STAT), ("ps", PS)] {
+                let p = home.join("bin").join(tool);
+                std::fs::write(&p, body).unwrap();
+                std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
+        let mac = Self(home);
+        mac.boot("BOOT-A");
+        mac
+    }
+
+    fn boot(&self, id: &str) {
+        std::fs::write(self.0.join("boot"), format!("{id}\n")).unwrap();
+    }
+
+    fn command(&self, script: &str) -> Command {
+        let script = if cfg!(target_os = "macos") {
+            script.to_string()
+        } else {
+            script.replace("/usr/bin/stat ", "bsdstat ")
+        };
+        let mut c = Command::new("/bin/bash");
+        c.args(["-c", &script]).env("HOME", &self.0).env(
+            "PATH",
+            format!("{}/bin:/usr/bin:/bin:/usr/sbin:/sbin", self.0.display()),
+        );
+        c
+    }
+
+    fn run(&self, script: &str) -> Output {
+        self.command(script).output().unwrap()
+    }
+
+    fn file(&self, name: &str) -> PathBuf {
+        self.0.join("agentpc-bg").join(name)
+    }
+
+    fn status(&self, id: u64) -> GuestReport {
+        let r = jobs::Request::new("vm", id, 50, Duration::ZERO, None, "gen".into());
+        let out = self.run(&macos_script(id, &r.query()));
+        assert!(out.status.success(), "{}", stderr(&out));
+        parse_report(&out.stdout)
+            .unwrap_or_else(|e| panic!("{e}: {}\n{}", stdout(&out), stderr(&out)))
+    }
+
+    fn start(&self, id: u64, command: &str) {
+        let b64 = base64::engine::general_purpose::STANDARD.encode(command);
+        let out = self.run(&macos_background(id, &b64, "A=1"));
+        assert!(out.status.success(), "{}", stderr(&out));
+        let said = stdout(&out);
+        let lines: Vec<&str> = said.lines().collect();
+        assert_eq!(lines.len(), 2, "{said}");
+        assert!(lines[0].parse::<u32>().is_ok(), "{said}");
+        assert_eq!(lines[1], self.file(&format!("{id}.log")).to_string_lossy());
+    }
+
+    fn probe(&self, id: u64) -> Probe {
+        Probe::parse(&stdout(&self.run(&macos_probe(id))))
+    }
+}
+
+fn stdout(o: &Output) -> String {
+    String::from_utf8_lossy(&o.stdout).into_owned()
+}
+fn stderr(o: &Output) -> String {
+    String::from_utf8_lossy(&o.stderr).into_owned()
+}
+
+fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !done() {
+        assert!(Instant::now() < deadline, "{what} never happened");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn alive(pid: &str) -> bool {
+    Command::new("bash")
+        .args(["-c", r#"kill -0 "$1""#, "kill", pid.trim()])
+        .stderr(Stdio::null())
+        .status()
+        .unwrap()
+        .success()
+}
+
+#[test]
+fn every_script_parses() {
+    let list = ListRequest::new("vm", Some(5), None).unwrap().query();
+    for script in [
+        macos_foreground(1, "echo 'a \"b\"'", "A=1"),
+        macos_background(1, "ZWNobw==", "A=1"),
+        macos_probe(1),
+        macos_stop_script(1, false),
+        macos_stop_script(1, true),
+        macos_list_script(&list),
+    ] {
+        let out = Command::new("/bin/bash")
+            .args(["-n", "-c", &script])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}\n{script}", stderr(&out));
+        // Nothing here exists on a Mac. (GC, shared with Linux, tolerates its absence.)
+        for linux_only in ["systemd", "setsid", "/proc/", "pgrep -s"] {
+            assert!(!script.contains(linux_only), "{linux_only}:\n{script}");
+        }
+    }
+}
+
+#[test]
+fn a_foreground_run_keeps_its_streams_and_records_its_code() {
+    let mac = Mac::new("fg");
+    let command = "echo \"out $0 ${AGENTPC_CMD-unset} é 'q'\"; echo err >&2; exit 300";
+    let out = mac.run(&macos_foreground(7, command, "A=1"));
+    assert_eq!(out.status.code(), Some(300 & 0xff), "{}", stderr(&out));
+    assert_eq!(stdout(&out), "out bash unset é 'q'\n");
+    assert_eq!(stderr(&out), "\u{1e}agentpc-started:7\nerr\n");
+    assert_eq!(mac.probe(7), Probe::Exited(300 & 0xff));
+    assert_eq!(mac.status(7).state, JobState::Exited);
+    // A tombstone keeps a late start from running; an unknown id gets one.
+    assert_eq!(mac.probe(8), Probe::NotStarted);
+    let out = mac.run(&macos_foreground(8, "echo ran", "A=1"));
+    assert_eq!(stdout(&out), "");
+}
+
+#[test]
+fn a_background_job_runs_on_and_is_stopped_with_all_it_started() {
+    let mac = Mac::new("bg");
+    // `set -m` gives the second sleep a process group of its own, as a detached server has.
+    mac.start(
+        9,
+        "echo hello; sleep 60 & echo $! > ~/child; set -m; sleep 60 & echo $! > ~/detached; wait",
+    );
+    wait_until("the job's children", || mac.0.join("detached").exists());
+    let s = mac.status(9);
+    assert_eq!(s.state, JobState::Running);
+    assert_eq!(mac.probe(9), Probe::Running);
+    let pid = |f: &str| std::fs::read_to_string(mac.0.join(f)).unwrap();
+    let (child, detached) = (pid("child"), pid("detached"));
+    assert!(alive(&child) && alive(&detached));
+
+    let out = mac.run(&macos_stop_script(9, false));
+    assert!(out.status.success(), "{}{}", stdout(&out), stderr(&out));
+    assert!(stdout(&out).contains("stopped job 9"), "{}", stdout(&out));
+    assert!(!alive(&child), "the child was left running");
+    assert!(!alive(&detached), "the detached child was left running");
+    assert_eq!(mac.status(9).state, JobState::Stopped);
+}
+
+#[test]
+fn a_finished_job_reports_its_code_and_log() {
+    let mac = Mac::new("done");
+    mac.start(10, "echo one; echo two >&2; exit 4");
+    wait_until("the exit record", || mac.file("10.exit").exists());
+    let s = mac.status(10);
+    assert_eq!((s.state, s.exit_code), (JobState::Exited, Some(4)));
+    assert_eq!(s.data, b"one\ntwo\n");
+
+    let q = ListRequest::new("vm", Some(5), None).unwrap().query();
+    let out = mac.run(&macos_list_script(&q));
+    let list =
+        parse_list_report(&out.stdout, &q).unwrap_or_else(|e| panic!("{e}: {}", stderr(&out)));
+    assert_eq!(list.entries.len(), 1);
+    assert_eq!(list.entries[0].id, 10);
+    assert_eq!(list.entries[0].state, JobState::Exited);
+}
+
+/// After a reboot the recorded pid can be anyone's: it is neither running nor stopped.
+#[test]
+#[cfg(not(target_os = "macos"))]
+fn a_job_of_an_earlier_boot_is_never_signalled() {
+    let mac = Mac::new("reboot");
+    let mut other = Command::new("sleep").arg("60").spawn().unwrap();
+    std::fs::create_dir_all(mac.0.join("agentpc-bg")).unwrap();
+    std::fs::write(mac.file("11.log"), "").unwrap();
+    std::fs::write(mac.file("11.pid"), other.id().to_string()).unwrap();
+    let start = "set -- $(TZ=UTC0 LC_ALL=C ps -o lstart= -p $P); echo $1_$2_$3_$4_$5";
+    let started = Command::new("bash")
+        .args(["-c", start])
+        .env("P", other.id().to_string())
+        .output()
+        .unwrap();
+    std::fs::write(mac.file("11.proof"), format!("BOOT-A {}", stdout(&started))).unwrap();
+    assert_eq!(
+        mac.probe(11),
+        Probe::Running,
+        "the proof matches in this boot"
+    );
+    mac.boot("BOOT-B");
+    assert_eq!(mac.probe(11), Probe::Gone);
+    let out = mac.run(&macos_stop_script(11, false));
+    assert!(stdout(&out).contains("not running"), "{}", stdout(&out));
+    assert!(other.try_wait().unwrap().is_none(), "a stranger was killed");
+    other.kill().unwrap();
+    let _ = other.wait();
+}
+
+#[test]
+fn a_cancelled_foreground_run_is_stopped() {
+    let mac = Mac::new("cancel");
+    let mut run = mac
+        .command(&macos_foreground(12, "sleep 60", "A=1"))
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    wait_until("the proof", || {
+        std::fs::read_to_string(mac.file("12.proof")).is_ok_and(|p| p.ends_with('\n'))
+    });
+    let out = mac.run(&macos_stop_for(12, Some(StopCause::RequestCancelled)));
+    let cancel = Cancel::from_stop(out.status.code(), false, &stdout(&out), 45);
+    assert!(
+        matches!(cancel, Cancel::Stopped { .. }),
+        "{cancel:?} {}",
+        stderr(&out)
+    );
+    run.wait().unwrap();
+}
+
+#[test]
+fn the_service_probe_needs_no_gnu_timeout() {
+    use readiness::*;
+    let mac = Mac::new("probe");
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = server.local_addr().unwrap().port();
+    let probe = |port: u16, protocol: &str| {
+        let r = Request::new("vm", port.into(), Some(protocol), None, None, None, None).unwrap();
+        let started = Instant::now();
+        let out = mac.run(&macos_probe_script(&r.query(), Duration::from_secs(2)));
+        let seen = parse_probe(&out.stdout, r.protocol)
+            .unwrap_or_else(|e| panic!("{e}: {}{}", stdout(&out), stderr(&out)));
+        (seen, started.elapsed())
+    };
+    assert_eq!(probe(port, "tcp").0.connect, Connect::Open);
+    // Accepted by the backlog but never answered: cut off, not waited for.
+    let (seen, took) = probe(port, "http");
+    assert_eq!(seen.http, Some(HttpReply::NoResponse));
+    assert!(took < Duration::from_secs(8), "{took:?}");
+    drop(server);
+    assert_eq!(probe(port, "tcp").0.connect, Connect::Refused);
+}

@@ -329,6 +329,13 @@ pub fn ssh(inst: &Instance, remote: &str) -> Result<Output> {
 pub const WINDOWS_CUA_DRIVER: &str =
     r"$env:LOCALAPPDATA\Programs\Cua\cua-driver\bin\cua-driver.exe";
 
+/// Where a macOS image's setup puts the driver: in its app, which holds the privacy grants.
+pub const MACOS_CUA_DRIVER: &str = "/Applications/CuaDriver.app/Contents/MacOS/cua-driver";
+
+/// What a macOS guest's SSH commands run with: launchd's session has no locale or Homebrew.
+pub const MACOS_SESSION_ENV: &str =
+    "LANG=en_US.UTF-8 PATH=/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:$PATH";
+
 /// Desktop session up and its control server answering. Errs when it never will be.
 pub fn ready(inst: &Instance) -> Result<bool> {
     match inst.os {
@@ -375,6 +382,15 @@ else {{ 'missing' }}"#
             Duration::from_secs(20),
         )
         .is_some_and(|o| o.status.success())),
+        // The driver runs in the logged-in desktop, so its daemon answering says both are up.
+        Os::Macos => Ok(ssh_within(
+            inst,
+            &format!("test -f /var/db/agentpc-ready && {MACOS_CUA_DRIVER} status"),
+            Duration::from_secs(20),
+        )
+        .is_some_and(|o| {
+            o.status.success() && String::from_utf8_lossy(&o.stdout).contains("daemon is running")
+        })),
     }
 }
 
@@ -416,7 +432,7 @@ pub fn wait_ready(inst: &Instance, timeout: Duration) -> Result<Duration> {
     while !ready(inst)? {
         if !inst.running() {
             bail!(
-                "{}: qemu exited (see {})",
+                "{}: the VM's process exited (see {})",
                 inst.name,
                 inst.dir.join("qemu.log").display()
             );
@@ -445,20 +461,28 @@ pub fn clone_disk(inst: &Instance) -> Result<()> {
     let _ = std::fs::remove_file(inst.disk());
     let _ = std::fs::remove_file(inst.dir.join("tz"));
     forget_checkpoint_origin(inst);
-    run(
-        "qemu-img",
-        &[
-            "create",
-            "-q",
-            "-f",
-            "qcow2",
-            "-b",
-            &format!("../../images/{base_name}"),
-            "-F",
-            "qcow2",
-            &inst.disk().to_string_lossy(),
-        ],
-    )?;
+    if inst.os == Os::Macos {
+        // Apple's framework takes only whole disks; `fs::copy` onto a new file is an APFS
+        // clone, which is as quick and takes no space either.
+        std::fs::copy(&base, inst.disk())?;
+        set_writable(&inst.disk())?;
+        copy_identity(&image.identity(), inst)?;
+    } else {
+        run(
+            "qemu-img",
+            &[
+                "create",
+                "-q",
+                "-f",
+                "qcow2",
+                "-b",
+                &format!("../../images/{base_name}"),
+                "-F",
+                "qcow2",
+                &inst.disk().to_string_lossy(),
+            ],
+        )?;
+    }
     let _ = std::fs::remove_file(inst.vars());
     std::fs::copy(vars, inst.vars())?;
     set_writable(&inst.vars())?; // image files are read-only
@@ -472,6 +496,15 @@ pub fn clone_disk(inst: &Instance) -> Result<()> {
         let _ = std::fs::remove_file(inst.resume_marker());
     }
     Ok(())
+}
+
+/// Give a macOS VM the hardware identity its disk and saved memory belong to. VMs of an image
+/// share it: Apple's framework restores a snapshot into no other.
+pub(crate) fn copy_identity(from: &Path, inst: &Instance) -> Result<()> {
+    let to = inst.identity();
+    let _ = std::fs::remove_file(&to);
+    std::fs::copy(from, &to).with_context(|| format!("copy {}", from.display()))?;
+    set_writable(&to)
 }
 
 /// Writable by its owner (set_readonly(false) would make it writable by everyone).
@@ -597,7 +630,7 @@ pub fn create(
 ) -> Result<String> {
     // Checked before a download or build that can take minutes; rechecked below for races.
     Instance::check_size(memory, cpus)?;
-    precheck(image.os, name, memory)?;
+    precheck(image.os, name, memory, cpus)?;
     if !image.exists() {
         provision_image(image)?;
     }
@@ -615,14 +648,21 @@ pub fn create(
 }
 
 /// What every create checks before any work: the name, and the Mac's memory and disk.
-fn precheck(os: Os, name: Option<&str>, memory: Option<u32>) -> Result<()> {
+fn precheck(os: Os, name: Option<&str>, memory: Option<u32>, cpus: Option<u32>) -> Result<()> {
     if let Some(n) = name {
         check_name(n)?;
         if crate::instance::instances_dir().join(n).exists() {
             bail!("instance '{n}' exists");
         }
     }
-    check_memory(memory.unwrap_or(os.default_size().0))?;
+    let default = os.default_size();
+    if os == Os::Macos {
+        let (min_mem, min_cpus) = crate::vz::MIN_SIZE;
+        if memory.unwrap_or(default.0) < min_mem || cpus.unwrap_or(default.1) < min_cpus {
+            bail!("a macOS VM needs at least {min_mem} GB of memory and {min_cpus} CPUs");
+        }
+    }
+    check_memory(memory.unwrap_or(default.0))?;
     ensure_free_space(4, "create a VM")
 }
 
@@ -714,7 +754,7 @@ pub fn create_from_checkpoint(
         )
     })?;
     let cp = validate_source(&source, &from.label, want_image)?;
-    precheck(source.os, name, memory)?;
+    precheck(source.os, name, memory, cpus)?;
     let (inst, _instance_lock) = reserve(&source.image, name, memory, cpus, offline)?;
     fill_or_discard(&inst, || {
         copy_checkpoint_locked(
@@ -820,7 +860,7 @@ fn clear_pending_records(inst: &Instance) -> Result<()> {
 fn clear_job_records(inst: &Instance) -> Result<()> {
     let cmd = match inst.os {
         Os::Windows => windows_command(crate::guest::WINDOWS_CLEAR_RECORDS),
-        Os::Ubuntu | Os::Arch => crate::guest::LINUX_CLEAR_RECORDS.to_string(),
+        Os::Ubuntu | Os::Arch | Os::Macos => crate::guest::LINUX_CLEAR_RECORDS.to_string(),
     };
     retry_cleanup(
         &inst.name,
@@ -893,7 +933,8 @@ fn clone_image_disk(inst: &Instance) -> Result<()> {
     clone_disk(inst)
 }
 
-/// First `create` from an image: fetch it (Ubuntu, Arch), or say how to build it (Windows).
+/// First `create` from an image: fetch it (Ubuntu, Arch), or say how to build it (Windows,
+/// macOS).
 fn provision_image(image: &Image) -> Result<()> {
     match image.os {
         Os::Ubuntu | Os::Arch => {
@@ -913,6 +954,11 @@ fn provision_image(image: &Image) -> Result<()> {
         ),
         Os::Windows => bail!(
             "no {image} image yet; build it once (~12 min, downloads the ISO from Microsoft): \
+             {} image build {image}",
+            crate::setup::cmd_name()
+        ),
+        Os::Macos => bail!(
+            "no {image} image yet; build it once (~30 min, downloads macOS from Apple): \
              {} image build {image}",
             crate::setup::cmd_name()
         ),
@@ -1079,11 +1125,11 @@ impl std::fmt::Display for CheckpointRef {
 }
 
 /// The directory of `source`'s checkpoint `label`, checked before any work: it holds both
-/// disk.qcow2 and vars.fd, and `want_image` (create_vm's os/version, when given) is the
+/// its disk and vars.fd, and `want_image` (create_vm's os/version, when given) is the
 /// source's image.
 fn validate_source(source: &Instance, label: &str, want_image: Option<&str>) -> Result<PathBuf> {
     let dir = checkpoint_dir(source, label)?;
-    if !(dir.join("disk.qcow2").is_file() && dir.join("vars.fd").is_file()) {
+    if !(dir.join(source.os.disk_name()).is_file() && dir.join("vars.fd").is_file()) {
         // Only complete ones: the label just refused may have a disk without its vars.
         let have: Vec<String> = checkpoints(source)
             .into_iter()
@@ -1125,7 +1171,7 @@ fn validate_source(source: &Instance, label: &str, want_image: Option<&str>) -> 
 /// the source VM still uses it and images aren't replaced while VMs use them. No resume
 /// marker: a VM made from a checkpoint always boots cold.
 fn clone_checkpoint_files(cp: &Path, inst: &Instance) -> Result<()> {
-    let (disk, vars) = (cp.join("disk.qcow2"), cp.join("vars.fd"));
+    let (disk, vars) = (cp.join(inst.os.disk_name()), cp.join("vars.fd"));
     if !(disk.is_file() && vars.is_file()) {
         bail!("no_such_checkpoint: the checkpoint was deleted before it could be copied");
     }
@@ -1135,6 +1181,9 @@ fn clone_checkpoint_files(cp: &Path, inst: &Instance) -> Result<()> {
     set_writable(&inst.disk())?;
     std::fs::copy(&vars, inst.vars()).context("copy the checkpoint's firmware vars")?;
     set_writable(&inst.vars())?;
+    if inst.os == Os::Macos {
+        copy_identity(&inst.image.identity(), inst)?;
+    }
     std::fs::write(inst.dir.join("base"), "checkpoint")?;
     Ok(())
 }
@@ -1181,7 +1230,7 @@ pub fn checkpoints(inst: &Instance) -> Vec<String> {
             .flatten()
             // Skip in-progress `.partial-*` siblings (labels never start with a dot).
             .filter(|e| !e.file_name().to_string_lossy().starts_with('.'))
-            .filter(|e| e.path().join("disk.qcow2").is_file())
+            .filter(|e| e.path().join(inst.os.disk_name()).is_file())
             .map(|e| {
                 let t = e
                     .metadata()
@@ -1220,7 +1269,7 @@ fn flush_step(running: bool, flush: impl FnOnce() -> Result<()>) -> Flush {
 
 fn flush_command(os: Os) -> String {
     match os {
-        Os::Ubuntu | Os::Arch => crate::guest::LINUX_FLUSH.to_string(),
+        Os::Ubuntu | Os::Arch | Os::Macos => crate::guest::LINUX_FLUSH.to_string(),
         Os::Windows => windows_command(crate::guest::WINDOWS_FLUSH),
     }
 }
@@ -1279,7 +1328,7 @@ pub fn checkpoint(inst: &Instance, label: &str) -> Result<String> {
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp)?;
     let copy = || -> Result<()> {
-        std::fs::copy(inst.disk(), tmp.join("disk.qcow2"))?;
+        std::fs::copy(inst.disk(), tmp.join(inst.os.disk_name()))?;
         std::fs::copy(inst.vars(), tmp.join("vars.fd"))?;
         Ok(())
     };
@@ -1308,7 +1357,7 @@ pub fn checkpoint(inst: &Instance, label: &str) -> Result<String> {
 pub fn restore(inst: &Instance, label: &str) -> Result<String> {
     let _lock = inst.lock()?;
     let dir = checkpoint_dir(inst, label)?;
-    if !dir.join("disk.qcow2").is_file() {
+    if !dir.join(inst.os.disk_name()).is_file() {
         let have = checkpoints(inst);
         bail!(
             "{} has no checkpoint '{label}'{}",
@@ -1324,11 +1373,11 @@ pub fn restore(inst: &Instance, label: &str) -> Result<String> {
     qemu::quit(inst);
     // Clone (APFS) into a temp in the same dir, then rename over the live files, so an
     // interrupted restore can't leave a half-written disk. fs::copy is a clonefile here.
-    let disk_tmp = inst.dir.join(".disk.restore.qcow2");
+    let disk_tmp = inst.dir.join(".disk.restore");
     let vars_tmp = inst.dir.join(".vars.restore.fd");
     let _ = std::fs::remove_file(&disk_tmp);
     let _ = std::fs::remove_file(&vars_tmp);
-    std::fs::copy(dir.join("disk.qcow2"), &disk_tmp)?;
+    std::fs::copy(dir.join(inst.os.disk_name()), &disk_tmp)?;
     std::fs::copy(dir.join("vars.fd"), &vars_tmp)?;
     set_writable(&disk_tmp)?;
     set_writable(&vars_tmp)?;
@@ -1362,6 +1411,7 @@ fn sync_clock(inst: &Instance) {
             "Set-Date -Date ([DateTimeOffset]::FromUnixTimeMilliseconds({ms}).LocalDateTime) | Out-Null"
         ),
         Os::Ubuntu | Os::Arch => format!("sudo date -s @{}.{:03} >/dev/null", ms / 1000, ms % 1000),
+        Os::Macos => format!("sudo date -f %s {} >/dev/null", ms / 1000),
     };
     if let Err(e) = ssh(inst, &cmd).and_then(|o| {
         o.status
@@ -1388,6 +1438,7 @@ fn sync_timezone(inst: &Instance) {
     }
     let cmd = match inst.os {
         Os::Ubuntu | Os::Arch => format!("sudo timedatectl set-timezone {tz}"),
+        Os::Macos => format!("sudo systemsetup -settimezone {tz} >/dev/null 2>&1"),
         // Windows PowerShell 5.1 (.NET Framework) can't map IANA ids, but Windows ships ICU.
         Os::Windows => windows_command(&format!(
             r#"Add-Type -TypeDefinition @"

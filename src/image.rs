@@ -88,6 +88,7 @@ const LINUX_HELPERS: &[(&str, &str)] = &[
         include_str!("../guests/helpers/agentpc-install-deb"),
     ),
 ];
+const MACOS_PREPARE: &str = include_str!("../guests/macos/prepare.sh");
 const WIN_AUTOUNATTEND: &str = include_str!("../guests/windows/Autounattend.xml");
 const WIN_SETUP_COMPLETE: &[u8] = include_bytes!("../guests/windows/SetupComplete.cmd");
 const WIN_OEM: [(&str, &[u8]); 2] = [
@@ -106,7 +107,7 @@ pub fn build(image: &Image, iso: Option<PathBuf>) -> Result<()> {
     build_locked(image, iso)
 }
 
-/// Delete this image's half-written temp files (`*.qcow2.tmp`, `*.state.tmp[.machine]`) left by an
+/// Delete this image's half-written temp files (`*.qcow2.tmp`, `*.img.tmp`, `*.state.tmp[.machine]`) left by an
 /// aborted build or snapshot. Best-effort: it runs on the failure path.
 fn remove_image_tmp(image: &Image) {
     let prefix = format!("{image}.");
@@ -188,6 +189,7 @@ pub(crate) fn build_locked(image: &Image, iso: Option<PathBuf>) -> Result<()> {
     // Peak use: the build disk plus its flattened copy, then the image plus its snapshot.
     let need_gb = match os {
         Os::Windows => 35,
+        Os::Macos => 65,
         Os::Ubuntu | Os::Arch if image.x86_apps() => 16,
         Os::Ubuntu | Os::Arch => 12,
     };
@@ -203,18 +205,27 @@ pub(crate) fn build_locked(image: &Image, iso: Option<PathBuf>) -> Result<()> {
     if os == Os::Arch {
         return build_arch(image, &name);
     }
+    let restore = match os {
+        Os::Macos => {
+            // Made first, so a Mac that can't run macOS VMs says so before the download.
+            crate::vz::helper()?;
+            Some(crate::macos::restore_image(image, iso.clone())?)
+        }
+        Os::Windows | Os::Ubuntu | Os::Arch => None,
+    };
     let iso_path = match os {
         Os::Windows => {
             let iso = windows_iso(&image.version, iso)?;
             log!("installing from {}", iso.display());
             Some(iso)
         }
-        Os::Ubuntu | Os::Arch => None,
+        Os::Ubuntu | Os::Arch | Os::Macos => None,
     };
     let guard = BuildGuard::new(Instance::create_scratch(&name, image)?);
-    match &iso_path {
-        Some(iso) => build_windows(&guard.inst, iso)?,
-        None => build_ubuntu(&guard.inst)?,
+    match (&iso_path, &restore) {
+        (Some(iso), _) => build_windows(&guard.inst, iso)?,
+        (None, Some((ipsw, release))) => crate::macos::build(&guard.inst, ipsw, release)?,
+        (None, None) => build_ubuntu(&guard.inst)?,
     }
     // Bake the defaults into the image too, so the prepare step at snapshot time (after a
     // pull, say) finds them in place instead of redoing slow work like installing Chrome.
@@ -223,6 +234,12 @@ pub(crate) fn build_locked(image: &Image, iso: Option<PathBuf>) -> Result<()> {
     check_desktop_server(image, &info.desktop_server)?;
     if let (Os::Windows, Some(p)) = (os, &iso_path) {
         record_iso(&mut info, p)?;
+    }
+    if let Some((_, release)) = &restore {
+        info.base = format!(
+            "macOS {} ({}) restore image",
+            release.version, release.build
+        );
     }
     info.built = crate::instance::local_date();
     info.base_setup = base_setup_id(image);
@@ -275,19 +292,10 @@ fn bake_base(image: &Image) -> Result<()> {
         &format!("write the {image} image"),
     )?;
     let (disk_tmp, vars_tmp) = (
-        disk.with_extension("qcow2.tmp"),
+        disk.with_extension(format!("{}.tmp", image.os.disk_ext())),
         vars.with_extension("fd.tmp"),
     );
-    run(
-        "qemu-img",
-        &[
-            "convert",
-            "-O",
-            "qcow2",
-            &inst.disk().to_string_lossy(),
-            &disk_tmp.to_string_lossy(),
-        ],
-    )?;
+    flatten(inst, &disk_tmp)?;
     std::fs::copy(inst.vars(), &vars_tmp)?;
     // The old snapshot was captured from the old base; it is recaptured next.
     image.remove_snapshot();
@@ -352,6 +360,7 @@ pub(crate) fn snapshot_locked(image: &Image) -> Result<()> {
     // Let post-logon startup finish so clones don't all redo it after resuming.
     let settle = match os {
         Os::Windows => 45,
+        Os::Macos => 60,
         Os::Ubuntu | Os::Arch => 10,
     };
     log!("{os} ready in {}s; settling {settle}s", took.as_secs());
@@ -385,18 +394,17 @@ pub(crate) fn snapshot_locked(image: &Image) -> Result<()> {
         allocated(&image.disk()) + allocated(&inst.disk()) + mem + (1 << 30),
         &format!("save the {} snapshot", inst.image),
     )?;
-    qemu::save_state(inst, &state_tmp)?;
-    let disk_tmp = disk.with_extension("qcow2.tmp");
-    run(
-        "qemu-img",
-        &[
-            "convert",
-            "-O",
-            "qcow2",
-            &inst.disk().to_string_lossy(),
-            &disk_tmp.to_string_lossy(),
-        ],
-    )?;
+    match qemu::save_state(inst, &state_tmp) {
+        // Apple's framework refuses to save some Macs' VMs. The image works without: its VMs
+        // boot, which takes half a minute longer.
+        Err(e) if os == Os::Macos => {
+            log!("no snapshot for {image} ({e:#}); its VMs will boot instead of resuming");
+            return Ok(());
+        }
+        saved => saved?,
+    }
+    let disk_tmp = disk.with_extension(format!("{}.tmp", image.os.disk_ext()));
+    flatten(inst, &disk_tmp)?;
     std::fs::rename(&disk_tmp, &disk)?;
     std::fs::copy(inst.vars(), &vars)?;
     // Move the machine-type sidecar save_state wrote next to the temp state alongside it.
@@ -428,8 +436,35 @@ pub(crate) fn snapshot_locked(image: &Image) -> Result<()> {
     Ok(())
 }
 
+/// Write the stopped (or saved) VM's disk to `to` as a whole of its own.
+fn flatten(inst: &Instance, to: &Path) -> Result<()> {
+    if inst.os == Os::Macos {
+        // Already whole; an APFS clone, which needs a new file.
+        let _ = std::fs::remove_file(to);
+        std::fs::copy(inst.disk(), to).context("copy the disk")?;
+        return Ok(());
+    }
+    run(
+        "qemu-img",
+        &[
+            "convert",
+            "-O",
+            "qcow2",
+            &inst.disk().to_string_lossy(),
+            &to.to_string_lossy(),
+        ],
+    )
+}
+
 /// Give a scratch VM a disk on top of `image`'s (a qcow2 overlay) and a copy of its vars.
 fn clone_image(inst: &Instance, image: &Image) -> Result<()> {
+    if image.os == Os::Macos {
+        std::fs::copy(image.disk(), inst.disk())?;
+        crate::ops::set_writable(&inst.disk())?;
+        crate::ops::copy_identity(&image.identity(), inst)?;
+        std::fs::copy(image.vars(), inst.vars())?;
+        return crate::ops::set_writable(&inst.vars());
+    }
     run(
         "qemu-img",
         &[
@@ -502,7 +537,7 @@ fn build_arch(image: &Image, name: &str) -> Result<()> {
     qemu::stop(inst)?;
     log!("writing the {image} image");
     let (disk, vars) = (image.disk(), image.vars());
-    let tmp = disk.with_extension("qcow2.tmp");
+    let tmp = disk.with_extension(format!("{}.tmp", image.os.disk_ext()));
     wait_for_space(
         allocated(&target) + (1 << 30),
         &format!("write the {image} image"),
@@ -707,14 +742,15 @@ fn prepare_scripts(inst: &Instance) -> Result<()> {
         Os::Ubuntu => UBUNTU_PREPARE,
         Os::Arch => ARCH_PREPARE,
         Os::Windows => WIN_PREPARE,
+        Os::Macos => MACOS_PREPARE,
     };
     run_guest_script(inst, script, "prepare")
 }
 
-/// Upload `script` and run it as root (Linux) or as the agent user (Windows).
-fn run_guest_script(inst: &Instance, script: &str, what: &str) -> Result<()> {
+/// Upload `script` and run it as root (Linux, macOS) or as the agent user (Windows).
+pub(crate) fn run_guest_script(inst: &Instance, script: &str, what: &str) -> Result<()> {
     let (name, run) = match inst.os {
-        Os::Ubuntu | Os::Arch => (
+        Os::Ubuntu | Os::Arch | Os::Macos => (
             format!("/tmp/agentpc-{what}.sh"),
             format!("sudo sh /tmp/agentpc-{what}.sh && rm -f /tmp/agentpc-{what}.sh"),
         ),
@@ -806,6 +842,7 @@ pub fn guest_scripts_id(image: &Image) -> String {
         Os::Ubuntu => UBUNTU_PREPARE,
         Os::Arch => ARCH_PREPARE,
         Os::Windows => WIN_PREPARE,
+        Os::Macos => MACOS_PREPARE,
     });
     h.finalize()[..8]
         .iter()
@@ -823,6 +860,7 @@ pub fn base_setup_id(image: &Image) -> String {
     match image.os {
         Os::Ubuntu => h.update(UBUNTU_USER_DATA),
         Os::Arch => h.update(ARCH_BUILD),
+        Os::Macos => h.update(crate::macos::SETUP),
         Os::Windows => {
             h.update(WIN_AUTOUNATTEND);
             h.update(WIN_SETUP_COMPLETE);
@@ -881,7 +919,8 @@ pub fn write_info(image: &Image, info: &ImageInfo) -> Result<()> {
 }
 
 /// The cua-driver release the guest setups install (`guests/ubuntu/user-data`,
-/// `guests/arch/build.sh`, `guests/windows/oem/setup.ps1`); bump it with them.
+/// `guests/arch/build.sh`, `guests/windows/oem/setup.ps1`, `guests/macos/setup.sh`); bump it
+/// with them.
 pub const CUA_DRIVER_VERSION: &str = "0.30.3";
 
 /// The version in a guest's desktop-server string ("cua-driver 0.30.3", "v0.30.3").
@@ -933,6 +972,12 @@ $cua = "$env:LOCALAPPDATA\Programs\Cua\cua-driver\bin\cua-driver.exe"
 "arch=$($env:PROCESSOR_ARCHITECTURE.ToLower())"
 "server=$(if (Test-Path $cua) { & $cua --version })""#
         }
+        Os::Macos => {
+            r#"echo "version=macOS $(sw_vers -productVersion) (build $(sw_vers -buildVersion))"
+echo "version_id=$(sw_vers -productVersion)"
+echo "arch=$(uname -m)"
+echo "server=$(/Applications/CuaDriver.app/Contents/MacOS/cua-driver --version 2>/dev/null | awk '{print $NF}')""#
+        }
     };
     let out = ssh(inst, script)?;
     if !out.status.success() {
@@ -975,6 +1020,12 @@ $cua = "$env:LOCALAPPDATA\Programs\Cua\cua-driver\bin\cua-driver.exe"
                 format!("cua-driver {server}"),
             )
         }
+        Os::Macos => (
+            get("version"),
+            get("version_id"),
+            String::new(), // described from the restore image by build
+            format!("cua-driver {}", server),
+        ),
         Os::Windows => {
             let caption = get("caption");
             let major = if caption.contains("Windows 11") {
@@ -1109,7 +1160,12 @@ fn sha256_file(p: &Path) -> Result<String> {
 pub fn list() -> Result<String> {
     let mut s = String::new();
     for image in Image::all() {
-        let size = std::fs::metadata(image.disk())?.len() as f64 / 1e9;
+        // A macOS disk is a sparse file: its length is the disk's size, not the image's.
+        let size = match image.os {
+            Os::Macos => allocated(&image.disk()),
+            _ => std::fs::metadata(image.disk())?.len(),
+        } as f64
+            / 1e9;
         let snap = if image.has_snapshot() {
             "snapshot: yes"
         } else {
@@ -1156,7 +1212,12 @@ pub fn remove(image: &Image) -> Result<String> {
             busy.join(", ")
         );
     }
-    let files = [image.info_file(), image.disk(), image.vars()];
+    let files = [
+        image.info_file(),
+        image.disk(),
+        image.vars(),
+        image.identity(),
+    ];
     if !files
         .iter()
         .chain(&image.snapshot_files())
@@ -1735,26 +1796,23 @@ fn promote_image(inst: &Instance) -> Result<()> {
     qemu::stop(inst)?;
     log!("writing the {image} image");
     let (disk, vars) = (image.disk(), image.vars());
-    let tmp = disk.with_extension("qcow2.tmp");
+    let tmp = disk.with_extension(format!("{}.tmp", image.os.disk_ext()));
     wait_for_space(
         allocated(&inst.disk()) + (1 << 30),
         &format!("write the {image} image"),
     )?;
     // The old image stays usable until the new one is written whole.
-    run(
-        "qemu-img",
-        &[
-            "convert",
-            "-O",
-            "qcow2",
-            &inst.disk().to_string_lossy(),
-            &tmp.to_string_lossy(),
-        ],
-    )?;
+    flatten(inst, &tmp)?;
     // An old snapshot would resume the previous build.
     image.remove_snapshot();
     let vars_tmp = vars.with_extension("fd.tmp");
     std::fs::copy(inst.vars(), &vars_tmp)?;
+    if image.os == Os::Macos {
+        // Belongs to the new disk only, so the old one goes first (see promote_files).
+        let _ = std::fs::remove_file(&disk);
+        let _ = std::fs::remove_file(image.identity());
+        std::fs::copy(inst.identity(), image.identity())?;
+    }
     promote_files(&tmp, &vars_tmp, &disk, &vars)?;
     std::fs::remove_dir_all(&inst.dir)?;
     let size = std::fs::metadata(&disk)?.len() as f64 / 1e9;

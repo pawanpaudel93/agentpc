@@ -53,21 +53,70 @@ pub enum Os {
     /// Arch Linux ARM: an XFCE desktop set up like the Ubuntu guest, but with pacman and
     /// Chromium.
     Arch,
+    /// macOS, in Apple's Virtualization framework instead of QEMU (see `vz`).
+    Macos,
 }
 
 /// Arch is a rolling release, so it has one version: a bare `arch` means `arch-rolling`.
 pub const ARCH_VERSION: &str = "rolling";
 
-impl Os {
-    pub const ALL: [Os; 3] = [Os::Windows, Os::Ubuntu, Os::Arch];
+/// The oldest macOS release agentpc makes VMs of: also the oldest host that can run them.
+pub const MACOS_MIN: u32 = 14;
+/// What a bare `macos` means where the host's own release can't be read (not a Mac).
+const MACOS_FALLBACK: u32 = 26;
 
-    /// The version a bare `ubuntu`, `windows` or `arch` means: the newest release agentpc knows.
+/// The major release of the macOS this runs on (`26` for 26.5.1), if it is a Mac.
+pub fn host_macos_major() -> Option<u32> {
+    static MAJOR: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *MAJOR.get_or_init(|| {
+        let out = std::process::Command::new("sysctl")
+            .args(["-n", "kern.osproductversion"])
+            .output()
+            .ok()?;
+        String::from_utf8_lossy(&out.stdout)
+            .trim()
+            .split('.')
+            .next()?
+            .parse()
+            .ok()
+    })
+}
+
+impl Os {
+    pub const ALL: [Os; 4] = [Os::Windows, Os::Ubuntu, Os::Arch, Os::Macos];
+
+    /// The version a bare `ubuntu`, `windows` or `arch` means: the newest release agentpc
+    /// knows. A bare `macos` means the host's own release: a Mac can't install a newer one, and
+    /// Apple's framework always knows the restore image for it.
     pub fn default_version(self) -> &'static str {
         match self {
             Os::Windows => "11-25h2",
             Os::Ubuntu => "24.04",
             Os::Arch => ARCH_VERSION,
+            Os::Macos => {
+                static VERSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+                VERSION.get_or_init(|| {
+                    host_macos_major()
+                        .unwrap_or(MACOS_FALLBACK)
+                        .max(MACOS_MIN)
+                        .to_string()
+                })
+            }
         }
+    }
+
+    /// The extension of this OS's disks. QEMU guests have qcow2 overlays; Apple's framework
+    /// only takes raw images, which are sparse files copied as APFS clones.
+    pub fn disk_ext(self) -> &'static str {
+        match self {
+            Os::Macos => "img",
+            Os::Windows | Os::Ubuntu | Os::Arch => "qcow2",
+        }
+    }
+
+    /// The name of the disk in an instance's directory and in its checkpoints'.
+    pub fn disk_name(self) -> String {
+        format!("disk.{}", self.disk_ext())
     }
 
     /// A Linux guest: X11 desktop, bash over SSH, the SMBIOS SSH-key service and
@@ -80,7 +129,7 @@ impl Os {
     /// captured at this size, and a VM of another size can't resume them.
     pub fn default_size(self) -> (u32, u32) {
         match self {
-            Os::Windows => (8, 4),
+            Os::Windows | Os::Macos => (8, 4),
             Os::Ubuntu | Os::Arch => (4, 4),
         }
     }
@@ -88,7 +137,7 @@ impl Os {
     /// Seconds a cold boot may take before the desktop and its control server answer.
     pub fn boot_timeout(self) -> u64 {
         match self {
-            Os::Windows => 300,
+            Os::Windows | Os::Macos => 300,
             Os::Ubuntu | Os::Arch => 180,
         }
     }
@@ -161,6 +210,18 @@ impl Image {
                  or \"{arch_x86}-YYYYMMDD\"); a dated one downloads that published build"
             );
         }
+        // Only the major release: a build installs its newest update.
+        if os == Os::Macos
+            && !(version.bytes().all(|b| b.is_ascii_digit())
+                && version
+                    .parse::<u32>()
+                    .is_ok_and(|v| (MACOS_MIN..100).contains(&v)))
+        {
+            bail!(
+                "invalid macos version '{version}': give the major release, {MACOS_MIN} or newer \
+                 (macos-15, macos-26, macos-27)"
+            );
+        }
         // It becomes part of file names and registry tags.
         if version.is_empty()
             || !version
@@ -174,7 +235,7 @@ impl Image {
 
     /// What a user means by `name`. Like parsing it, except that a bare `windows` or
     /// `windows-11` whose default release isn't installed falls back to the newest installed
-    /// Windows 11 image: building one takes 12+ minutes.
+    /// Windows 11 image, and a bare `macos` likewise: building one takes 12+ minutes.
     pub fn resolve(name: &str) -> Result<Self> {
         let image: Self = name.parse()?;
         if matches!(name, "windows" | "windows-11") && !image.exists() {
@@ -182,6 +243,15 @@ impl Image {
                 .into_iter()
                 .filter(|i| i.os == Os::Windows && i.version.starts_with("11-"))
                 .max_by(|a, b| a.version.cmp(&b.version));
+            if let Some(i) = newest {
+                return Ok(i);
+            }
+        }
+        if name == "macos" && !image.exists() {
+            let newest = Self::all()
+                .into_iter()
+                .filter(|i| i.os == Os::Macos)
+                .max_by_key(|i| i.version.parse::<u32>().unwrap_or(0));
             if let Some(i) = newest {
                 return Ok(i);
             }
@@ -215,11 +285,12 @@ impl Image {
             .flatten()
             .filter_map(|e| {
                 let name = e.file_name().to_string_lossy().into_owned();
-                let stem = name.strip_suffix(".qcow2")?;
+                let (stem, ext) = name.rsplit_once('.')?;
                 if stem.ends_with(".snapshot") {
                     return None;
                 }
-                stem.parse().ok()
+                // Only an image's own kind of disk makes it installed.
+                stem.parse().ok().filter(|i: &Self| i.os.disk_ext() == ext)
             })
             .collect();
         out.sort_by_key(|i| i.to_string());
@@ -231,7 +302,13 @@ impl Image {
     }
 
     pub fn disk(&self) -> PathBuf {
-        self.file(".qcow2")
+        self.file(&format!(".{}", self.os.disk_ext()))
+    }
+
+    /// A macOS image's hardware model and machine identifier. Every VM of the image has them:
+    /// its disk is bound to them, and saved memory only restores into the same machine.
+    pub fn identity(&self) -> PathBuf {
+        self.file(".identity")
     }
 
     pub fn vars(&self) -> PathBuf {
@@ -246,7 +323,7 @@ impl Image {
     /// The image as captured with the desktop already running, plus its saved RAM,
     /// so clones resume instead of booting.
     pub fn snapshot_disk(&self) -> PathBuf {
-        self.file(".snapshot.qcow2")
+        self.file(&format!(".snapshot.{}", self.os.disk_ext()))
     }
 
     pub fn snapshot_vars(&self) -> PathBuf {
@@ -337,6 +414,7 @@ impl fmt::Display for Os {
             Os::Windows => "windows",
             Os::Ubuntu => "ubuntu",
             Os::Arch => "arch",
+            Os::Macos => "macos",
         })
     }
 }
@@ -348,7 +426,8 @@ impl FromStr for Os {
             "windows" => Ok(Os::Windows),
             "ubuntu" => Ok(Os::Ubuntu),
             "arch" => Ok(Os::Arch),
-            _ => bail!("unknown os '{s}' (windows|ubuntu|arch)"),
+            "macos" => Ok(Os::Macos),
+            _ => bail!("unknown os '{s}' (windows|ubuntu|arch|macos)"),
         }
     }
 }
@@ -547,7 +626,11 @@ impl Instance {
     }
 
     pub fn disk(&self) -> PathBuf {
-        self.dir.join("disk.qcow2")
+        self.dir.join(self.os.disk_name())
+    }
+    /// A macOS VM's copy of `Image::identity`.
+    pub fn identity(&self) -> PathBuf {
+        self.dir.join("identity")
     }
     pub fn vars(&self) -> PathBuf {
         self.dir.join("vars.fd")
@@ -590,8 +673,8 @@ impl Instance {
         None
     }
 
-    /// Whether `pid` is a QEMU process launched for this instance (its argv names this
-    /// instance's dir), guarding signals against a recycled pid. None when `ps` can't run.
+    /// Whether `pid` is a QEMU process (or, for macOS, the helper `vz` runs a VM in) launched
+    /// for this instance (its argv names this instance's dir), guarding signals against a recycled pid. None when `ps` can't run.
     fn pid_is_our_qemu(&self, pid: i32) -> Option<bool> {
         let out = std::process::Command::new("ps")
             .args(["-ww", "-o", "command=", "-p", &pid.to_string()])
@@ -600,7 +683,7 @@ impl Instance {
         let cmd = String::from_utf8_lossy(&out.stdout);
         // The directory with its trailing slash: VM `a`'s path is a prefix of VM `ab`'s.
         Some(
-            cmd.contains("qemu-system")
+            (cmd.contains("qemu-system") || cmd.contains(&format!(" {} ", crate::vz::RUN_COMMAND)))
                 && (cmd.contains(&format!("{}/", self.dir.display()))
                     || cmd.contains(&*self.qmp_socket().to_string_lossy())),
         )
@@ -1163,6 +1246,17 @@ mod tests {
     }
 
     #[test]
+    fn macos_disks_are_raw_images() {
+        let name = |p: std::path::PathBuf| p.file_name().unwrap().to_string_lossy().into_owned();
+        let i: Image = "macos-26".parse().unwrap();
+        assert_eq!(name(i.disk()), "macos-26.img");
+        assert_eq!(name(i.snapshot_disk()), "macos-26.snapshot.img");
+        assert_eq!(name(i.identity()), "macos-26.identity");
+        assert_eq!(Os::Macos.disk_name(), "disk.img");
+        assert_eq!(Os::Ubuntu.disk_name(), "disk.qcow2");
+    }
+
+    #[test]
     fn parses_image_names() {
         let i: Image = "ubuntu".parse().unwrap();
         assert_eq!((i.os, i.to_string()), (Os::Ubuntu, "ubuntu-24.04".into()));
@@ -1176,10 +1270,21 @@ mod tests {
         }
         assert_eq!(
             "Ubuntu-22.04".parse::<Image>().err().map(|e| e.to_string()),
-            Some("unknown os 'Ubuntu' (windows|ubuntu|arch)".into())
+            Some("unknown os 'Ubuntu' (windows|ubuntu|arch|macos)".into())
         );
         assert!("ubuntu-../x".parse::<Image>().is_err());
-        assert!("macos".parse::<Image>().is_err());
+        let i: Image = "macos".parse().unwrap();
+        assert_eq!((i.os, i.pinned(), i.x86_apps()), (Os::Macos, false, false));
+        assert_eq!("macos-26".parse::<Image>().unwrap().to_string(), "macos-26");
+        for bad in [
+            "macos-13",
+            "macos-26.1",
+            "macos-tahoe",
+            "macos-",
+            "macos-x86apps",
+        ] {
+            assert!(bad.parse::<Image>().is_err(), "{bad}");
+        }
 
         let i: Image = "ubuntu-x86apps".parse().unwrap();
         assert_eq!(i.to_string(), "ubuntu-24.04-x86apps");

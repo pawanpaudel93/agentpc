@@ -140,6 +140,15 @@ pub fn start(inst: &Instance, extra: &[String]) -> Result<()> {
     launch(inst, extra, None, false)
 }
 
+/// Start a macOS VM's helper (`vz`), which stands where QEMU does.
+pub fn launch_macos(inst: &Instance, incoming: Option<&Path>, boot: crate::vz::Boot) -> Result<()> {
+    ensure_down(inst)?;
+    let mut cmd = Command::new(crate::vz::helper()?);
+    cmd.args(crate::vz::run_args(inst, incoming, boot));
+    // Its control socket opens once the VM runs; restoring memory comes before that.
+    spawn(inst, cmd, Duration::from_secs(240))
+}
+
 /// Boot the Windows installer. WinPE has no virtio-gpu driver, so it gets ramfb.
 pub fn start_windows_installer(inst: &Instance, extra: &[String]) -> Result<()> {
     launch(inst, extra, None, true)
@@ -263,18 +272,26 @@ fn wait_for_migration(
     }
 }
 
+/// Refuse to relaunch a VM that's already up, rather than unlinking a live control socket.
+fn ensure_down(inst: &Instance) -> Result<()> {
+    if Qmp::connect(inst).is_ok() {
+        bail!("{} is already running", inst.name);
+    }
+    let _ = std::fs::remove_file(inst.qmp_socket());
+    Ok(())
+}
+
 fn launch(
     inst: &Instance,
     extra: &[String],
     incoming: Option<&Path>,
     installer: bool,
 ) -> Result<()> {
-    let d = &inst.dir;
-    // Refuse to relaunch a VM that's already up, rather than unlinking a live control socket.
-    if Qmp::connect(inst).is_ok() {
-        bail!("{} is already running", inst.name);
+    if inst.os == Os::Macos {
+        return launch_macos(inst, incoming, crate::vz::Boot::Normal);
     }
-    let _ = std::fs::remove_file(inst.qmp_socket());
+    let d = &inst.dir;
+    ensure_down(inst)?;
     let machine = match incoming {
         Some(state) => resume_machine(state),
         None => machine_type(),
@@ -336,11 +353,11 @@ fn launch(
                 inst.disk().display()
             ));
         }
+        Os::Macos => unreachable!("macOS VMs don't run in QEMU"),
     }
     if let Some(state) = incoming {
         args.extend(["-incoming".into(), format!("file:{}", state.display())]);
     }
-    let log_file = std::fs::File::create(d.join("qemu.log"))?;
     let mut cmd = Command::new(qemu_bin()?);
     if inst.image.x86_apps() {
         match hvf_tso() {
@@ -405,21 +422,33 @@ fn launch(
         .arg(format!("file:{}", d.join("serial.log").display()))
         .arg("-pidfile")
         .arg(inst.pid_file())
-        .args(extra)
-        .stdin(Stdio::null())
+        .args(extra);
+    spawn(inst, cmd, Duration::from_secs(30))
+}
+
+/// Run a VM's process in the background, logging to `qemu.log`, and wait up to `limit` for its
+/// control socket.
+fn spawn(inst: &Instance, mut cmd: Command, limit: Duration) -> Result<()> {
+    let log_path = inst.dir.join("qemu.log");
+    let log_file = std::fs::File::create(&log_path)?;
+    let program = match inst.os {
+        Os::Macos => "the virtualization helper",
+        Os::Windows | Os::Ubuntu | Os::Arch => "qemu",
+    };
+    cmd.stdin(Stdio::null())
         .stdout(log_file.try_clone()?)
         .stderr(log_file)
         // Own process group: Ctrl-C in the CLI must not take the VM down.
         .process_group(0);
     // Spawned detached rather than with -daemonize: QEMU's fork-based daemonizing
     // crashes during RAM snapshot save/restore under HVF.
-    let mut child = cmd.spawn().context("spawn qemu")?;
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut child = cmd.spawn().with_context(|| format!("spawn {program}"))?;
+    let deadline = Instant::now() + limit;
     while !inst.qmp_socket().exists() {
         if let Some(st) = child.try_wait()? {
-            let log = std::fs::read_to_string(d.join("qemu.log")).unwrap_or_default();
+            let log = std::fs::read_to_string(&log_path).unwrap_or_default();
             bail!(
-                "qemu exited while starting {} ({st}): {}",
+                "{program} exited while starting {} ({st}): {}",
                 inst.name,
                 log.trim()
             );
@@ -428,7 +457,10 @@ fn launch(
             // Don't leave a wedged QEMU holding the slot's ports and the disk.
             let _ = child.kill();
             let _ = child.wait();
-            bail!("qemu did not open its control socket for {}", inst.name);
+            bail!(
+                "{program} did not open its control socket for {}",
+                inst.name
+            );
         }
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -676,7 +708,7 @@ impl Qmp {
         Self::connect_path_until(&inst.qmp_socket(), deadline)
     }
 
-    fn connect_path_until(path: &Path, deadline: Instant) -> Result<Self> {
+    pub(crate) fn connect_path_until(path: &Path, deadline: Instant) -> Result<Self> {
         // A local Unix-socket connect returns at once (accepted, or refused with no
         // listener); the deadline then bounds every read and write below.
         if deadline <= Instant::now() {

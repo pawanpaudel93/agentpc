@@ -66,6 +66,9 @@ pub fn push(image: &Image) -> Result<()> {
     if os == Os::Windows {
         bail!("Windows images can't be redistributed (Microsoft license); users build their own");
     }
+    if os == Os::Macos {
+        bail!("macOS images can't be redistributed (Apple license); users build their own");
+    }
     let cmd = crate::setup::cmd_name();
     // Its tag already carries a date; pushing would add a second one.
     if image.pinned() {
@@ -254,6 +257,12 @@ pub(crate) fn pull_locked(image: &Image) -> Result<()> {
     if image.os == Os::Windows {
         bail!(
             "Windows images aren't published (Microsoft license); run: {} image build {image}",
+            crate::setup::cmd_name()
+        );
+    }
+    if image.os == Os::Macos {
+        bail!(
+            "macOS images aren't published (Apple license); run: {} image build {image}",
             crate::setup::cmd_name()
         );
     }

@@ -461,6 +461,7 @@ pub fn doctor() -> Result<bool> {
                 Os::Windows => format!("{cmd} image build windows"),
                 Os::Ubuntu => format!("{cmd} image pull ubuntu (or {cmd} image build ubuntu)"),
                 Os::Arch => format!("{cmd} image pull arch (or {cmd} image build arch)"),
+                Os::Macos => format!("{cmd} image build macos"),
             };
             println!("  info {os}: none yet — build or pull one: {hint}");
         }
@@ -631,12 +632,13 @@ fn scratch_image(name: &str) -> Option<Image> {
 
 /// The image a half-written file in `images/` belongs to: `<image>.qcow2.tmp`,
 /// `<image>.snapshot.qcow2.tmp`, `<image>.snapshot.state.tmp` (and its `.machine` sidecar),
-/// `<image>.vars.fd.tmp`.
+/// `<image>.vars.fd.tmp`; a macOS image's disks end in `.img`.
 fn tmp_image(name: &str) -> Option<Image> {
     let s = name.strip_suffix(".machine").unwrap_or(name);
     let s = s.strip_suffix(".tmp")?;
     let s = s
         .strip_suffix(".qcow2")
+        .or_else(|| s.strip_suffix(".img"))
         .or_else(|| s.strip_suffix(".state"))
         .or_else(|| s.strip_suffix(".vars.fd"))?;
     s.strip_suffix(".snapshot").unwrap_or(s).parse().ok()
@@ -653,8 +655,11 @@ fn image_of_file(name: &str) -> Option<Image> {
         ".snapshot.state",
         ".snapshot.vars.fd",
         ".snapshot.qcow2",
+        ".snapshot.img",
         ".vars.fd",
         ".qcow2",
+        ".img",
+        ".identity",
         ".json",
     ]
     .iter()
@@ -832,7 +837,7 @@ pub fn clean(dry_run: bool) -> Result<String> {
     }
 
     // Half-written image files from a crashed build, pull or snapshot (`.qcow2.tmp`,
-    // `.state.tmp` and its `.tmp.machine` sidecar).
+    // `.img.tmp`, `.state.tmp` and its `.tmp.machine` sidecar).
     for e in std::fs::read_dir(images_dir())
         .into_iter()
         .flatten()
@@ -885,6 +890,17 @@ pub fn clean(dry_run: bool) -> Result<String> {
         .flatten()
         .filter_map(|e| Instance::load(&e.file_name().to_string_lossy()).ok())
         .any(|i| i.image.x86_apps() && i.running());
+    // Helpers of macOS VMs, likewise: one may be running from another build's file.
+    let helper_in_use = std::fs::read_dir(instances_dir())
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| Instance::load(&e.file_name().to_string_lossy()).ok())
+        .any(|i| i.os == Os::Macos && i.running());
+    let current_helper = crate::vz::helper_path()
+        .ok()
+        .and_then(|p| Some(p.file_name()?.to_string_lossy().into_owned()))
+        .unwrap_or_default();
     let current_tso = crate::qemu::hvf_tso_path();
     let current_tso = current_tso
         .file_name()
@@ -896,6 +912,14 @@ pub fn clean(dry_run: bool) -> Result<String> {
         .flatten()
     {
         let name = e.file_name().to_string_lossy().into_owned();
+        if crate::vz::stale_helper(&name, &current_helper) {
+            if helper_in_use {
+                in_use.push(e.path());
+            } else {
+                targets.push((e.path(), "macOS VM helper of another agentpc version"));
+            }
+            continue;
+        }
         if !stale_tso_lib(&name, &current_tso) {
             continue;
         }
@@ -935,7 +959,7 @@ pub fn clean(dry_run: bool) -> Result<String> {
     };
     for p in &in_use {
         let by = if p.starts_with(home().join("lib")) {
-            "an x86apps VM is running"
+            "a VM that may be using it is running"
         } else {
             "in use by a running build, pull or push"
         };
@@ -946,7 +970,10 @@ pub fn clean(dry_run: bool) -> Result<String> {
     for image in Image::all().into_iter().filter(|i| !used.contains(i)) {
         let size = ["", ".snapshot"]
             .iter()
-            .map(|s| disk_use(&image.disk().with_file_name(format!("{image}{s}.qcow2"))))
+            .map(|s| {
+                let name = format!("{image}{s}.{}", image.os.disk_ext());
+                disk_use(&image.disk().with_file_name(name))
+            })
             .sum::<u64>()
             + disk_use(&image.snapshot_state());
         out += &format!(
@@ -1354,6 +1381,7 @@ mod tests {
             ("ubuntu-24.04.snapshot.qcow2.tmp", "ubuntu-24.04"),
             ("arch-rolling.snapshot.state.tmp", "arch-rolling"),
             ("ubuntu-24.04-x86apps.vars.fd.tmp", "ubuntu-24.04-x86apps"),
+            ("macos-26.snapshot.img.tmp", "macos-26"),
             (
                 "windows-11-25h2.snapshot.state.tmp.machine",
                 "windows-11-25h2",
@@ -1368,6 +1396,9 @@ mod tests {
             ("ubuntu-26.04.snapshot.state.machine", "ubuntu-26.04"),
             ("arch-rolling.snapshot.vars.fd", "arch-rolling"),
             ("windows-11-25h2.qcow2", "windows-11-25h2"),
+            ("macos-26.img", "macos-26"),
+            ("macos-26.snapshot.img", "macos-26"),
+            ("macos-26.identity", "macos-26"),
             ("ubuntu-24.04-x86apps.json", "ubuntu-24.04-x86apps"),
         ] {
             assert_eq!(name(image_of_file(file)), Some(image.into()), "{file}");
