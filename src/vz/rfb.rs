@@ -69,6 +69,8 @@ pub mod key {
     pub const SHIFT: u32 = 0xffe1;
     /// Command: Apple's server takes Alt for it.
     pub const COMMAND: u32 = 0xffe9;
+    /// The same key on QEMU's server: its keyboard's Windows key.
+    pub const SUPER: u32 = 0xffeb;
 }
 
 /// How long the server may take to answer.

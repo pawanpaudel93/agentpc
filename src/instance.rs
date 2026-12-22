@@ -53,7 +53,8 @@ pub enum Os {
     /// Arch Linux ARM: an XFCE desktop set up like the Ubuntu guest, but with pacman and
     /// Chromium.
     Arch,
-    /// macOS, in Apple's Virtualization framework instead of QEMU (see `vz`).
+    /// macOS: on a Mac in Apple's Virtualization framework (see `vz`), on x86_64 Linux in QEMU
+    /// (see `macos_x86`).
     Macos,
 }
 
@@ -62,8 +63,9 @@ pub const ARCH_VERSION: &str = "rolling";
 
 /// The oldest macOS release agentpc makes VMs of: also the oldest host that can run them.
 pub const MACOS_MIN: u32 = 14;
-/// What a bare `macos` means where the host's own release can't be read (not a Mac).
-const MACOS_FALLBACK: u32 = 26;
+/// What a bare `macos` means on Linux, or where a Mac's own release can't be read. In QEMU
+/// macOS 26 is reported to be much slower than 15.
+const MACOS_FALLBACK: u32 = if crate::host::MACOS { 26 } else { 15 };
 
 /// The major release of the macOS this runs on (`26` for 26.5.1), if it is a Mac.
 pub fn host_macos_major() -> Option<u32> {
@@ -105,13 +107,16 @@ impl Os {
         }
     }
 
+    /// Whether VMs of this OS run in Apple's Virtualization framework (`vz`): macOS on a Mac.
+    /// All others run in QEMU.
+    pub fn in_vz(self) -> bool {
+        self == Os::Macos && crate::host::MACOS
+    }
+
     /// The extension of this OS's disks. QEMU guests have qcow2 overlays; Apple's framework
     /// only takes raw images, which are sparse files copied as APFS clones.
     pub fn disk_ext(self) -> &'static str {
-        match self {
-            Os::Macos => "img",
-            Os::Windows | Os::Ubuntu | Os::Arch => "qcow2",
-        }
+        if self.in_vz() { "img" } else { "qcow2" }
     }
 
     /// The name of the disk in an instance's directory and in its checkpoints'.
@@ -1357,13 +1362,14 @@ mod tests {
     }
 
     #[test]
-    fn macos_disks_are_raw_images() {
+    fn macos_disks_are_raw_images_on_a_mac_only() {
         let name = |p: std::path::PathBuf| p.file_name().unwrap().to_string_lossy().into_owned();
+        let ext = if crate::host::MACOS { "img" } else { "qcow2" };
         let i: Image = "macos-26".parse().unwrap();
-        assert_eq!(name(i.disk()), "macos-26.img");
-        assert_eq!(name(i.snapshot_disk()), "macos-26.snapshot.img");
+        assert_eq!(name(i.disk()), format!("macos-26.{ext}"));
+        assert_eq!(name(i.snapshot_disk()), format!("macos-26.snapshot.{ext}"));
         assert_eq!(name(i.identity()), "macos-26.identity");
-        assert_eq!(Os::Macos.disk_name(), "disk.img");
+        assert_eq!(Os::Macos.disk_name(), format!("disk.{ext}"));
         assert_eq!(Os::Ubuntu.disk_name(), "disk.qcow2");
     }
 

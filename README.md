@@ -109,7 +109,8 @@ agentpc builds on ARM64 and x86_64 Linux and starts VMs with KVM there, but isn'
 - Windows images are built from the ISO for the computer's processor type: `agentpc image build
   windows` downloads Microsoft's x64 or ARM64 one. On x86_64 only 25H2 has a download; other
   releases need `--iso <path>`. Unpacking the drivers needs `xz`.
-- macOS images can't be built on Linux yet.
+- macOS VMs are written for x86_64 computers only, and **not yet tried on a real one**. See
+  [macOS on Linux](#macos-on-linux).
 
 ## Quick start
 
@@ -678,6 +679,37 @@ already running — then rerun the command. If its reply was `connection_lost` w
   the disk only and says so; `restore` then boots it.
 - **Images stay on your Mac.** Apple's license doesn't allow redistributing them, so `image pull` and
   `image push` refuse macOS.
+
+### macOS on Linux
+
+Experimental: the build has only been run with a stand-in for macOS, not with macOS itself.
+
+**Apple's license allows macOS only on Apple-branded computers**, and in VMs only on ones already
+running macOS. agentpc includes no Apple software; whether you may do this on your computer is for
+you to know, and the build doesn't start without `--accept-apple-license`.
+
+An x86_64 computer needs:
+
+- a processor with AVX2 (Intel from 2013 on, AMD Ryzen), KVM, and 120 GB of free disk;
+- KVM set to ignore unknown processor registers: `echo 'options kvm ignore_msrs=1' | sudo tee
+  /etc/modprobe.d/agentpc-kvm.conf`, then restart;
+- the 64-character key from your Apple computer's SMC chip, in `~/.agentpc/apple-smc-key` or
+  `$AGENTPC_APPLE_SMC_KEY`. agentpc doesn't include it. It is on QEMU's command line, so other
+  users of the computer can see it while a VM runs.
+
+```sh
+agentpc image build macos --accept-apple-license   # macOS 15; macos-26 is the only other release
+agentpc create macos
+```
+
+The build gets Recovery from Apple's server and checks Apple's signature (or takes your own
+`BaseSystem.dmg` with `--iso`), and Recovery downloads and installs macOS. If unpacking it fails,
+install `dmg2img`. VMs start through [OpenCore](https://github.com/acidanthera/OpenCorePkg), which
+agentpc downloads and checks.
+
+If saved memory doesn't bring macOS back on your computer, the build notices: VMs then boot instead
+of resuming, and checkpoints keep the disk only. The two-VM limit and the tips above apply too.
+macOS on ARM64 Linux isn't supported.
 
 ### Arch guest tips
 

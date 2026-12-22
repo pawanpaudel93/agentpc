@@ -332,3 +332,147 @@ fn the_service_probe_needs_no_gnu_timeout() {
     assert_eq!(seen.connect, Connect::Open);
     assert_eq!(seen.http, Some(HttpReply::NoResponse));
 }
+
+/// `diskutil` with the build's 80 GB disk as disk2, its Data volume at $ROOT/data and its EFI
+/// partition at $ROOT/esp.
+const DISKUTIL: &str = r#"#!/bin/bash
+echo "$*" >>"$ROOT/calls"
+case "$*" in
+  "info disk0") echo "   Disk Size:                 67.1 MB (67108864 Bytes) (exactly 131072 512-Byte-Units)" ;;
+  "info disk2") echo "   Disk Size:                 85.9 GB (85899345920 Bytes) (exactly 167772160 512-Byte-Units)" ;;
+  "info disk3s5") echo "   Mount Point:               $ROOT/data" ;;
+  "info disk2s1") echo "   Mount Point:               $ROOT/esp" ;;
+  "apfs list") cat "$ROOT/apfs" ;;
+  info*) echo "Could not find disk"; exit 1 ;;
+esac
+"#;
+
+const APFS: &str = "|   +-> Volume disk3s1 0A\n|   |   APFS Volume Disk (Role):   disk3s1 (System)\n\
+                    |   +-> Volume disk3s5 0B\n|   |   APFS Volume Disk (Role):   disk3s5 (Data)\n";
+
+/// recovery.sh for `stage` in a stand-in for Recovery: what it left as `result`, and its log.
+fn recovery(mac: &Mac, stage: &str) -> (String, String) {
+    use std::os::unix::fs::PermissionsExt;
+    let (root, media) = (mac.0.clone(), mac.0.join("media"));
+    std::fs::create_dir_all(media.join("EFI/OC")).unwrap();
+    std::fs::create_dir_all(media.join("EFI/BOOT")).unwrap();
+    std::fs::create_dir_all(root.join("esp")).unwrap();
+    let guests = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("guests/macos");
+    for f in ["recovery.sh", "firstboot.sh", "firstboot.plist"] {
+        std::fs::copy(guests.join(f), media.join(f)).unwrap();
+    }
+    for (f, body) in [
+        ("stage", stage),
+        ("ssh.pub", "key"),
+        ("final.plist", "final"),
+        ("EFI/OC/config.plist", "setup"),
+        ("EFI/BOOT/BOOTx64.efi", "boot"),
+        ("EFI/BOOT/.contentVisibility", "Disabled"),
+    ] {
+        std::fs::write(media.join(f), body).unwrap();
+    }
+    let none = "#!/bin/bash\n";
+    for (tool, body) in [
+        ("diskutil", DISKUTIL),
+        ("shutdown", none),
+        ("halt", none),
+        ("chown", none),
+        ("sleep", none),
+    ] {
+        let p = root.join("bin").join(tool);
+        std::fs::write(&p, body).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let _ = std::fs::remove_dir(root.join("lock"));
+    Command::new("/bin/bash")
+        .arg(media.join("recovery.sh"))
+        .env("PATH", format!("{}/bin:/usr/bin:/bin", root.display()))
+        .env("ROOT", &root)
+        .env("AGENTPC_ROOT", &root)
+        .env("AGENTPC_LOCK", root.join("lock"))
+        .status()
+        .unwrap();
+    let read = |f| std::fs::read_to_string(media.join(f)).unwrap_or_default();
+    (read("result").trim().into(), read("log"))
+}
+
+#[test]
+fn recovery_installs_macos_on_the_disk_of_the_given_size() {
+    use std::os::unix::fs::PermissionsExt;
+    let mac = Mac::new("install");
+    let (result, log) = recovery(&mac, "install 1234");
+    assert_eq!(result, "failed: no disk of 1234 bytes", "{log}");
+    assert!(
+        !std::fs::read_to_string(mac.0.join("calls"))
+            .unwrap()
+            .contains("erase")
+    );
+
+    let (result, _) = recovery(&mac, "install 85899345920");
+    assert_eq!(result, "failed: Recovery has no macOS installer");
+
+    let tools = mac.0.join("Install macOS Sequoia.app/Contents/Resources");
+    std::fs::create_dir_all(&tools).unwrap();
+    let tool = tools.join("startosinstall");
+    std::fs::write(&tool, "#!/bin/bash\necho \"$*\" >\"$ROOT/installed\"\n").unwrap();
+    std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let (result, _) = recovery(&mac, "install 85899345920");
+    assert_eq!(result, "failed: the macOS installer did not restart the VM");
+    let calls = std::fs::read_to_string(mac.0.join("calls")).unwrap();
+    assert!(
+        calls.contains("eraseDisk APFS Macintosh HD GPT disk2\n"),
+        "{calls}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(mac.0.join("installed")).unwrap(),
+        "--agreetolicense --volume /Volumes/Macintosh HD\n"
+    );
+}
+
+#[test]
+fn recovery_sets_up_the_installed_system() {
+    let mac = Mac::new("configure");
+    std::fs::write(mac.0.join("apfs"), "").unwrap();
+    let configure = || recovery(&mac, "configure 85899345920");
+    assert_eq!(configure().0, "incomplete: no Data volume");
+    std::fs::write(mac.0.join("apfs"), APFS).unwrap();
+    assert_eq!(configure().0, "incomplete: no user database");
+
+    let data = mac.0.join("data");
+    std::fs::create_dir_all(data.join("private/var/db/dslocal/nodes/Default/users")).unwrap();
+    let (result, log) = configure();
+    assert_eq!(result, "ok", "{log}");
+    for f in [
+        "data/private/var/db/.AppleSetupDone",
+        "data/private/var/db/agentpc/firstboot.sh",
+        "data/private/var/db/agentpc/ssh.pub",
+        "data/Library/LaunchDaemons/com.agentpc.firstboot.plist",
+        "esp/EFI/BOOT/BOOTx64.efi",
+        "esp/EFI/BOOT/.contentVisibility",
+    ] {
+        assert!(mac.0.join(f).exists(), "{f}");
+    }
+    let config = std::fs::read_to_string(mac.0.join("esp/EFI/OC/config.plist")).unwrap();
+    assert_eq!(config, "final");
+}
+
+/// The numbers macos.rs writes for a build on a Mac (`login_stamp`).
+#[test]
+fn the_first_boot_script_numbers_a_release_as_macos_does() {
+    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("guests/macos/firstboot.sh");
+    let stamps = |version: &str, build: &str| {
+        let out = Command::new("/bin/bash")
+            .args(["-c", r#". "$0"; stamps "$1" "$2""#])
+            .arg(&script)
+            .args([version, build])
+            .env("AGENTPC_SOURCE", "1")
+            .output()
+            .unwrap();
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    };
+    assert_eq!(stamps("27.0", "26A428"), "452984832 54539648");
+    assert_eq!(stamps("15.7.3", "24G419"), "252117760 50738272");
+    for build in ["24G419a", "24G5419", "", "G"] {
+        assert_eq!(stamps("15.7.3", build), "", "{build}");
+    }
+}

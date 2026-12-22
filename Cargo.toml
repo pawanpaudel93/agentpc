@@ -32,6 +32,7 @@ tiny_http = "0.12.0"
 tokio = { version = "1.53.1", features = ["full"] }
 tokio-tungstenite = "0.30"
 toml_edit = "0.25.15"
+zip = { version = "9.7.3", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 # macOS VMs run in Apple's Virtualization framework (src/vz/host.rs).
 [target.'cfg(target_os = "macos")'.dependencies]

@@ -7,6 +7,7 @@ mod image;
 mod instance;
 mod jobs;
 mod macos;
+mod macos_x86;
 mod mcp;
 mod ops;
 mod qemu;
@@ -269,7 +270,8 @@ Dated builds (ubuntu-24.04-YYYYMMDD, arch-rolling-x86apps-YYYYMMDD, ...) can onl
 Build and rm refuse while a running build uses the image (an Arch build runs in a clone of
 the Ubuntu image); rm also while a pull or snapshot of it runs.
 ISOs are checksum-verified. --iso installs your own: it must match a release name above,
-or use any other name (windows-custom). For macOS it is a restore image (.ipsw) of that release.")]
+or use any other name (windows-custom). For macOS it is a restore image (.ipsw) of that release
+(on Linux, its Recovery: BaseSystem.dmg).")]
     Build {
         /// Image to build, e.g. ubuntu, ubuntu-22.04, ubuntu-x86apps, arch, arch-x86apps, windows, windows-11-24h2, macos
         image: String,
@@ -278,6 +280,9 @@ or use any other name (windows-custom). For macOS it is a restore image (.ipsw) 
         /// image (.ipsw; default: an earlier download, else Apple's)
         #[arg(long)]
         iso: Option<PathBuf>,
+        /// macOS on Linux: you have read Apple's license and may run macOS on this computer
+        #[arg(long)]
+        accept_apple_license: bool,
     },
     /// Download a published image, e.g. ubuntu-22.04, ubuntu-x86apps, arch or arch-x86apps
     /// (Windows and macOS can't be redistributed); pulling again after a failure resumes it
@@ -452,7 +457,18 @@ fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Cmd::Image(cmd) => match cmd {
-            ImageCmd::Build { image: i, iso } => image::build(&i.parse()?, iso),
+            ImageCmd::Build {
+                image: i,
+                iso,
+                accept_apple_license,
+            } => {
+                let image: Image = i.parse()?;
+                if image.os == instance::Os::Macos && !host::MACOS {
+                    image::check_buildable(&image)?;
+                    macos_x86::require_consent(&image, accept_apple_license)?;
+                }
+                image::build(&image, iso)
+            }
             ImageCmd::Pull { image: i } => registry::pull(&i.parse()?),
             ImageCmd::Push { image: i } => registry::push(&i.parse()?),
             ImageCmd::Ls => out(image::list()),

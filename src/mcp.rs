@@ -103,7 +103,7 @@ A macOS guest (os \"macos\") has bash with passwordless sudo, Safari and Google 
 {\"bundle_id\": \"com.google.Chrome\", \"urls\": [\"<url>\"]}; prefer bundle_id to name). Homebrew
 and the Xcode tools are not installed. System Integrity Protection is off. Apple allows two
 running macOS VMs per Mac: stop or delete one before starting a third. Only the user can build
-the image (agentpc image build macos).
+the image (agentpc image build macos, which on Linux first says what it needs).
 
 Desktop tools come from cua-driver on every OS: launch_app returns a pid and window_ids;
 get_window_state(pid, window_id) returns numbered elements and a snapshot_id to pass with

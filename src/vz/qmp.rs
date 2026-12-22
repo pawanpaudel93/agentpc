@@ -216,8 +216,14 @@ mod tests {
         use crate::qemu;
         let dir = std::env::temp_dir().join(format!("agentpc-vzqmp-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let image: Image = "macos-26".parse().unwrap();
-        let inst = Instance {
+        // On Linux a macOS VM runs in QEMU, with rules of its own (below).
+        let name = if crate::host::MACOS {
+            "macos-26"
+        } else {
+            "ubuntu-24.04"
+        };
+        let image: Image = name.parse().unwrap();
+        let mut inst = Instance {
             name: "vm".into(),
             os: image.os,
             image,
@@ -275,6 +281,21 @@ mod tests {
         assert!(crate::vz::cant_save(
             &qemu::save_state(&inst, &none).unwrap_err()
         ));
+
+        // In QEMU, macOS's memory isn't saved before its image has a snapshot that worked.
+        if !crate::host::MACOS {
+            fake.cant_save.store(false, Ordering::SeqCst);
+            inst.image = "macos-26".parse().unwrap();
+            inst.os = inst.image.os;
+            let seen = AtomicBool::new(false);
+            qemu::checkpoint(&inst, &none, || {
+                seen.store(fake.paused.load(Ordering::SeqCst), Ordering::SeqCst);
+                Ok(())
+            })
+            .unwrap();
+            assert!(seen.load(Ordering::SeqCst) && !none.exists());
+            assert_eq!(qemu::status(&inst), Some(qemu::RunState::Running));
+        }
 
         q.execute("system_powerdown", None).unwrap();
         assert!(fake.powerdown.load(Ordering::SeqCst));
