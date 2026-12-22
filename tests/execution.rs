@@ -1877,12 +1877,8 @@ async fn a_cancellation_after_a_lost_connection_still_stops_the_command() {
     )
     .await
     .unwrap();
-    let member_pid = std::fs::read_to_string(&member).unwrap();
-    let member_alive = std::process::Command::new("kill")
-        .args(["-0", member_pid.trim()])
-        .stderr(std::process::Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success());
+    // The member is in the run's group.
+    let member_alive = group_survives(&pidfile).await;
     kill_group(&pidfile, "-KILL");
     assert_eq!(cleanups.calls(), [StopCause::RequestCancelled]);
     assert!(!member_alive, "the nohup'd member was left running");
