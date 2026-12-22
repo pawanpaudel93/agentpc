@@ -67,7 +67,7 @@ binary that runs VMs with QEMU on Apple's hypervisor (macOS guests in Apple's Vi
 | OS | A macOS version QEMU supports: the current one and, for up to two years, the previous one (tested on macOS 15) |
 | Runtime | [QEMU](https://www.qemu.org) from Homebrew (the installer handles it, installing Homebrew too if needed) |
 | Memory | 4 GB per running Ubuntu or Arch VM, 8 GB per running Windows or macOS VM |
-| Disk | ~10 GB per Ubuntu or Arch image, ~30 GB per Windows image (each including its snapshot); a macOS build needs ~70 GB free, ~18 GB of it for the download, which stays in the cache |
+| Disk | ~10 GB per Ubuntu or Arch image, ~30 GB per Windows image (each including its snapshot); a macOS build needs ~70 GB free, ~18 GB of it for the download, which stays in the cache, on an APFS volume |
 
 ## Installation
 
@@ -197,8 +197,8 @@ pick the server up automatically.
 | `list_jobs` | Find jobs again when their id was lost (a cancelled or disconnected `run_command`, a lost reply): the VM's job records, newest id first, as metadata only (id, kind, state, exit code, stop reason, which records exist, file times), never a command, environment, output or log. `limit` 1 to 100 (default 20); `next_cursor` continues below the last job shown. Read-only |
 | `wait_for_service` | Wait until a TCP port accepts a connection, or an HTTP path answers its expected status (default 200, redirects not followed), on the VM's own `127.0.0.1`; `timeout_seconds` 1 to 120 (default 30). Optionally ends early when a `run_command` `job_id` is proven to have failed. Read-only: it never stops or restarts the service or the job |
 | `stop_job` | Stop a background job (or a foreground run's `job_id`) and everything it started (on Linux its systemd scope, which processes that detach stay in, when the guest has a user manager, else the processes marked with the job and their descendants; on Windows its process tree). For a job that already exited, it stops only what the job left running |
-| `upload_file` / `download_file` | Copy files or folders between your Mac and a VM |
-| `forward_port` | Reach a server running in a VM from your Mac (TCP over an SSH tunnel, works even for servers bound to the guest's own `127.0.0.1`; or `protocol: "udp"` for a UDP server listening on `0.0.0.0`) |
+| `upload_file` / `download_file` | Copy files or folders between your Mac and a VM (to and from macOS VMs, folders keep their symbolic links) |
+| `forward_port` | Reach a server running in a VM from your Mac (TCP over an SSH tunnel, works even for servers bound to the guest's own `127.0.0.1`, or on macOS `::1`; or `protocol: "udp"` for a UDP server listening on `0.0.0.0`) |
 | `list_forwards` / `delete_forward` | List a VM's active port forwards / stop one by its host port (and optional protocol) |
 | `read_vm_log` | Read the tail of a VM's `qemu` or `serial` log, for when a VM won't boot or the desktop is unreachable |
 | `list_desktop_tools` | List the desktop-control tools inside a VM, with each one's required arguments and whether it's read-only (or one tool's full schema, with its annotations); a wrong name returns close matches |
@@ -279,8 +279,8 @@ blocks see no extra output. Read the typed fields and `isError`; the full contra
   best effort, not an immutable history: records age out, and a huge job directory keeps only its first
   entries (`scan_truncated`), so jobs may be missing. A `queued`, `missing` or `unknown` entry is
   unresolved, not proof the command never started. Cancelling the call abandons only the listing.
-- **`wait_for_service`:** polls only the VM's own IPv4 `127.0.0.1` (never another host, a URL or a
-  proxy). `protocol: "tcp"` (default) is ready when a connection is accepted; `"http"` is ready when one
+- **`wait_for_service`:** polls only the VM's own IPv4 `127.0.0.1` (and `::1` on macOS; never another
+  host, a URL or a proxy). `protocol: "tcp"` (default) is ready when a connection is accepted; `"http"` is ready when one
   `GET path` (`/` by default, a path not a URL; no credentials in it, because it is echoed in the result
   and visible in the VM's process list) returns `expected_status` (default 200). `path` and
   `expected_status` are HTTP-only and refused with `tcp`. Redirects are not followed, and no response
@@ -471,7 +471,7 @@ registry-side immutable tags, a tag check and creation are not atomic.
 
 | Variable | Default | Description |
 | --- | --- | --- |
-| `AGENTPC_HOME` | `~/.agentpc` | Where images, VMs, keys and caches live |
+| `AGENTPC_HOME` | `~/.agentpc` | Where images, VMs, keys and caches live. macOS VMs need it on an APFS volume |
 | `AGENTPC_IMAGE_REPO` | `ghcr.io/pawanpaudel93/agentpc` | Package for `image pull`/`push` (tagged by image name) |
 | `WIN_ISO` | an earlier download, a matching ISO in `~/Downloads`, else a download | Windows ISO used by `image build windows-…` without `--iso` |
 
@@ -585,7 +585,8 @@ Mac's network (a VPN or proxy configured on the Mac applies to a VM's outbound t
 
 - **Reach a server in a VM from the Mac:** `agentpc forward <name> <guest-port> [host-port]`
   (MCP: `forward_port`), then connect to `127.0.0.1:<host-port>`. It tunnels over SSH, so it
-  reaches a server bound to the guest's own `127.0.0.1` and the Windows firewall doesn't apply.
+  reaches a server bound to the guest's own `127.0.0.1` (or, on macOS, to `::1`, which is what
+  `localhost` means to Vite and Node there) and the Windows firewall doesn't apply.
   A forward lasts until the VM stops or you remove it (`--rm <host-port>` / `delete_forward`);
   `--list` (MCP: `list_forwards`) shows a VM's forwards.
 - **UDP servers** (games, DNS, QUIC, relays): add `--udp` (MCP: `protocol: "udp"`). A UDP
@@ -645,6 +646,11 @@ already running — then rerun the command. If its reply was `connection_lost` w
 
 - **Two at a time.** Apple allows two running macOS VMs per Mac; `create` and `start` refuse a third.
 - **No newer than your Mac.** A Mac can only install its own macOS release or an older one.
+- **On APFS.** `~/.agentpc` (or `AGENTPC_HOME`) must be on an APFS volume: anywhere else each copy of
+  a VM's disk would take its full 80 GB, so agentpc refuses.
+- **On a Mac used only over SSH**, log in once at its screen (Screen Sharing works) and unlock the
+  login keychain (`security unlock-keychain login.keychain`). Apple's framework needs both, and its
+  own error may not say so.
 - **System Integrity Protection is off** in the guest (see [How it works](#how-it-works)), so don't
   test there what depends on it.
 - **Clean install.** Homebrew and the Xcode command line tools aren't installed; bash is 3.2 and the
@@ -752,8 +758,8 @@ To only reclaim disk space, `agentpc clean` deletes what can be downloaded again
   only given out when the server on port 8100 is agentpc's own. Commands verify
   the viewer with a fresh HMAC-SHA256 challenge; the private identity key is never served
   over HTTP, and an observed response cannot authenticate a different challenge.
-- macOS VMs have System Integrity Protection off, and SSH sessions in them may record the screen and
-  control apps. This changes the guest only, never your Mac.
+- macOS VMs have System Integrity Protection off, and SSH sessions in them may record the screen,
+  control apps and read all files; apps may reach the Mac (`10.0.2.2`) without asking. This changes the guest only, never your Mac.
 - To keep agents unblocked, Windows VMs have UAC prompts, SmartScreen and Windows Update turned
   off. Don't use them for anything that needs those protections.
 - VMs can reach the internet and, through its gateway `10.0.2.2`, services on your Mac. Create

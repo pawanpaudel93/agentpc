@@ -35,8 +35,8 @@ curl -fsSL https://agentpc.pawanpaudel.com.np/install.sh | sh
 | `list_jobs(name, limit?, cursor?)` | Find jobs again when their id was lost (a cancelled or disconnected `run_command`): the VM's job records, newest id first, metadata only, never a command or output. `limit` 1 to 100 (default 20); `next_cursor` continues. Read-only. See "Finding jobs again" |
 | `wait_for_service(name, guest_port, protocol?, timeout_seconds?, path?, expected_status?, job_id?)` | Wait until a TCP port accepts a connection, or an HTTP path answers its expected status, on the VM's own `127.0.0.1`. `timeout_seconds` 1 to 120 (default 30). Read-only: never stops the service or a job. See "Waiting for a service" |
 | `stop_job(name, id)` | Stop a background job (or a foreground run's `job_id`) and everything it started; for an exited job, only what it left running |
-| `upload_file` / `download_file` | Copy files or folders between this Mac and a VM |
-| `forward_port(name, guest_port, host_port?, protocol?)` | Reach a server in the VM from the Mac at `127.0.0.1:<host_port>` (a free port if omitted). TCP (default) is an SSH tunnel: reaches a server on the guest's own `127.0.0.1`. `protocol: "udp"` is a QEMU host forward: the guest server must listen on `0.0.0.0`; not on offline VMs. Lasts until the VM stops |
+| `upload_file` / `download_file` | Copy files or folders between this Mac and a VM. To and from macOS VMs, folders keep their symbolic links, so an app keeps its signature |
+| `forward_port(name, guest_port, host_port?, protocol?)` | Reach a server in the VM from the Mac at `127.0.0.1:<host_port>` (a free port if omitted). TCP (default) is an SSH tunnel: reaches a server on the guest's own `127.0.0.1` (on macOS also `::1`, where `localhost` servers listen). `protocol: "udp"` is a QEMU host forward: the guest server must listen on `0.0.0.0`; not on offline VMs. Lasts until the VM stops |
 | `list_forwards(name)` / `delete_forward(name, host_port, protocol?)` | List a VM's forwards (with protocol) / stop one |
 | `read_vm_log(name, which, tail_lines?)` | Tail a VM's `qemu` or `serial` log when it won't boot or the desktop is unreachable |
 | `list_desktop_tools(name, tool?)` | Desktop-control tools in that VM with their required arguments and read-only marks, or one tool's full schema with its annotations |
@@ -168,7 +168,8 @@ log text or path.
 ## Waiting for a service
 
 `wait_for_service {name, guest_port, protocol?, timeout_seconds?, path?, expected_status?, job_id?}`
-looks only at the VM's own IPv4 `127.0.0.1` (not another host, a URL or a proxy) and is read-only.
+looks only at the VM's own IPv4 `127.0.0.1` (and `::1` on macOS; not another host, a URL or a proxy)
+and is read-only.
 
 - `protocol: "tcp"` (default): ready when a connection is accepted. `"http"`: ready when one `GET path`
   (`/` by default; a path, not a URL; no credentials in it, because it is echoed back and visible in the
@@ -253,6 +254,8 @@ pinned driver's schema). Tools that act still go through `use_desktop_tool`.
   one image share its machine identity (serial number, UUID), which a reply notes when two run together.
 - A `checkpoint_vm` reply of "disk only" means this Mac can't save a macOS VM's memory:
   `restore_vm` then boots it.
+- If a macOS VM can't start on a Mac that is only used over SSH, the user must log in at its screen
+  once (Screen Sharing works) and unlock the login keychain.
 
 ## Ubuntu (desktop tools from cua-driver, XFCE on X11)
 

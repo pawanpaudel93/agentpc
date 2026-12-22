@@ -108,7 +108,7 @@
                 <tr><td>macOS</td><td>A version QEMU supports: the current one and, for up to two years, the previous one (tested on macOS 15).</td></tr>
                 <tr><td>Runtime</td><td>QEMU from Homebrew. The installer handles it, installing Homebrew too if needed.</td></tr>
                 <tr><td>Memory</td><td>4 GB per running Ubuntu or Arch VM, 8 GB per running Windows or macOS VM.</td></tr>
-                <tr><td>Disk</td><td>~10 GB per Ubuntu or Arch image, ~30 GB per Windows image, each including its snapshot. A macOS build needs ~70 GB free, ~18 GB of it for the download, which stays in the cache.</td></tr>
+                <tr><td>Disk</td><td>~10 GB per Ubuntu or Arch image, ~30 GB per Windows image, each including its snapshot. A macOS build needs ~70 GB free, ~18 GB of it for the download, which stays in the cache, on an APFS volume.</td></tr>
               </tbody>
             </table>
           </section>
@@ -248,7 +248,7 @@
               <tbody>
                 <tr>
                   <td>A VM server from the Mac</td>
-                  <td><code translate="no">agentpc forward &lt;name&gt; &lt;guest-port&gt;</code> (MCP: <code translate="no">forward_port</code>), then connect to <code translate="no">127.0.0.1:&lt;host-port&gt;</code>. Works for servers bound to the guest's own <code translate="no">127.0.0.1</code>; the Windows firewall doesn't apply. For a UDP server add <code translate="no">--udp</code> (MCP: <code translate="no">protocol: "udp"</code>); it must listen on <code translate="no">0.0.0.0</code>, and on Windows needs a firewall rule.</td>
+                  <td><code translate="no">agentpc forward &lt;name&gt; &lt;guest-port&gt;</code> (MCP: <code translate="no">forward_port</code>), then connect to <code translate="no">127.0.0.1:&lt;host-port&gt;</code>. Works for servers bound to the guest's own <code translate="no">127.0.0.1</code> (or, on macOS, <code translate="no">::1</code>); the Windows firewall doesn't apply. For a UDP server add <code translate="no">--udp</code> (MCP: <code translate="no">protocol: "udp"</code>); it must listen on <code translate="no">0.0.0.0</code>, and on Windows needs a firewall rule.</td>
                 </tr>
                 <tr>
                   <td>The Mac from a VM</td>
@@ -332,6 +332,8 @@ Stop-Service wuauserv; Set-Service wuauserv -StartupType Disabled</code></pre>
             <h3>macOS guest tips</h3>
             <ul>
               <li><strong>Two at a time.</strong> Apple allows two running macOS VMs per Mac.</li>
+              <li><strong>On APFS.</strong> <code translate="no">~/.agentpc</code> (or <code translate="no">AGENTPC_HOME</code>) must be on an APFS volume: anywhere else each copy of a VM's disk would take its full 80 GB, so agentpc refuses.</li>
+              <li><strong>On a Mac used only over SSH,</strong> log in once at its screen (Screen Sharing works) and unlock the login keychain (<code translate="no">security unlock-keychain login.keychain</code>). Apple's framework needs both, and its own error may not say so.</li>
               <li><strong>System Integrity Protection is off</strong> in the guest: only then can agentpc give the desktop driver its Accessibility and Screen Recording permissions. Don't test there what depends on it.</li>
               <li><strong>Clean install.</strong> Homebrew and the Xcode command line tools aren't installed; bash is 3.2 and the shell tools are BSD's. <code translate="no">agent</code> has passwordless <code translate="no">sudo</code>.</li>
               <li><strong>No Apple Account.</strong> Don't sign in to one: every VM of an image shares the image's machine identity (serial number, UUID). Apple advises against running two such VMs at the same time; agentpc allows it and says so when the second one starts.</li>
