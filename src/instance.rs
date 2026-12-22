@@ -1069,9 +1069,32 @@ pub(crate) fn write_private(path: &Path, contents: &str) -> Result<()> {
     Ok(())
 }
 
-/// True if nothing is bound to `port` on 127.0.0.1 (used to skip busy slots).
+/// True if no program has `port` on this Mac (used to skip busy slots).
 fn port_free(port: u16) -> bool {
-    std::net::TcpListener::bind(("127.0.0.1", port)).is_ok()
+    require_port_free(port).is_ok()
+}
+
+/// Fail if another program has `port` on this Mac, where it would answer in a VM's place. A
+/// listener on every address doesn't stop one on 127.0.0.1 alone, or the other way round, so
+/// each is tried, and so is a connection.
+pub fn require_port_free(port: u16) -> Result<()> {
+    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
+    let local = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+    let taken = TcpStream::connect_timeout(&local, std::time::Duration::from_millis(500)).is_ok()
+        || [
+            local,
+            (Ipv4Addr::UNSPECIFIED, port).into(),
+            (Ipv6Addr::UNSPECIFIED, port).into(),
+        ]
+        .iter()
+        .any(|a| TcpListener::bind(a).is_err_and(|e| e.kind() == std::io::ErrorKind::AddrInUse));
+    if taken {
+        bail!(
+            "port {port} is in use by another program (sudo lsof -nP -iTCP:{port} names it); end \
+             it, or make a new VM, which gets other ports"
+        );
+    }
+    Ok(())
 }
 
 /// Free space in bytes on the volume holding `path`, via `df -k`. `None` if it can't be read.
@@ -1119,6 +1142,20 @@ mod tests {
             std::env::temp_dir().join(format!("agentpc-{label}-{}-{unique}", std::process::id()));
         std::fs::create_dir_all(&path).unwrap();
         path
+    }
+
+    #[test]
+    fn a_port_another_program_has_is_refused() {
+        use std::net::TcpListener;
+        for addr in ["127.0.0.1:0", "0.0.0.0:0"] {
+            let l = TcpListener::bind(addr).unwrap();
+            let port = l.local_addr().unwrap().port();
+            let e = super::require_port_free(port).unwrap_err().to_string();
+            assert!(e.contains(&format!("port {port} is in use")), "{e}");
+            assert!(!super::port_free(port));
+            drop(l);
+            super::require_port_free(port).unwrap();
+        }
     }
 
     #[test]

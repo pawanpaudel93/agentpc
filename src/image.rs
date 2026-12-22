@@ -185,6 +185,9 @@ pub(crate) fn build_locked(image: &Image, iso: Option<PathBuf>) -> Result<()> {
         std::fs::create_dir_all(&d).with_context(|| format!("create {}", d.display()))?;
     }
     crate::instance::secure_home();
+    if os == Os::Macos {
+        crate::vz::require_clones()?;
+    }
     ensure_ssh_key()?;
     // An interrupted build's VM goes first: its disk may be the space that is missing.
     let name = format!("_build-{image}");

@@ -33,7 +33,11 @@ const PROVISIONS: u32 = 27;
 /// Restore images Apple still serves, for releases older than this Mac's (for its own, Apple's
 /// framework names the latest). No checksum is kept: the installer checks every part of a
 /// restore image against Apple's signature.
-const RESTORE_IMAGES: [(u32, &str); 3] = [
+const RESTORE_IMAGES: [(u32, &str); 4] = [
+    (
+        14,
+        "https://updates.cdn-apple.com/2024SummerFCS/fullrestores/062-52859/932E0A8F-6644-4759-82DA-F8FA8DEA806A/UniversalMac_14.6.1_23G93_Restore.ipsw",
+    ),
     (
         15,
         "https://updates.cdn-apple.com/2025SummerFCS/fullrestores/093-10809/CFD6DD38-DAF0-40DA-854F-31AAD1294C6F/UniversalMac_15.6.1_24G90_Restore.ipsw",
@@ -84,16 +88,23 @@ fn url_for(want: u32) -> Result<String> {
             Err(e) => log!("Apple's latest restore image is unknown ({e:#})"),
         }
     }
-    known.map(|(_, url)| url.to_string()).with_context(|| {
-        format!(
-            "no download known for macOS {want}; pass --iso <restore image>.ipsw, or use one of: {}",
-            RESTORE_IMAGES
-                .iter()
-                .map(|(v, _)| format!("macos-{v}"))
-                .collect::<Vec<_>>()
-                .join(", ")
-        )
-    })
+    known
+        .map(|(_, url)| url.to_string())
+        .with_context(|| unknown_release(want, host_macos_major()))
+}
+
+/// Why `want` can't be downloaded, with the releases that can and that this Mac can run.
+fn unknown_release(want: u32, host: Option<u32>) -> String {
+    let mut s = format!("no download known for macOS {want}; pass --iso <restore image>.ipsw");
+    let others: Vec<String> = RESTORE_IMAGES
+        .iter()
+        .filter(|(v, _)| host.is_none_or(|h| *v <= h))
+        .map(|(v, _)| format!("macos-{v}"))
+        .collect();
+    if !others.is_empty() {
+        s += &format!(", or use one of: {}", others.join(", "));
+    }
+    s
 }
 
 /// Apple's file for `url`, kept in the cache; an interrupted download is resumed.
@@ -760,8 +771,15 @@ fn disable_sip(inst: &Instance) -> Result<()> {
         return Ok(());
     }
     log!("turning off System Integrity Protection in Recovery");
-    // Whether there is a language list varies, and a slow Mac can miss a key.
-    for (attempt, language) in [false, true, false, true].into_iter().enumerate() {
+    let shot = cache_dir().join("macos-recovery.png");
+    // An earlier build's would pass for this one's.
+    let _ = std::fs::remove_file(&shot);
+    let mut last = Ok(());
+    // Whether there is a language list varies (mostly there is one), and a slow Mac can miss a key.
+    for (attempt, language) in [true, false, true, false].into_iter().enumerate() {
+        if attempt > 0 {
+            log!("SIP is still on{}; trying again", sip_failure(&last, &shot));
+        }
         // Without this Recovery may ask for a language, or take this Mac's with its keyboard,
         // which types other letters. Set each time: a failed attempt can have chosen another.
         let set = crate::ops::ssh(inst, "sudo -n nvram prev-lang:kbd=en-US:0")?;
@@ -774,8 +792,7 @@ fn disable_sip(inst: &Instance) -> Result<()> {
         qemu::stop(inst)?;
         vz::start(inst, Boot::Recovery)?;
         std::thread::sleep(Duration::from_secs(60 + 30 * (attempt as u64 / 2)));
-        let shot = cache_dir().join("macos-recovery.png");
-        let typed = type_steps(inst, &sip_steps(language), &shot);
+        last = type_steps(inst, &sip_steps(language), &shot);
         // `halt` ends the VM; if the keys went elsewhere it is still up.
         let deadline = Instant::now() + Duration::from_secs(60);
         while inst.running() && Instant::now() < deadline {
@@ -788,19 +805,28 @@ fn disable_sip(inst: &Instance) -> Result<()> {
             let _ = std::fs::remove_file(&shot);
             return Ok(());
         }
-        match typed {
-            Ok(()) => log!(
-                "SIP is still on; trying again (Recovery's screen: {})",
-                shot.display()
-            ),
-            Err(e) => log!("SIP is still on ({e:#}); trying again"),
-        }
     }
     bail!(
         "could not turn off System Integrity Protection, which the desktop driver's permissions \
-         need; Recovery's last screen is in {}",
-        cache_dir().join("macos-recovery.png").display()
+         need{}",
+        sip_failure(&last, &shot)
     )
+}
+
+/// What is known of a failed try: why the typing ended early, and the last picture of Recovery's
+/// screen, if there is one.
+fn sip_failure(typed: &Result<()>, shot: &Path) -> String {
+    let mut known = Vec::new();
+    if let Err(e) = typed {
+        known.push(format!("{e:#}"));
+    }
+    if shot.is_file() {
+        known.push(format!("Recovery's last screen is in {}", shot.display()));
+    }
+    if known.is_empty() {
+        return String::new();
+    }
+    format!(" ({})", known.join("; "))
 }
 
 /// Type `steps` over VNC, keeping a picture of the screen just before the last one.
@@ -851,6 +877,32 @@ mod tests {
 
     fn hex(b: &[u8]) -> String {
         b.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    #[test]
+    fn a_failed_sip_try_names_only_what_is_known() {
+        let dir = std::env::temp_dir().join(format!("agentpc-sip-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let shot = dir.join("macos-recovery.png");
+        let failed = || Err(anyhow::anyhow!("no VNC"));
+        assert_eq!(sip_failure(&Ok(()), &shot), "");
+        assert_eq!(sip_failure(&failed(), &shot), " (no VNC)");
+        std::fs::write(&shot, "").unwrap();
+        let screen = format!("Recovery's last screen is in {}", shot.display());
+        assert_eq!(sip_failure(&Ok(()), &shot), format!(" ({screen})"));
+        assert_eq!(
+            sip_failure(&failed(), &shot),
+            format!(" (no VNC; {screen})")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_unknown_release_names_only_ones_this_mac_can_run() {
+        let e = unknown_release(16, Some(15));
+        assert!(e.ends_with("or use one of: macos-14, macos-15"), "{e}");
+        assert!(unknown_release(13, None).contains("macos-27"));
+        assert!(unknown_release(13, Some(13)).ends_with(".ipsw"));
     }
 
     #[test]

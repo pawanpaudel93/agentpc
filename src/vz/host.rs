@@ -77,6 +77,11 @@ fn describe(e: &NSError) -> String {
             super::MAX_RUNNING
         );
     }
+    if domain == "VZErrorDomain"
+        && let Some(hint) = super::start_hint(code)
+    {
+        s = format!("{s} {hint}");
+    }
     format!("{s} ({domain} {code})")
 }
 
@@ -290,6 +295,18 @@ unsafe fn start_vnc(vm: &VZVirtualMachine, port: u16, password: &str) -> Result<
         VNC.set(Some(server));
     }
     Ok(())
+}
+
+/// The port the VNC server listens on: 0 until it does, and for good if it couldn't have it.
+fn vnc_server_port() -> Result<u16> {
+    on_main(|| {
+        // SAFETY: the property every known user of the class reads, a 16-bit number.
+        VNC.with_borrow(|server| {
+            server
+                .as_deref()
+                .map_or(0, |s| unsafe { msg_send![s, port] })
+        })
+    })
 }
 
 /// The VM as the control socket sees it.
@@ -515,6 +532,8 @@ pub fn run_main(dir: &Path, state_file: Option<&Path>, boot: Boot) -> Result<()>
 /// appearance tells the launcher that the VM is up.
 fn bring_up(machine: &Arc<Machine>, state_file: Option<&Path>, boot: Boot) -> Result<()> {
     let inst = &machine.inst;
+    // Early, before the VM runs; and again just before the server starts.
+    crate::instance::require_port_free(inst.vnc_port())?;
     match state_file {
         Some(file) => {
             let file = file.to_path_buf();
@@ -529,16 +548,21 @@ fn bring_up(machine: &Arc<Machine>, state_file: Option<&Path>, boot: Boot) -> Re
         None => start_vm(boot)?,
     }
     let (vnc_port, password) = (inst.vnc_port(), machine.password.clone());
+    crate::instance::require_port_free(vnc_port)?;
     with_vm(move |vm| unsafe { start_vnc(vm, vnc_port, &password) })??;
     let deadline = Instant::now() + Duration::from_secs(10);
     let connection = loop {
-        match std::net::TcpStream::connect(("127.0.0.1", vnc_port)) {
-            Ok(c) => break c,
-            Err(_) if Instant::now() > deadline => {
-                bail!("the VM's VNC server did not open port {vnc_port}")
-            }
-            Err(_) => std::thread::sleep(Duration::from_millis(50)),
+        // Only once Apple's server says it has the port: whoever else answered there would be
+        // taken for the VM, and given a proof of its password.
+        if vnc_server_port()? == vnc_port
+            && let Ok(c) = std::net::TcpStream::connect(("127.0.0.1", vnc_port))
+        {
+            break c;
         }
+        if Instant::now() > deadline {
+            bail!("the VM's VNC server did not open port {vnc_port}");
+        }
+        std::thread::sleep(Duration::from_millis(50));
     };
     rfb::hold(connection, vnc_port, machine.password.clone());
     let browser = std::net::TcpListener::bind(("127.0.0.1", inst.ws_port()))

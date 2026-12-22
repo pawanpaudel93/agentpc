@@ -166,6 +166,78 @@ pub fn wait_released(inst: &Instance) -> Result<()> {
     Ok(())
 }
 
+/// What to try after an error of Apple's framework that doesn't name its usual cause. Codes are
+/// `VZErrorCode`'s.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn start_hint(code: isize) -> Option<&'static str> {
+    const INTERNAL: isize = 1;
+    const SECURITY: isize = -9;
+    matches!(code, INTERNAL | SECURITY).then_some(
+        "If this Mac is only used over SSH: macOS VMs need someone to have logged in at its screen \
+         once (Screen Sharing works), and its login keychain unlocked (security unlock-keychain \
+         login.keychain).",
+    )
+}
+
+/// Fail where copying a disk of a macOS VM would write all of it: it is a clone, made in no time
+/// and taking no space, only within one APFS volume.
+pub fn require_clones() -> Result<()> {
+    use crate::instance::{home, images_dir, instances_dir};
+    if !cfg!(target_os = "macos") {
+        return Ok(());
+    }
+    let (images, instances) = (images_dir(), instances_dir());
+    for d in [&images, &instances] {
+        std::fs::create_dir_all(d).with_context(|| format!("create {}", d.display()))?;
+    }
+    if !clones(&images, &instances)? {
+        bail!(
+            "macOS VMs need {} on one APFS volume: anywhere else each copy of a VM's disk takes \
+             its full 80 GB. Set AGENTPC_HOME to a folder on an APFS volume",
+            home().display()
+        );
+    }
+    Ok(())
+}
+
+/// Whether a file in `from` can be cloned into `to`.
+#[cfg(target_os = "macos")]
+fn clones(from: &Path, to: &Path) -> Result<bool> {
+    use std::ffi::{CString, c_char, c_int};
+    use std::os::unix::ffi::OsStrExt;
+    unsafe extern "C" {
+        fn clonefile(from: *const c_char, to: *const c_char, flags: u32) -> c_int;
+    }
+    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let name = format!(".clone-test.{}.{n}", std::process::id());
+    // Two names, since both folders can be one.
+    let (src, dst) = (from.join(&name), to.join(format!("{name}.copy")));
+    std::fs::write(&src, "x").with_context(|| format!("write {}", src.display()))?;
+    let made = (|| {
+        let c = |p: &Path| CString::new(p.as_os_str().as_bytes());
+        let (a, b) = (c(&src)?, c(&dst)?);
+        // SAFETY: two valid C strings; the call keeps neither.
+        if unsafe { clonefile(a.as_ptr(), b.as_ptr(), 0) } == 0 {
+            return Ok(true);
+        }
+        let e = std::io::Error::last_os_error();
+        match e.raw_os_error() {
+            // ENOTSUP, EXDEV.
+            Some(45 | 18) => Ok(false),
+            _ => Err(e).with_context(|| format!("clone {}", src.display())),
+        }
+    })();
+    let _ = std::fs::remove_file(&src);
+    let _ = std::fs::remove_file(&dst);
+    made
+}
+
+#[cfg(not(target_os = "macos"))]
+fn clones(_: &Path, _: &Path) -> Result<bool> {
+    Ok(true)
+}
+
 /// The restore image at `ipsw`, or without one the newest this Mac supports (asks Apple).
 pub fn restore_image(ipsw: Option<&Path>) -> Result<RestoreImage> {
     let mut cmd = Command::new(helper()?);
@@ -322,6 +394,14 @@ fn instance_of(dir: &Path) -> Result<Instance> {
 mod tests {
     use super::*;
     use crate::instance::Image;
+
+    #[test]
+    fn an_error_that_hides_its_cause_gets_a_hint() {
+        for code in [1, -9] {
+            assert!(start_hint(code).unwrap().contains("login.keychain"));
+        }
+        assert!(start_hint(6).is_none());
+    }
 
     #[test]
     fn helper_arguments_name_the_instance() {

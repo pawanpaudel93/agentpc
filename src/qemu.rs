@@ -143,6 +143,8 @@ pub fn start(inst: &Instance, extra: &[String]) -> Result<()> {
 /// Start a macOS VM's helper (`vz`), which stands where QEMU does.
 pub fn launch_macos(inst: &Instance, incoming: Option<&Path>, boot: crate::vz::Boot) -> Result<()> {
     ensure_down(inst)?;
+    // Apple's service can hold the disk a moment longer than the VM ran.
+    crate::vz::wait_released(inst)?;
     let mut cmd = Command::new(crate::vz::helper()?);
     cmd.args(crate::vz::run_args(inst, incoming, boot));
     // Its control socket opens once the VM runs; restoring memory comes before that.
