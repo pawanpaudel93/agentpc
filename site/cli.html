@@ -3,23 +3,23 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Windows and Linux VM CLI Reference | agentpc</title>
+    <title>Windows, macOS and Linux VM CLI Reference | agentpc</title>
     <meta
       name="description"
-      content="Manage Windows, Ubuntu and Arch Linux ARM VMs from your Mac terminal: create, reset, checkpoint, SSH, transfer files and forward ports with agentpc."
+      content="Manage Windows, macOS, Ubuntu and Arch VMs from your Mac terminal: create, reset, checkpoint, SSH, transfer files and forward ports with agentpc."
     />
-    <meta property="og:title" content="Windows and Linux VM CLI Reference | agentpc" />
+    <meta property="og:title" content="Windows, macOS and Linux VM CLI Reference | agentpc" />
     <meta
       property="og:description"
-      content="Manage Windows, Ubuntu and Arch Linux ARM VMs from your Mac terminal: create, reset, checkpoint, SSH, transfer files and forward ports with agentpc."
+      content="Manage Windows, macOS, Ubuntu and Arch VMs from your Mac terminal: create, reset, checkpoint, SSH, transfer files and forward ports with agentpc."
     />
     <meta property="og:type" content="website" />
     <meta property="og:image" content="https://agentpc.pawanpaudel.com.np/og.png" />
     <meta name="twitter:card" content="summary_large_image" />
     <meta property="og:url" content="https://agentpc.pawanpaudel.com.np/cli" />
     <link rel="canonical" href="https://agentpc.pawanpaudel.com.np/cli" />
-    <meta name="twitter:title" content="Windows and Linux VM CLI Reference | agentpc" />
-    <meta name="twitter:description" content="Manage Windows, Ubuntu and Arch Linux ARM VMs from your Mac terminal: create, reset, checkpoint, SSH, transfer files and forward ports with agentpc." />
+    <meta name="twitter:title" content="Windows, macOS and Linux VM CLI Reference | agentpc" />
+    <meta name="twitter:description" content="Manage Windows, macOS, Ubuntu and Arch VMs from your Mac terminal: create, reset, checkpoint, SSH, transfer files and forward ports with agentpc." />
     <meta name="twitter:image" content="https://agentpc.pawanpaudel.com.np/og.png" />
     <meta property="og:image:alt" content="agentpc — desktop VMs for AI agents" />
     <meta name="theme-color" content="#1b1f4b" />
@@ -40,7 +40,7 @@
         {
           "@type": "ListItem",
           "position": 2,
-          "name": "Windows and Linux VM CLI reference",
+          "name": "Windows, macOS and Linux VM CLI reference",
           "item": "https://agentpc.pawanpaudel.com.np/cli"
         }
       ]
@@ -71,7 +71,7 @@
       <section class="shell hero compact">
         <div class="hero-inner">
           <p class="eyebrow"><a href="/">Home</a> / Documentation</p>
-          <h1>Windows and Linux VM CLI reference</h1>
+          <h1>Windows, macOS and Linux VM CLI reference</h1>
           <p class="hero-copy">
             Everything agents do over MCP, you can do from Terminal with
             <code translate="no">agentpc</code>, plus image builds, setup and updates.
@@ -128,11 +128,11 @@
                 <tr>
                   <td><code translate="no">agentpc create &lt;image&gt; [name]</code></td>
                   <td>
-                    Create a VM from <code translate="no">ubuntu</code>, <code translate="no">windows</code>,
+                    Create a VM from <code translate="no">ubuntu</code>, <code translate="no">windows</code>, <code translate="no">macos</code>,
                     <code translate="no">arch</code> or a
                     version such as <code translate="no">ubuntu-22.04</code>, or <code translate="no">ubuntu-x86apps</code> /
                     <code translate="no">arch-x86apps</code> for x86_64 and i386 Linux programs; fetches Ubuntu and Arch images if missing.
-                    <code translate="no">--memory</code> 2–64 GB (default 8 Windows, 4 Ubuntu and Arch) and
+                    <code translate="no">--memory</code> 2–64 GB (default 8 Windows and macOS, 4 Ubuntu and Arch) and
                     <code translate="no">--cpus</code> 1–16 (default 4); a non-default size boots cold instead of
                     resuming. <code translate="no">--offline</code>: no internet and no access to this Mac (SSH,
                     the viewer and forwarded ports still work).
@@ -211,7 +211,7 @@
               <tbody>
                 <tr>
                   <td><code translate="no">agentpc ssh &lt;name&gt; [command]</code></td>
-                  <td>Run a command (PowerShell on Windows, bash on Ubuntu and Arch), or open an interactive shell with no command.</td>
+                  <td>Run a command (PowerShell on Windows, bash on macOS, Ubuntu and Arch), or open an interactive shell with no command.</td>
                 </tr>
                 <tr>
                   <td><code translate="no">agentpc screenshot &lt;name&gt; [file]</code></td>
@@ -243,11 +243,11 @@
               <tbody>
                 <tr>
                   <td><code translate="no">agentpc image pull &lt;image&gt;</code></td>
-                  <td>Download a published image, e.g. <code translate="no">ubuntu</code>, <code translate="no">ubuntu-22.04</code>, <code translate="no">ubuntu-x86apps</code>, <code translate="no">arch</code> or <code translate="no">arch-x86apps</code>. Dated builds (<code translate="no">ubuntu-24.04-YYYYMMDD</code>, <code translate="no">arch-rolling-YYYYMMDD</code>, <code translate="no">…-x86apps-YYYYMMDD</code>) can only be pulled. Pulling again after a failure resumes, reusing the parts already verified. Windows can't be redistributed.</td>
+                  <td>Download a published image, e.g. <code translate="no">ubuntu</code>, <code translate="no">ubuntu-22.04</code>, <code translate="no">ubuntu-x86apps</code>, <code translate="no">arch</code> or <code translate="no">arch-x86apps</code>. Dated builds (<code translate="no">ubuntu-24.04-YYYYMMDD</code>, <code translate="no">arch-rolling-YYYYMMDD</code>, <code translate="no">…-x86apps-YYYYMMDD</code>) can only be pulled. Pulling again after a failure resumes, reusing the parts already verified. Windows and macOS can't be redistributed.</td>
                 </tr>
                 <tr>
                   <td><code translate="no">agentpc image build &lt;image&gt; [--iso &lt;path&gt;]</code></td>
-                  <td>Build an image locally: Ubuntu ~3 min, Arch ~6 min (in an Ubuntu helper VM), <code translate="no">ubuntu-x86apps</code> ~8 min, <code translate="no">arch-x86apps</code> ~10 min, Windows ~12 min plus the ISO download. Refuses while VMs of that image exist or a running build uses it.</td>
+                  <td>Build an image locally: Ubuntu ~3 min, Arch ~6 min (in an Ubuntu helper VM), <code translate="no">ubuntu-x86apps</code> ~8 min, <code translate="no">arch-x86apps</code> ~10 min, Windows ~12 min plus the ISO download, macOS ~30 min plus an ~18 GB download from Apple (its <code translate="no">--iso</code> is a restore image, <code translate="no">.ipsw</code>). Refuses while VMs of that image exist or a running build uses it.</td>
                 </tr>
                 <tr>
                   <td><code translate="no">agentpc image ls</code></td>

@@ -6,12 +6,12 @@
     <title>Desktop MCP Server Setup and Tools | agentpc</title>
     <meta
       name="description"
-      content="Connect Claude Code, Codex, Cursor and other MCP clients to agentpc. Create, control, screenshot and reset Windows and Linux desktop VMs on Apple Silicon."
+      content="Connect Claude Code, Codex, Cursor and other MCP clients to agentpc. Create, control, screenshot and reset Windows, macOS and Linux desktop VMs on Apple Silicon."
     />
     <meta property="og:title" content="Desktop MCP Server Setup and Tools | agentpc" />
     <meta
       property="og:description"
-      content="Connect Claude Code, Codex, Cursor and other MCP clients to agentpc. Create, control, screenshot and reset Windows and Linux desktop VMs on Apple Silicon."
+      content="Connect Claude Code, Codex, Cursor and other MCP clients to agentpc. Create, control, screenshot and reset Windows, macOS and Linux desktop VMs on Apple Silicon."
     />
     <meta property="og:type" content="website" />
     <meta property="og:image" content="https://agentpc.pawanpaudel.com.np/og.png" />
@@ -19,7 +19,7 @@
     <meta property="og:url" content="https://agentpc.pawanpaudel.com.np/mcp" />
     <link rel="canonical" href="https://agentpc.pawanpaudel.com.np/mcp" />
     <meta name="twitter:title" content="Desktop MCP Server Setup and Tools | agentpc" />
-    <meta name="twitter:description" content="Connect Claude Code, Codex, Cursor and other MCP clients to agentpc. Create, control, screenshot and reset Windows and Linux desktop VMs on Apple Silicon." />
+    <meta name="twitter:description" content="Connect Claude Code, Codex, Cursor and other MCP clients to agentpc. Create, control, screenshot and reset Windows, macOS and Linux desktop VMs on Apple Silicon." />
     <meta name="twitter:image" content="https://agentpc.pawanpaudel.com.np/og.png" />
     <meta property="og:image:alt" content="agentpc — desktop VMs for AI agents" />
     <meta name="theme-color" content="#1b1f4b" />
@@ -189,11 +189,11 @@ tool_timeout_sec = 900</code></pre>
                   <td>
                     New clone, returned once its desktop is ready: Ubuntu or Arch ~1 s, Windows ~4 s (the first
                     create of an image can take minutes). Takes <code translate="no">os</code>
-                    (<code translate="no">ubuntu</code>, <code translate="no">windows</code> or <code translate="no">arch</code>), and optionally
+                    (<code translate="no">ubuntu</code>, <code translate="no">windows</code>, <code translate="no">macos</code> or <code translate="no">arch</code>), and optionally
                     <code translate="no">version</code> (Ubuntu <code translate="no">"22.04"</code>, a pinned <code translate="no">"24.04-YYYYMMDD"</code> download, or <code translate="no">"x86apps"</code> / <code translate="no">"22.04-x86apps"</code> to also run x86_64 and i386 Linux programs; Windows
                     <code translate="no">"11-25h2"</code>, <code translate="no">"11-24h2"</code>,
-                    <code translate="no">"11-23h2"</code>; Arch is rolling, so the default, <code translate="no">"rolling"</code>, <code translate="no">"x86apps"</code>, or a pinned <code translate="no">"rolling-YYYYMMDD"</code> / <code translate="no">"rolling-x86apps-YYYYMMDD"</code> download), <code translate="no">name</code> (up to 64 letters, digits, <code translate="no">.</code> <code translate="no">-</code> <code translate="no">_</code>),
-                    <code translate="no">memory_gb</code> (2–64, default 8 Windows / 4 Ubuntu and Arch),
+                    <code translate="no">"11-23h2"</code>; a macOS major release such as <code translate="no">"26"</code>; Arch is rolling, so the default, <code translate="no">"rolling"</code>, <code translate="no">"x86apps"</code>, or a pinned <code translate="no">"rolling-YYYYMMDD"</code> / <code translate="no">"rolling-x86apps-YYYYMMDD"</code> download), <code translate="no">name</code> (up to 64 letters, digits, <code translate="no">.</code> <code translate="no">-</code> <code translate="no">_</code>),
+                    <code translate="no">memory_gb</code> (2–64, default 8 Windows and macOS / 4 Ubuntu and Arch),
                     <code translate="no">cpus</code> (1–16, default 4), <code translate="no">offline</code> and
                     <code translate="no">open_in_browser</code> (default false). Set <code translate="no">open_in_browser: true</code>
                     to open the ready VM’s viewer in the Mac’s default browser, not a browser inside the guest.
@@ -253,7 +253,7 @@ tool_timeout_sec = 900</code></pre>
                 <tr>
                   <td><code translate="no">run_command</code></td>
                   <td>
-                    PowerShell on Windows, bash on Ubuntu and Arch, over SSH. Returns typed
+                    PowerShell on Windows, bash on macOS, Ubuntu and Arch, over SSH. Returns typed
                     <code translate="no">structuredContent</code> plus the readable exit code, stdout and
                     stderr, each stream trimmed to its first and last 10,000 characters. A foreground run that
                     reaches <code translate="no">timeout</code> (default 120 s) gets an attempt to stop it, and its partial output
@@ -354,7 +354,7 @@ tool_timeout_sec = 900</code></pre>
           <section class="doc-section" id="desktop">
             <h2>Desktop control</h2>
             <p>
-              All three guests (Windows, Ubuntu, Arch) run <a href="https://github.com/trycua/cua">cua-driver</a> and are
+              All guests (Windows, macOS, Ubuntu, Arch) run <a href="https://github.com/trycua/cua">cua-driver</a> and are
               1280×800. Work in a loop: look (<code translate="no">take_screenshot</code> or a
               snapshot tool, through <code translate="no">inspect_desktop</code> when you only need to look),
               act (<code translate="no">use_desktop_tool</code>), then look again to
@@ -377,6 +377,17 @@ tool_timeout_sec = 900</code></pre>
                     focused field, scroll, drag and right-click often need
                     <code translate="no">"delivery_mode": "foreground"</code>, which the driver asks for when
                     background input can't reach the target.
+                  </td>
+                </tr>
+                <tr>
+                  <td>macOS</td>
+                  <td>
+                    <code translate="no">launch_app</code> takes a <code translate="no">bundle_id</code> (preferred, such as
+                    <code translate="no">com.apple.TextEdit</code>) or a <code translate="no">name</code>, and returns the
+                    <code translate="no">pid</code> and its windows; elements work as on Windows. Safari and Google Chrome
+                    (<code translate="no">com.google.Chrome</code>, URL in <code translate="no">additional_arguments</code>) are installed.
+                    <code translate="no">run_command</code> runs bash with passwordless <code translate="no">sudo</code>. Apple allows two running
+                    macOS VMs per Mac, and the user builds the image once (<code translate="no">agentpc image build macos</code>).
                   </td>
                 </tr>
                 <tr>
@@ -589,7 +600,7 @@ get_job_status  { "name": "ubuntu-1", "id": 1, "cursor": "&lt;next_cursor&gt;", 
             <ul>
               <li>VMs a session created, started, reset or restored are <strong>stopped, never deleted</strong>, when the session ends. Set <code translate="no">AGENTPC_KEEP_RUNNING=1</code> to keep them running.</li>
               <li><code translate="no">list_vms</code> shows each VM's owner. Agents should create their own uniquely named VM per task, and never reset, restore or delete one they didn't create. A VM whose session ended without stopping it (its server was killed) is stopped by the next MCP server and shows <code translate="no">owner_running: false</code>; <code translate="no">create_vm</code> with its name and image hands it back to the agent that made it.</li>
-              <li>Each running VM takes 4 GB (Ubuntu, Arch) or 8 GB (Windows) of RAM, so delete VMs when done.</li>
+              <li>Each running VM takes 4 GB (Ubuntu, Arch) or 8 GB (Windows, macOS) of RAM, so delete VMs when done.</li>
               <li>The guest login is <code translate="no">agent</code> / <code translate="no">agent</code> (desktop and sudo; SSH takes only agentpc's key).</li>
             </ul>
           </section>

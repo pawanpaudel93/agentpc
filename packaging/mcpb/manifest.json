@@ -3,8 +3,8 @@
   "name": "agentpc",
   "display_name": "agentpc",
   "version": "0.0.0",
-  "description": "Instant, resettable Windows, Ubuntu and Arch Linux ARM desktop VMs for AI agents on Apple Silicon Macs.",
-  "long_description": "Create, screenshot, drive and reset local Windows 11 (ARM64), Ubuntu (any release) and Arch Linux ARM desktop VMs over MCP. x64 Windows apps run through Prism, and Ubuntu and Arch images with FEX (ubuntu-x86apps, arch-x86apps) run x86_64 Linux programs and amd64 containers. Requires QEMU from Homebrew (brew install qemu). Ubuntu and Arch images download on first use (and build locally, ~3–10 min, only if the download fails); Windows needs a one-time `agentpc image build windows`, which downloads the ISO from Microsoft.",
+  "description": "Instant, resettable Windows, macOS, Ubuntu and Arch Linux ARM desktop VMs for AI agents on Apple Silicon Macs.",
+  "long_description": "Create, screenshot, drive and reset local Windows 11 (ARM64), macOS, Ubuntu (any release) and Arch Linux ARM desktop VMs over MCP. x64 Windows apps run through Prism, and Ubuntu and Arch images with FEX (ubuntu-x86apps, arch-x86apps) run x86_64 Linux programs and amd64 containers. Requires QEMU from Homebrew (brew install qemu). Ubuntu and Arch images download on first use (and build locally, ~3–10 min, only if the download fails); Windows needs a one-time `agentpc image build windows`, which downloads the ISO from Microsoft, and macOS a one-time `agentpc image build macos`, which downloads it from Apple.",
   "author": { "name": "Pawan Paudel", "url": "https://github.com/pawanpaudel93" },
   "license": "MIT",
   "homepage": "https://github.com/pawanpaudel93/agentpc",
@@ -29,7 +29,7 @@
     { "name": "delete_checkpoint", "description": "Delete a VM's checkpoint" },
     { "name": "delete_vm", "description": "Stop and delete an instance with its disk and checkpoints" },
     { "name": "take_screenshot", "description": "Hypervisor screenshot of an instance" },
-    { "name": "run_command", "description": "Run a shell command (PowerShell on Windows, bash on Ubuntu and Arch); returns the exit code, stdout and stderr, or runs it in the background" },
+    { "name": "run_command", "description": "Run a shell command (PowerShell on Windows, bash on macOS, Ubuntu and Arch); returns the exit code, stdout and stderr, or runs it in the background" },
     { "name": "get_job_status", "description": "State, exit code and log tail of a background run_command job" },
     { "name": "upload_file", "description": "Copy a file or folder from this Mac into a VM" },
     { "name": "download_file", "description": "Copy a file or folder from a VM to this Mac" },
@@ -40,6 +40,6 @@
     { "name": "list_desktop_tools", "description": "List the desktop-control tools inside an instance with their required arguments, or one tool's schema" },
     { "name": "use_desktop_tool", "description": "Call a desktop-control tool inside an instance; a wrong name or wrong arguments return close matches or the argument list" }
   ],
-  "keywords": ["vm", "qemu", "windows", "ubuntu", "computer-use", "arch", "linux", "x86"],
+  "keywords": ["vm", "qemu", "windows", "macos", "ubuntu", "computer-use", "arch", "linux", "x86"],
   "compatibility": { "platforms": ["darwin"] }
 }

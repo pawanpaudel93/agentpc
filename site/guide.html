@@ -107,8 +107,8 @@
                 <tr><td>Hardware</td><td>Apple Silicon Mac, M1 or later (tested on M4).</td></tr>
                 <tr><td>macOS</td><td>A version QEMU supports: the current one and, for up to two years, the previous one (tested on macOS 15).</td></tr>
                 <tr><td>Runtime</td><td>QEMU from Homebrew. The installer handles it, installing Homebrew too if needed.</td></tr>
-                <tr><td>Memory</td><td>4 GB per running Ubuntu or Arch VM, 8 GB per running Windows VM.</td></tr>
-                <tr><td>Disk</td><td>~10 GB per Ubuntu or Arch image, ~30 GB per Windows image, each including its snapshot.</td></tr>
+                <tr><td>Memory</td><td>4 GB per running Ubuntu or Arch VM, 8 GB per running Windows or macOS VM.</td></tr>
+                <tr><td>Disk</td><td>~10 GB per Ubuntu or Arch image, ~30 GB per Windows image, each including its snapshot. A macOS build needs ~65 GB free, plus ~18 GB for its download.</td></tr>
               </tbody>
             </table>
           </section>
@@ -186,6 +186,10 @@
                   <td><code translate="no">windows-&lt;name&gt;</code></td>
                   <td>Your own Windows 11 ARM64 Home/Pro ISO. <code translate="no">image build windows-&lt;name&gt; --iso &lt;path&gt;</code>.</td>
                 </tr>
+                <tr>
+                  <td><code translate="no">macos</code>, <code translate="no">macos-26</code>, <code translate="no">macos-15</code></td>
+                  <td>Experimental. Apple's restore image of that macOS release (14 or newer, no newer than your Mac's; a bare <code translate="no">macos</code> is your Mac's own). <code translate="no">image build macos</code>, ~30 min plus the ~18 GB download, or <code translate="no">--iso &lt;file&gt;.ipsw</code>. Can't be redistributed, so there is no pull or push.</td>
+                </tr>
               </tbody>
             </table>
             <div class="callout warn">
@@ -217,7 +221,7 @@
           <section class="doc-section" id="how">
             <h2>How it works</h2>
             <ul>
-              <li><strong>Hypervisor.</strong> VMs run in QEMU on Apple's Hypervisor.framework, natively on Apple Silicon.</li>
+              <li><strong>Hypervisor.</strong> VMs run in QEMU on Apple's Hypervisor.framework, natively on Apple Silicon. macOS guests, which QEMU can't run, use Apple's Virtualization framework in a helper process that takes QEMU's place, on the same network and ports.</li>
               <li><strong>Instant start.</strong> After building or downloading an image, agentpc boots it once, waits until the desktop and its control server are running, and saves the VM's memory. New VMs resume from that state instead of booting: ~1 s / ~4 s instead of ~14 s / ~25 s.</li>
               <li><strong>Checkpoints.</strong> A checkpoint pauses the VM for a few seconds, writes its memory to a file and clones its disk with an APFS copy-on-write clone.</li>
               <li><strong>VMs from a checkpoint.</strong> <code translate="no">create_vm</code> with <code translate="no">from_checkpoint</code> (CLI <code translate="no">--from</code>) clones a checkpoint's disk into a new, independent VM and boots it cold; agentpc first deletes its own job records in that guest, so the new VM starts with none. Prepare a VM once and checkpoint it: <code translate="no">restore_vm</code> per task is fastest (same VM), <code translate="no">from_checkpoint</code> gives independent copies.</li>
@@ -325,6 +329,13 @@ Stop-Service wuauserv; Set-Service wuauserv -StartupType Disabled</code></pre>
               through Windows' built-in Prism emulation, roughly 2–4× slower than native. x64 drivers,
               kernel-mode software and anti-cheat don't run. Prefer an ARM64 build when one exists.
             </p>
+            <h3>macOS guest tips</h3>
+            <ul>
+              <li><strong>Two at a time.</strong> Apple allows two running macOS VMs per Mac.</li>
+              <li><strong>System Integrity Protection is off</strong> in the guest: only then can agentpc give the desktop driver its Accessibility and Screen Recording permissions. Don't test there what depends on it.</li>
+              <li><strong>Clean install.</strong> Homebrew and the Xcode command line tools aren't installed; bash is 3.2 and the shell tools are BSD's. <code translate="no">agent</code> has passwordless <code translate="no">sudo</code>.</li>
+              <li><strong>No Apple Account.</strong> Don't sign in to one: every VM of an image shares the image's machine identity.</li>
+            </ul>
             <h3>Arch guest tips</h3>
             <ul>
               <li><strong>Packages:</strong> <code translate="no">sudo pacman -Syu --noconfirm &lt;pkg&gt;</code> (Arch doesn't support partial upgrades). The first <code translate="no">-Syu</code> may upgrade the whole system, so give <code translate="no">run_command</code> a longer <code translate="no">timeout</code> or <code translate="no">background: true</code>; after a kernel upgrade, reboot (<code translate="no">start_vm</code>) before loading new modules.</li>
@@ -385,11 +396,11 @@ Stop-Service wuauserv; Set-Service wuauserv -StartupType Disabled</code></pre>
           <section class="doc-section" id="security">
             <h2>Security</h2>
             <ul>
-              <li>Everything listens on <code translate="no">127.0.0.1</code> only.</li>
+              <li>Everything listens on <code translate="no">127.0.0.1</code> only, with one possible exception: Apple's framework opens a macOS VM's VNC port (<code translate="no">47300 + n</code>) and takes no address to bind to, so it may also accept connections from your network. It asks for the VM's VNC password.</li>
               <li>Before handing out a viewer link, agentpc authenticates the local viewer with a fresh HMAC-SHA256 challenge. The private identity key is not returned over HTTP; a recorded response cannot authenticate a different challenge.</li>
               <li>The desktop-control servers inside VMs are unauthenticated; any process on your Mac can reach them.</li>
               <li>Each VM has its own VNC password. The viewer URL from <code translate="no">agentpc info</code> carries it in the URL fragment, so the browser viewer connects without a prompt. <code translate="no">--open</code> and <code translate="no">open_in_browser: true</code> open that same local viewer. Treat these links as credentials: do not share them, include them in logs, or capture the address bar in screenshots; browsers can retain visited URLs in history.</li>
-              <li>Guests use the fixed login <code translate="no">agent</code> / <code translate="no">agent</code> for the desktop and sudo; SSH takes only agentpc's key. Windows VMs have UAC prompts, SmartScreen and Windows Update turned off.</li>
+              <li>Guests use the fixed login <code translate="no">agent</code> / <code translate="no">agent</code> for the desktop and sudo; SSH takes only agentpc's key. Windows VMs have UAC prompts, SmartScreen and Windows Update turned off; macOS VMs have System Integrity Protection off.</li>
               <li>VMs can reach the internet and your Mac through <code translate="no">10.0.2.2</code>. Use <code translate="no">--offline</code> for untrusted software.</li>
               <li>Treat VMs as throwaway sandboxes, not a place for secrets.</li>
             </ul>

@@ -9,6 +9,7 @@ Run after changing an image, a guest script or the desktop driver:
     scripts/smoke.py --bin target/release/agentpc --os x86apps  # ubuntu-x86apps (not a default)
     scripts/smoke.py --bin target/release/agentpc --os arch     # Arch Linux ARM (not a default)
     scripts/smoke.py --bin target/release/agentpc --os arch-x86apps  # (not a default)
+    scripts/smoke.py --bin target/release/agentpc --os macos    # (not a default; needs its image)
 
 Each OS gets its own throwaway VM (deleted afterwards). Checks that the guest isn't blocked
 by first-run dialogs, that the desktop tools read and type, and that the gateway explains
@@ -2035,6 +2036,108 @@ def windows(m, vm, r):
     r.check("the text landed in Notepad", poll(titled, 15))
 
 
+def macos_lifecycle(m, vm, r):
+    """Jobs, ports, checkpoints and reset on a macOS guest, whose tools are BSD's."""
+    def sh(command, **kw):
+        return m.tool("run_command", name=vm, command=command, **kw)
+    ok, out = sh("sudo sshd -T | grep -iE '^(passwordauthentication|kbdinteractiveauthentication) '")
+    r.check("macos: sshd takes keys only (no password logins)", ok and stdout(out).lower().split() == ["passwordauthentication", "no", "kbdinteractiveauthentication", "no"], out[-200:])
+
+    ok, out = sh("echo started; sleep 2; echo finished; exit 5", background=True)
+    job = re.search(r"\(id (\d+)", out)
+    if r.check("macos: background run_command returns a job id", ok and job, out[:300]):
+        jid = int(job.group(1))
+        def job_done():
+            _, st = m.tool("get_job_status", name=vm, id=jid)
+            return "STATE: exited 5" in st and "started" in st and "finished" in st
+        r.check("macos: get_job_status reports the exit code and log tail", poll(job_done, 30))
+        listed = structured(m.call("list_jobs", name=vm)).get("jobs", [])
+        r.check("macos: list_jobs finds the job", any(j.get("job_id") == jid and j.get("exit_code") == 5 for j in listed), str(listed)[:300])
+
+    # `set -m` puts the second sleep in a process group of its own.
+    ok, out = sh("sleep 8401 & set -m; sleep 8402 & wait", background=True)
+    job = re.search(r"\(id (\d+)", out)
+    if job:
+        jid = int(job.group(1))
+        left = "pgrep -f '^sleep 840[12]$' | grep -c . || true"
+        r.check("macos: the job's processes are running", poll(lambda: stdout(sh(left)[1]).strip() == "2", 15))
+        ok, out = m.tool("stop_job", name=vm, id=jid)
+        r.check("macos: stop_job stops the job", ok and "stopped job" in out, out[:300])
+        r.check("macos: stop_job leaves no child behind", stdout(sh(left)[1]).strip() == "0")
+
+    ok, out = sh("sleep 60; echo late", timeout=3)
+    r.check("macos: a foreground run stops at its timeout", not ok and "timed out after 3s" in out and "late" not in out, out[:300])
+
+    res = m.call("wait_for_service", name=vm, guest_port=22, timeout_seconds=10)
+    r.check("macos: wait_for_service sees the guest's sshd", structured(res).get("state") == "ready", brief(res))
+    res = m.call("wait_for_service", name=vm, guest_port=1, timeout_seconds=2)
+    r.check("macos: wait_for_service times out on a closed port", structured(res).get("state") == "timed_out", brief(res))
+
+    ok, out = m.tool("forward_port", name=vm, guest_port=22)
+    fwd = re.search(r"127\.0\.0\.1:(\d+)", out) if ok else None
+    if r.check("macos: forward_port", fwd, out[:200]):
+        port = int(fwd.group(1))
+        def banner():
+            try:
+                with socket.create_connection(("127.0.0.1", port), timeout=5) as c:
+                    return c.recv(64).startswith(b"SSH-")
+            except OSError:
+                return False
+        r.check("macos: the forward reaches the guest's sshd", poll(banner, 20))
+        m.tool("delete_forward", name=vm, host_port=port)
+
+    sh("echo before > ~/smoke-marker")
+    ok, out = m.tool("checkpoint_vm", name=vm, label="smoke")
+    if r.check("macos: checkpoint_vm", ok, out[:200]):
+        sh("echo after > ~/smoke-marker")
+        ok, out = m.tool("restore_vm", name=vm, label="smoke")
+        _, marker = sh("cat ~/smoke-marker")
+        r.check("macos: restore_vm returns to the checkpoint", ok and stdout(marker).strip() == "before", f"{out[:150]} | {marker[:100]}")
+        m.tool("delete_checkpoint", name=vm, label="smoke")
+    ok, out = m.tool("reset_vm", name=vm)
+    _, left = sh("test -e ~/smoke-marker && echo there || echo gone")
+    r.check("macos: reset_vm returns to a clean install", ok and stdout(left).strip() == "gone", f"{out[:150]} | {left[:100]}")
+
+
+def macos(m, vm, r):
+    ok, out = m.tool("run_command", name=vm, command="uname -sm; sw_vers -productVersion; sudo -n true && echo root-ok")
+    r.check("run_command runs bash on macOS, with sudo", ok and "Darwin arm64" in out and "root-ok" in out, out[:200])
+    gateway_checks(m, vm, r)
+    res = m.call("take_screenshot", name=vm)
+    r.check("macos: take_screenshot", not res.get("isError") and any(c.get("type") == "image" for c in res.get("content", [])), brief(res))
+
+    ok, app = m.desktop(vm, "launch_app", bundle_id="com.google.Chrome", additional_arguments=["https://example.com"])
+    pid = app.get("pid") if isinstance(app, dict) else None
+    if r.check("launch_app starts Chrome", ok and pid, str(app)[:200]):
+        def page_window():
+            _, w = m.desktop(vm, "list_windows", pid=pid)
+            wins = w.get("windows", []) if isinstance(w, dict) else []
+            return next((x for x in wins if "Example Domain" in x.get("title", "")), None)
+        win = poll(page_window)
+        if r.check("Chrome shows the page, with no first-run dialog before it", win is not None):
+            compact_observation(m, vm, r, pid, win["window_id"])
+
+    ok, app = m.desktop(vm, "launch_app", bundle_id="com.apple.TextEdit", additional_arguments=["-NSShowAppCentricOpenPanelInsteadOfUntitledFile", "NO"])
+    pid = app.get("pid") if isinstance(app, dict) else None
+    if r.check("launch_app starts TextEdit", ok and pid, str(app)[:200]):
+        def window():
+            _, w = m.desktop(vm, "list_windows", pid=pid)
+            wins = w.get("windows", []) if isinstance(w, dict) else []
+            return next((x for x in wins if x.get("title")), None)
+        win = poll(window)
+        if r.check("TextEdit has a window", win is not None):
+            phrase = "agentpc smoke test"
+            _, s = m.desktop(vm, "get_window_state", pid=pid, window_id=win["window_id"])
+            page = next((e for e in (s.get("elements", []) if isinstance(s, dict) else []) if e.get("role") == "AXTextArea"), None)
+            if r.check("get_window_state reads TextEdit's page", page is not None, str(s)[:200]):
+                ok, typed = m.desktop(vm, "type_text", pid=pid, window_id=win["window_id"], text=phrase,
+                                      snapshot_id=s["snapshot_id"], element_index=page["element_index"])
+                r.check("type_text", ok, str(typed)[:200])
+                _, s = m.desktop(vm, "get_window_state", pid=pid, window_id=win["window_id"], include_screenshot=False)
+                r.check("the text landed in TextEdit", phrase in json.dumps(s))
+    macos_lifecycle(m, vm, r)
+
+
 def reap_stale_vms(binary):
     """Delete smoke VMs a killed earlier run left behind (its MCP server is gone, so their
     owner isn't running); a concurrent run's VMs are left alone."""
@@ -2060,10 +2163,10 @@ def reap_stale_vms(binary):
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--bin", default="agentpc", help="agentpc binary to test")
-    ap.add_argument("--os", default="ubuntu,windows", help="comma-separated: ubuntu,windows,x86apps,arch,arch-x86apps")
+    ap.add_argument("--os", default="ubuntu,windows", help="comma-separated: ubuntu,windows,macos,x86apps,arch,arch-x86apps")
     a = ap.parse_args()
     names = [o.strip() for o in a.os.split(",") if o.strip()]
-    known = {"ubuntu", "windows", "x86apps", "arch", "arch-x86apps"}
+    known = {"ubuntu", "windows", "macos", "x86apps", "arch", "arch-x86apps"}
     if not names or any(n not in known for n in names):
         ap.error(f"--os takes one or more of: {', '.join(sorted(known))}")
 
@@ -2094,6 +2197,7 @@ def main():
                 {
                     "ubuntu": ubuntu,
                     "windows": windows,
+                    "macos": macos,
                     "x86apps": x86apps,
                     "arch": arch,
                     "arch-x86apps": lambda m, vm, r: x86apps(m, vm, r, "arch"),

@@ -1894,6 +1894,11 @@ mod tests {
             setup_ps1.contains(&pin),
             "guests/windows/oem/setup.ps1 doesn't pin {pin}"
         );
+        let pin = format!("\nversion={}\n", super::CUA_DRIVER_VERSION);
+        assert!(
+            crate::macos::SETUP.contains(&pin),
+            "guests/macos/setup.sh doesn't pin {pin}"
+        );
     }
 
     #[test]

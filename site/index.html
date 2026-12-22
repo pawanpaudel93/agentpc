@@ -6,12 +6,12 @@
     <title>agentpc — Desktop VMs for AI Agents on Apple Silicon</title>
     <meta
       name="description"
-      content="Run resettable Windows, Ubuntu and Arch Linux ARM desktop VMs on your Apple Silicon Mac. Connect Claude Code, Codex and other AI agents through MCP."
+      content="Run resettable Windows, macOS, Ubuntu and Arch desktop VMs on your Apple Silicon Mac. Connect Claude Code, Codex and other AI agents through MCP."
     />
     <meta property="og:title" content="agentpc — Desktop VMs for AI Agents on Apple Silicon" />
     <meta
       property="og:description"
-      content="Run resettable Windows, Ubuntu and Arch Linux ARM desktop VMs on your Apple Silicon Mac. Connect Claude Code, Codex and other AI agents through MCP."
+      content="Run resettable Windows, macOS, Ubuntu and Arch desktop VMs on your Apple Silicon Mac. Connect Claude Code, Codex and other AI agents through MCP."
     />
     <meta property="og:type" content="website" />
     <meta property="og:image" content="https://agentpc.pawanpaudel.com.np/og.png" />
@@ -19,7 +19,7 @@
     <meta property="og:url" content="https://agentpc.pawanpaudel.com.np/" />
     <link rel="canonical" href="https://agentpc.pawanpaudel.com.np/" />
     <meta name="twitter:title" content="agentpc — Desktop VMs for AI Agents on Apple Silicon" />
-    <meta name="twitter:description" content="Run resettable Windows, Ubuntu and Arch Linux ARM desktop VMs on your Apple Silicon Mac. Connect Claude Code, Codex and other AI agents through MCP." />
+    <meta name="twitter:description" content="Run resettable Windows, macOS, Ubuntu and Arch desktop VMs on your Apple Silicon Mac. Connect Claude Code, Codex and other AI agents through MCP." />
     <meta name="twitter:image" content="https://agentpc.pawanpaudel.com.np/og.png" />
     <meta property="og:image:alt" content="agentpc — desktop VMs for AI agents" />
     <meta name="theme-color" content="#1b1f4b" />
@@ -31,7 +31,7 @@
       "@context": "https://schema.org",
       "@type": "SoftwareSourceCode",
       "name": "agentpc",
-      "description": "Run resettable Windows, Ubuntu and Arch Linux ARM desktop VMs on your Apple Silicon Mac. Connect Claude Code, Codex and other AI agents through MCP.",
+      "description": "Run resettable Windows, macOS, Ubuntu and Arch desktop VMs on your Apple Silicon Mac. Connect Claude Code, Codex and other AI agents through MCP.",
       "url": "https://agentpc.pawanpaudel.com.np/",
       "codeRepository": "https://github.com/pawanpaudel93/agentpc",
       "license": "https://opensource.org/license/mit",
@@ -69,9 +69,9 @@
       <section class="shell hero hero-split" id="install">
         <div class="hero-inner">
           <p class="eyebrow">MCP server · Apple Silicon</p>
-          <h1>Windows and Linux desktop VMs for AI agents</h1>
+          <h1>Windows, macOS and Linux desktop VMs for AI agents</h1>
           <p class="hero-copy">
-            agentpc runs Windows, Ubuntu and Arch Linux ARM desktop VMs on your Mac and hands them to AI agents
+            agentpc runs Windows, macOS, Ubuntu and Arch Linux ARM desktop VMs on your Mac and hands them to AI agents
             over MCP. The agent clicks, types, runs commands and takes screenshots, then resets
             the VM to a clean install in seconds.
           </p>
@@ -167,7 +167,7 @@
           </div>
           <div>
             <dt>Real desktops</dt>
-            <dd>Windows 11 (ARM), and Ubuntu or Arch Linux ARM with XFCE, each with a desktop-control server (cua-driver) that agents drive with clicks and keystrokes.</dd>
+            <dd>Windows 11 (ARM), macOS, and Ubuntu or Arch Linux ARM with XFCE, each with a desktop-control server (cua-driver) that agents drive with clicks and keystrokes.</dd>
           </div>
           <div>
             <dt>One MCP server</dt>
@@ -191,7 +191,7 @@
           </div>
           <div>
             <dt>Local and private</dt>
-            <dd>Everything runs on your Mac and listens on <code translate="no">127.0.0.1</code> only. Offline VMs can't reach the internet or your Mac.</dd>
+            <dd>Everything runs on your Mac and listens on <code translate="no">127.0.0.1</code> (<a href="/guide#security">one caveat</a> for macOS VMs). Offline VMs can't reach the internet or your Mac.</dd>
           </div>
         </dl>
       </section>
@@ -269,7 +269,7 @@
 
       <section class="shell section" id="guests" aria-labelledby="guests-title">
         <div class="section-head">
-          <h2 id="guests-title">Windows, Ubuntu and Arch Linux ARM desktops</h2>
+          <h2 id="guests-title">Windows, macOS, Ubuntu and Arch Linux ARM desktops</h2>
           <p>Every VM is a copy-on-write clone of a read-only image, so it starts from a clean install and costs only a few MB.</p>
         </div>
         <div class="grid two">
@@ -294,6 +294,18 @@
               <div><strong>~4 s</strong><span>to a new VM</span></div>
               <div><strong>8 GB</strong><span>RAM per VM</span></div>
               <div><strong>PowerShell</strong><span>over SSH</span></div>
+            </div>
+          </div>
+          <div class="card">
+            <p class="card-kicker" translate="no">macos (your Mac's release) · macos-26 · macos-15</p>
+            <h3>macOS (experimental)</h3>
+            <p>Built once on your Mac from Apple's own restore image, in Apple's Virtualization framework. Includes Safari and Google Chrome. Apple allows two running macOS VMs per Mac.</p>
+            <pre class="terminal"><code translate="no"><span class="prompt">$ </span>agentpc image build macos  <span class="comment"># once, ~30 min</span>
+<span class="prompt">$ </span>agentpc create macos</code></pre>
+            <div class="stat-row">
+              <div><strong>2</strong><span>running VMs at most</span></div>
+              <div><strong>8 GB</strong><span>RAM per VM</span></div>
+              <div><strong>bash</strong><span>over SSH</span></div>
             </div>
           </div>
         </div>

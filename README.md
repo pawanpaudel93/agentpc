@@ -6,14 +6,14 @@
 ![Platform: macOS on Apple Silicon](https://img.shields.io/badge/platform-macOS%20%7C%20Apple%20Silicon-lightgrey)
 ![MCP server](https://img.shields.io/badge/MCP-server-8A2BE2)
 
-**Instant, resettable Windows, Ubuntu and Arch Linux ARM desktops for AI agents, on your Mac.**
+**Instant, resettable Windows, macOS, Ubuntu and Arch Linux ARM desktops for AI agents, on your Mac.**
 
 Website: <https://agentpc.pawanpaudel.com.np>
 
 agentpc gives AI agents (Claude Code, Claude Desktop, Codex, Cursor, Gemini CLI, VS Code, or
 any MCP client) real desktop computers to work in: create a VM in seconds, let the agent click,
 type, take screenshots and run commands, then reset it to a clean state. It is a single Rust
-binary that runs VMs with QEMU on Apple's hypervisor and serves them to agents over MCP.
+binary that runs VMs with QEMU on Apple's hypervisor (macOS guests in Apple's Virtualization framework) and serves them to agents over MCP.
 
 ## Contents
 
@@ -38,7 +38,7 @@ binary that runs VMs with QEMU on Apple's hypervisor and serves them to agents o
   ~1 s (Ubuntu, Arch) or ~4 s (Windows). `reset` returns a VM to a clean state just as fast.
 - **Checkpoints.** Save a running VM (disk and memory) before a risky step and return to that
   exact state in seconds.
-- **Real desktops.** Windows 11 (ARM), Ubuntu 24.04 or another release (XFCE), and Arch Linux
+- **Real desktops.** Windows 11 (ARM), macOS, Ubuntu 24.04 or another release (XFCE), and Arch Linux
   ARM (XFCE), each with a desktop-control server agents can drive:
   [cua-driver](https://github.com/trycua/cua) on all of them.
 - **One MCP server for everything.** Agents create, drive, screenshot and delete VMs
@@ -47,7 +47,7 @@ binary that runs VMs with QEMU on Apple's hypervisor and serves them to agents o
   from the hypervisor in ~40 ms, even while a guest is booting or hung.
 - **Files and ports.** Copy files and folders between your Mac and a VM, and reach servers
   running inside a VM from your Mac.
-- **Agent-ready guests.** 1280x800 desktops with a browser (Edge on Windows, Chrome on Ubuntu, Chromium on Arch)
+- **Agent-ready guests.** 1280x800 desktops with a browser (Edge on Windows, Chrome on macOS and Ubuntu, Chromium on Arch)
   and the pop-ups, update restarts and background jobs that interrupt unattended work turned off.
 - **Watch along.** Every VM has a browser viewer, so you can see what the agent is doing. Use
   `agentpc create ubuntu --open` or MCP `open_in_browser: true` to open it in the Mac’s
@@ -56,7 +56,8 @@ binary that runs VMs with QEMU on Apple's hypervisor and serves them to agents o
   x86_64 Linux programs and amd64 containers through [FEX](https://fex-emu.com).
 - **Any version, side by side.** Run Ubuntu 22.04, 24.04 and 26.04, or several Windows 11
   releases, at the same time. Each image records its OS version, source and build date.
-- **Local and private.** Everything runs on your Mac and listens on `127.0.0.1` only.
+- **Local and private.** Everything runs on your Mac and listens on `127.0.0.1` (one caveat for macOS
+  VMs under [Security](#security)).
 
 ## Requirements
 
@@ -65,8 +66,8 @@ binary that runs VMs with QEMU on Apple's hypervisor and serves them to agents o
 | Hardware | Apple Silicon Mac (M1 or later; tested on M4) |
 | OS | A macOS version QEMU supports: the current one and, for up to two years, the previous one (tested on macOS 15) |
 | Runtime | [QEMU](https://www.qemu.org) from Homebrew (the installer handles it, installing Homebrew too if needed) |
-| Memory | 4 GB per running Ubuntu or Arch VM, 8 GB per running Windows VM |
-| Disk | ~10 GB per Ubuntu or Arch image, ~30 GB per Windows image (each including its snapshot) |
+| Memory | 4 GB per running Ubuntu or Arch VM, 8 GB per running Windows or macOS VM |
+| Disk | ~10 GB per Ubuntu or Arch image, ~30 GB per Windows image (each including its snapshot); a macOS build needs ~65 GB free, plus ~18 GB for its download |
 
 ## Installation
 
@@ -116,6 +117,15 @@ builds its own once. agentpc downloads the official Windows 11 ARM64 ISO from Mi
 agentpc image build windows    # once: download + ~12 min install; or pass --iso <path>
 agentpc create windows         # ~4 s per VM
 ```
+
+**macOS:** built once on your Mac too, from Apple's own restore image (~18 GB):
+
+```sh
+agentpc image build macos      # once: download + ~30 min; this Mac's own macOS release
+agentpc create macos
+```
+
+macOS guests are experimental. See [macOS guest tips](#macos-guest-tips) for their limits.
 
 Then ask your agent something like:
 
@@ -328,7 +338,7 @@ doing anything, and carry on past a failure (exit status 1 if any failed). Every
 
 | Command | Description |
 | --- | --- |
-| `agentpc create <image> [name] [--memory GB] [--cpus N] [--offline] [--open]` | Create a VM from `ubuntu`, `windows`, `arch` or a version such as `ubuntu-22.04`; fetches Ubuntu and Arch images if missing. A name is up to 64 letters, digits, `.` `-` `_`. `--memory` is 2–64 GB, `--cpus` 1–16 (default 4); a non-default size boots cold instead of resuming. `--offline`: no internet or access to this Mac. `--open` (alias `--open-in-browser`): open the ready VM’s viewer in the Mac’s default browser; off by default |
+| `agentpc create <image> [name] [--memory GB] [--cpus N] [--offline] [--open]` | Create a VM from `ubuntu`, `windows`, `macos`, `arch` or a version such as `ubuntu-22.04`; fetches Ubuntu and Arch images if missing. A name is up to 64 letters, digits, `.` `-` `_`. `--memory` is 2–64 GB, `--cpus` 1–16 (default 4); a non-default size boots cold instead of resuming. `--offline`: no internet or access to this Mac. `--open` (alias `--open-in-browser`): open the ready VM’s viewer in the Mac’s default browser; off by default |
 | `agentpc create --from <vm>/<label> [--name NAME] [image] [--memory GB] [--cpus N] [--offline] [--open]` | Create a VM from a checkpoint of another VM (running or stopped): a copy of its disk and firmware vars, booted cold, so `--memory`/`--cpus` are free. An image, if given, must be the source's. Its memory, port forwards and agentpc job records are not carried over; deleting the source or the checkpoint later doesn't affect it (deleting the source VM deletes its checkpoints, so create first). MCP: `create_vm` with `from_checkpoint` |
 | `agentpc list [--json]` (`ls`) | VMs and images; `--json` gives the same data as the MCP `list_vms` tool |
 | `agentpc info <name>` | Viewer URL (with the VNC password), SSH and VNC details, checkpoints, and on x86apps VMs how x86 programs run (`x86 programs: FEX, hardware\|emulated TSO`) |
@@ -348,7 +358,7 @@ doing anything, and carry on past a failure (exit status 1 if any failed). Every
 | Command | Description |
 | --- | --- |
 | `agentpc image pull <image>` | Download a published image, e.g. `ubuntu`, `ubuntu-22.04`, `ubuntu-x86apps`, `arch`, `arch-x86apps` or a pinned `ubuntu-24.04-YYYYMMDD` / `arch-rolling-YYYYMMDD`. Pulling again after a failure resumes, reusing the parts already verified |
-| `agentpc image build <image> [--iso <path>]` | Build an image locally (Ubuntu ~3 min, Arch ~6 min, `ubuntu-x86apps` ~8 min, `arch-x86apps` ~10 min, Windows ~12 min + ISO download) |
+| `agentpc image build <image> [--iso <path>]` | Build an image locally (Ubuntu ~3 min, Arch ~6 min, `ubuntu-x86apps` ~8 min, `arch-x86apps` ~10 min, Windows ~12 min + ISO download, macOS ~30 min + ~18 GB download; for macOS `--iso` takes a restore image, `.ipsw`) |
 | `agentpc image ls` (`list`) | List local images with their OS versions |
 | `agentpc image info <image>` | Version, source, build date and desktop server of an image |
 | `agentpc image rm <image>…` (`delete`) | Delete local images (refused while VMs, or a build, pull or snapshot, use one) |
@@ -375,8 +385,9 @@ copy-on-write clone of an image, so a VM starts from a clean install and costs o
 
 Images are named `<os>-<version>`, and several can be installed side by side; each VM
 remembers which one it came from. A bare `ubuntu` means `ubuntu-24.04`, a bare `arch` means
-`arch-rolling`, and a bare `windows` (or `windows-11`) means `windows-11-25h2`. To save a 12-minute build, `create` and
-`image info` fall back to your newest installed Windows 11 image if 25H2 isn't built. Pin the
+`arch-rolling`, and a bare `windows` (or `windows-11`) means `windows-11-25h2`. A bare
+`macos` means your Mac's own release (such as `macos-26`). To save a long build, `create` and
+`image info` fall back to your newest installed Windows 11 or macOS image if the default isn't built. Pin the
 full name when the release matters, e.g. in test harnesses.
 
 | Image | Source | How to get it |
@@ -390,6 +401,8 @@ full name when the release matters, e.g. in test harnesses.
 | `windows-11-25h2` (`windows`) | Windows 11 25H2 (Home/Pro), 7.3 GB ISO from Microsoft | `image build windows` |
 | `windows-11-24h2`, `windows-11-23h2` | Earlier Windows 11 releases (Home/Pro) | `image build windows-11-23h2` |
 | `windows-<name>` | Your own Windows 11 ARM64 Home/Pro ISO | `image build windows-<name> --iso <path>` |
+| `macos` = `macos-<your Mac's release>` | Apple's newest restore image of that release (~18 GB) | `image build macos` |
+| `macos-15`, `macos-26`, … | An older release (14 or newer, no newer than your Mac's) | `image build macos-15`; `--iso <file>.ipsw` for one agentpc knows no download for |
 
 Only ARM64 Windows runs at native speed on Apple Silicon, so x64-only releases aren't offered,
 and Windows 10's ARM64 build hangs at boot on Apple Silicon, so Windows 11 is the minimum.
@@ -432,7 +445,7 @@ Each image records what it is (`agentpc image info <image>`):
 ```
 
 Published images live in one package, `ghcr.io/pawanpaudel93/agentpc`, tagged by image
-name. Windows images can't be redistributed:
+name. Windows and macOS images can't be redistributed:
 
 | Tag | Meaning | Pull with |
 | --- | --- | --- |
@@ -480,6 +493,10 @@ The guest login is `agent` / `agent` for the desktop and `sudo`; SSH takes only 
 
 - **Hypervisor.** VMs run in QEMU with Apple's Hypervisor.framework (HVF), natively on Apple
   Silicon, with nothing else in between.
+- **macOS guests** run in Apple's Virtualization framework instead, since QEMU can't run current
+  macOS. A helper process per VM (a copy of agentpc, signed on your Mac with the entitlement the
+  framework asks for) takes QEMU's place, on the same network, ports and commands. If your Mac
+  can't save a macOS VM's memory, the image has no snapshot and its VMs boot instead of resuming.
 - **Instant start.** After building or downloading an image, agentpc boots it once, waits
   until the desktop and its control server are running, and saves the VM's memory. New VMs
   resume from that saved state instead of booting (~1 s / ~4 s instead of ~15 s / ~25 s). A
@@ -519,6 +536,12 @@ The guest login is `agent` / `agent` for the desktop and `sudo`; SSH takes only 
   Hat's ARM64 virtio drivers, and a first-logon script that installs OpenSSH and cua-driver (telemetry off).
   Windows Setup then runs in QEMU with no clicks; if that script fails, the build stops at once
   (see `C:\OEM\failed.txt` and `C:\OEM\setup.log` in the guest) instead of timing out.
+- **macOS build.** Apple's installer writes the restore image to a new disk and agentpc creates the
+  `agent` user. It then boots Recovery and types, over VNC, the command that turns System Integrity
+  Protection off: without that, nothing but a person can grant cua-driver the Accessibility and
+  Screen Recording permissions it needs. Last it installs cua-driver (pinned by SHA-256, telemetry
+  off) and Google Chrome (checked against Google's signature). The user and permission steps follow
+  [trycua](https://github.com/trycua/cua)'s methods (MIT).
 - **Ubuntu build.** The official cloud image is provisioned with cloud-init: XFCE on X11,
   auto-login, and cua-driver (pinned, so tool names match these docs; telemetry off). cloud-init is then disabled so clones don't re-provision. To opt in to cua-driver's telemetry, run `cua-driver telemetry enable` in the VM.
 - **Arch build.** A clone of the Ubuntu image gets a blank second disk, and a script installs
@@ -544,7 +567,7 @@ The guest login is `agent` / `agent` for the desktop and `sudo`; SSH takes only 
 - **See the screen:** `agentpc screenshot <name>`, or open the viewer URL from
   `agentpc info <name>`.
 - **Logs** for each VM are in `~/.agentpc/instances/<name>/`: `qemu.log` (QEMU errors) and
-  `serial.log` (guest console).
+  `serial.log` (guest console; macOS VMs have none).
 - **A VM is in a bad state:** `agentpc reset <name>`.
 - **`image build`/`pull`/`rm` refuses:** VMs still depend on that image; `agentpc rm` them
   first. Build and rm also refuse while a running build uses the image (an Arch build runs in
@@ -617,6 +640,18 @@ already running — then rerun the command. If its reply was `connection_lost` w
   (installers, desktop apps, CLIs) run through Windows' built-in Prism emulation, roughly 2–4×
   slower than native; x64 drivers, kernel-mode software and anti-cheat don't run. Prefer an
   ARM64 build when a download offers one.
+
+### macOS guest tips
+
+- **Two at a time.** Apple allows two running macOS VMs per Mac; `create` and `start` refuse a third.
+- **No newer than your Mac.** A Mac can only install its own macOS release or an older one.
+- **System Integrity Protection is off** in the guest (see [How it works](#how-it-works)), so don't
+  test there what depends on it.
+- **Clean install.** Homebrew and the Xcode command line tools aren't installed; bash is 3.2 and the
+  shell tools are BSD's. `agent` has passwordless `sudo`.
+- **No Apple Account.** Don't sign in to one: every VM of an image shares the image's machine identity.
+- **Images stay on your Mac.** Apple's license doesn't allow redistributing them, so `image pull` and
+  `image push` refuse macOS.
 
 ### Arch guest tips
 
@@ -696,7 +731,10 @@ To only reclaim disk space, `agentpc clean` deletes what can be downloaded again
 
 ## Security
 
-- Everything listens on `127.0.0.1` only.
+- Everything listens on `127.0.0.1` only, with one possible exception: a macOS VM's VNC port
+  (`47300 + n`) is opened by Apple's framework, which takes no address to bind to, so it may also
+  accept connections from your network. It asks for the VM's VNC password; the macOS firewall can
+  block it.
 - The desktop-control servers inside the VMs are unauthenticated; any process on your Mac can
   reach them.
 - Each VM has its own VNC password (`vnc-pass`, mode 0600, in its instance dir). The viewer URL
@@ -710,6 +748,8 @@ To only reclaim disk space, `agentpc clean` deletes what can be downloaded again
   only given out when the server on port 8100 is agentpc's own. Commands verify
   the viewer with a fresh HMAC-SHA256 challenge; the private identity key is never served
   over HTTP, and an observed response cannot authenticate a different challenge.
+- macOS VMs have System Integrity Protection off, and SSH sessions in them may record the screen and
+  control apps. This changes the guest only, never your Mac.
 - To keep agents unblocked, Windows VMs have UAC prompts, SmartScreen and Windows Update turned
   off. Don't use them for anything that needs those protections.
 - VMs can reach the internet and, through its gateway `10.0.2.2`, services on your Mac. Create

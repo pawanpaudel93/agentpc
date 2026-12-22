@@ -1,4 +1,4 @@
-//! agentpc: instant, resettable Windows, Ubuntu and Arch Linux ARM desktop VMs for AI agents on Apple Silicon Macs.
+//! agentpc: instant, resettable Windows, macOS, Ubuntu and Arch Linux ARM desktop VMs for AI agents on Apple Silicon Macs.
 
 mod execution;
 mod guest;
@@ -37,7 +37,7 @@ macro_rules! log {
 #[command(
     name = "agentpc",
     version,
-    about = "Instant, resettable Windows, Ubuntu and Arch Linux ARM desktops for AI agents"
+    about = "Instant, resettable Windows, macOS, Ubuntu and Arch Linux ARM desktops for AI agents"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -49,7 +49,7 @@ enum Cmd {
     /// Create a VM from an image and boot it (default name: <os>-<n>); gets the image if
     /// missing. With --from, from a checkpoint of another VM instead (it boots cold)
     Create {
-        /// ubuntu, windows, arch, or a version: ubuntu-22.04, ubuntu-x86apps, arch-x86apps, windows-11-23h2 (see image build --help). Optional with --from (then it must be the source's image)
+        /// ubuntu, windows, macos, arch, or a version: ubuntu-22.04, ubuntu-x86apps, arch-x86apps, windows-11-23h2, macos-15 (see image build --help). Optional with --from (then it must be the source's image)
         #[arg(required_unless_present = "from")]
         image: Option<String>,
         /// VM name: up to 64 letters, digits, . - _ (default: <os>-<n>)
@@ -60,7 +60,7 @@ enum Cmd {
         /// Make the VM from checkpoint <vm>/<label>: a copy of its disk, booted cold; its memory, port forwards and job records are not carried over
         #[arg(long, value_name = "VM/LABEL")]
         from: Option<String>,
-        /// Memory in GB (default 8 Windows, 4 Ubuntu and Arch); a non-default size cold-boots
+        /// Memory in GB (default 8 Windows and macOS, 4 Ubuntu and Arch); a non-default size cold-boots
         #[arg(long)]
         memory: Option<u32>,
         /// CPUs (default 4); a non-default count cold-boots
@@ -134,7 +134,7 @@ enum Cmd {
         /// Checkpoint name (agentpc info <name> lists them)
         label: String,
     },
-    /// Shell into a VM, or run a command (PowerShell on Windows, bash on Ubuntu and Arch)
+    /// Shell into a VM, or run a command (PowerShell on Windows, bash on macOS, Ubuntu and Arch)
     Ssh {
         /// VM name
         name: String,
@@ -253,7 +253,7 @@ enum Cmd {
 #[derive(Subcommand)]
 enum ImageCmd {
     /// Build an image locally by installing the OS (Ubuntu ~3 min, Arch ~6 min, ubuntu-x86apps ~8 min,
-    /// arch-x86apps ~10 min, Windows ~12 min)
+    /// arch-x86apps ~10 min, Windows ~12 min, macOS ~30 min)
     #[command(after_help = "\
 Images are <os>-<version>; a bare os means the default version.
   ubuntu-<release>            any release at cloud-images.ubuntu.com/releases (default 24.04)
@@ -261,23 +261,25 @@ Images are <os>-<version>; a bare os means the default version.
   windows-11-25h2             Windows 11 25H2 Home/Pro (default: windows, windows-11)
   windows-11-24h2             Windows 11 24H2 Home/Pro (archive mirror)
   windows-11-23h2             Windows 11 23H2 Home/Pro (archive mirror)
+  macos-<major>               macOS 14 or newer, no newer than this Mac's (default: this Mac's release)
   arch-rolling                Arch Linux ARM (default: arch), installed from an Ubuntu helper VM
   arch-rolling-x86apps        Arch that also runs x86_64/i386 Linux programs, through FEX (arch-x86apps)
 Dated builds (ubuntu-24.04-YYYYMMDD, arch-rolling-x86apps-YYYYMMDD, ...) can only be pulled.
 Build and rm refuse while a running build uses the image (an Arch build runs in a clone of
 the Ubuntu image); rm also while a pull or snapshot of it runs.
 ISOs are checksum-verified. --iso installs your own: it must match a release name above,
-or use any other name (windows-custom).")]
+or use any other name (windows-custom). For macOS it is a restore image (.ipsw) of that release.")]
     Build {
-        /// Image to build, e.g. ubuntu, ubuntu-22.04, ubuntu-x86apps, arch, arch-x86apps, windows, windows-11-24h2
+        /// Image to build, e.g. ubuntu, ubuntu-22.04, ubuntu-x86apps, arch, arch-x86apps, windows, windows-11-24h2, macos
         image: String,
         /// Windows ARM64 ISO to install from (default: $WIN_ISO, an earlier download,
-        /// a Home/Pro ISO of that release in ~/Downloads, else download it)
+        /// a Home/Pro ISO of that release in ~/Downloads, else download it), or macOS restore
+        /// image (.ipsw; default: an earlier download, else Apple's)
         #[arg(long)]
         iso: Option<PathBuf>,
     },
     /// Download a published image, e.g. ubuntu-22.04, ubuntu-x86apps, arch or arch-x86apps
-    /// (Windows can't be redistributed); pulling again after a failure resumes it
+    /// (Windows and macOS can't be redistributed); pulling again after a failure resumes it
     Pull {
         /// Image, e.g. ubuntu, ubuntu-22.04, ubuntu-x86apps, arch, arch-x86apps, or a pinned
         /// build such as ubuntu-24.04-YYYYMMDD or arch-rolling-YYYYMMDD
@@ -362,7 +364,7 @@ fn run(cli: Cli) -> Result<()> {
                 }
                 None => {
                     let image = image.context(
-                        "an image is required (ubuntu, windows, arch, ...) unless --from is given",
+                        "an image is required (ubuntu, windows, macos, arch, ...) unless --from is given",
                     )?;
                     ops::create(
                         &Image::resolve(&image)?,

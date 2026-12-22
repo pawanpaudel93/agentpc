@@ -1932,6 +1932,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_macos_vm_smaller_than_apple_allows_is_refused_up_front() {
+        for (memory, cpus) in [(Some(2), None), (Some(3), Some(4)), (None, Some(1))] {
+            let e = precheck(Os::Macos, None, memory, cpus).unwrap_err();
+            assert!(e.to_string().contains("at least 4 GB"), "{e}");
+        }
+    }
+
+    #[test]
     fn checkpoint_flushes_only_a_running_guest_and_never_fails_on_it() {
         let mut called = false;
         assert_eq!(

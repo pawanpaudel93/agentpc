@@ -33,7 +33,7 @@ use crate::instance::{Image, Instance, Os};
 use crate::{jobs, ops, qemu, readiness};
 
 const INSTRUCTIONS: &str = "\
-Controls instant, resettable Windows, Ubuntu and Arch Linux ARM desktop VMs on this Mac. Treat
+Controls instant, resettable Windows, macOS, Ubuntu and Arch Linux ARM desktop VMs on this Mac. Treat
 VMs as throwaway sandboxes. If list_vms shows an OS or image that create_vm's options don't
 list, your tool definitions predate an agentpc update: reconnect the agentpc MCP server.
 
@@ -44,9 +44,9 @@ checkpoint before a risky or slow-to-redo step. To set up once and start many VM
 create_vm(from_checkpoint: \"<vm>/<label>\", name: ...) makes a new, independent VM from a
 checkpoint's disk; it boots cold, and memory, port forwards, offline and job records are not
 carried over. run_command runs PowerShell on Windows and bash
-on Ubuntu and Arch; the guest login is agent/agent (SSH
+on macOS, Ubuntu and Arch; the guest login is agent/agent (SSH
 takes only agentpc's key). create_vm takes an optional version (Ubuntu
-release like \"22.04\"; Windows \"11-25h2\", \"11-24h2\", \"11-23h2\"; Arch is rolling: no version,
+release like \"22.04\"; Windows \"11-25h2\", \"11-24h2\", \"11-23h2\"; macOS major release like \"26\"; Arch is rolling: no version,
 or \"rolling-YYYYMMDD\" / \"rolling-x86apps-YYYYMMDD\" to pin a published build; \"x86apps\" on
 Ubuntu or Arch, see below); list_vms shows which images exist.
 The first create of an image can take minutes (download/build); after that it's seconds.
@@ -72,11 +72,16 @@ upgrades, and an image's package lists age; the first -Syu may upgrade everythin
 run_command a longer timeout or background: true, and after a kernel upgrade reboot with
 start_vm before loading new modules; /tmp is cleared at every boot) and its browser is Chromium:
 launch_app {\"name\": \"chromium\", \"additional_arguments\": [\"<url>\"]} where Ubuntu uses google-chrome.
+A macOS guest (os \"macos\") has bash with passwordless sudo, Safari and Google Chrome (launch_app
+{\"bundle_id\": \"com.google.Chrome\", \"additional_arguments\": [\"<url>\"]}; prefer bundle_id to name). Homebrew
+and the Xcode tools are not installed. System Integrity Protection is off. Apple allows two
+running macOS VMs per Mac: stop or delete one before starting a third. Only the user can build
+the image (agentpc image build macos).
 
 Desktop tools come from cua-driver on every OS: launch_app returns a pid and window_ids;
 get_window_state(pid, window_id) returns numbered elements and a snapshot_id to pass with
 element_index to click/type_text. On Ubuntu and Arch, keyboard/mouse input needs \"delivery_mode\":
-\"foreground\"; on Windows, typing into the focused field, scroll, drag and right-click often do.
+\"foreground\"; on Windows and macOS, typing into the focused field, scroll, drag and right-click often do.
 list_desktop_tools shows each tool's required arguments; a call with wrong arguments returns
 the tool's argument list, and a wrong tool name returns close matches (\"did you mean ...\").
 inspect_desktop takes the same arguments but is read-only: it runs a tool only if the VM's driver
@@ -90,7 +95,7 @@ sessions are gone: take a new snapshot and run browser_prepare again.
 If get_window_state comes back \"degraded\" (no elements), act by pixels instead: pass x/y read
 from the screenshot of a get_window_state call that included one (the default).
 
-Web pages on Ubuntu (Google Chrome) and Arch (Chromium: use \"chromium\" for \"google-chrome\"):
+Web pages on Ubuntu and macOS (Google Chrome) and Arch (Chromium: use \"chromium\" for \"google-chrome\"):
 - To read a page: launch_app {\"name\": \"google-chrome\", \"additional_arguments\": [\"<url>\"]},
   then get_window_state on its window; the page's text, links and fields are in the tree.
 - To drive a page with the browser_* tools: browser_prepare {\"allow_launch\": true, \"profile\":
@@ -120,7 +125,7 @@ Rules:
   the readable form, not JSON. Every nonzero exit, timeout, failed start or lost connection is an error.
   termination_confirmed: true means agentpc verified none of the processes it identified is left: on
   Linux a systemd user scope when the guest has a user manager, else the marked processes and their
-  descendants, plus the verified root; on Windows the verified process tree, best effort. It is not a
+  descendants, plus the verified root; on Windows the verified process tree and on macOS the marked processes, best effort. It is not a
   sandbox guarantee: system services, other systemd units and Windows services, tasks and WMI-created
   processes are not covered. A command whose exit code the VM recorded but whose run had not ended by the
   timeout returns that exit code with timed_out true once that cleanup is verified. If
@@ -468,25 +473,26 @@ impl From<OsArg> for Os {
 
 #[derive(Deserialize, JsonSchema)]
 struct CreateArgs {
-    /// ubuntu, windows or arch. Optional with from_checkpoint; if given there, it (and version)
+    /// ubuntu, windows, macos or arch. Optional with from_checkpoint; if given there, it (and version)
     /// must name the source VM's image.
     os: Option<OsArg>,
-    /// Default: ubuntu 24.04, windows 11, arch rolling. Ubuntu: any release, e.g. "22.04", "26.04";
+    /// Default: ubuntu 24.04, windows 11, macos this Mac's release, arch rolling. Ubuntu: any release, e.g. "22.04", "26.04";
     /// "x86apps" (or "22.04-x86apps"; x86apps is for 22.04 and 24.04 only) is Ubuntu that also runs
     /// x86_64 and i386 Linux programs; "24.04-YYYYMMDD" pins a published build (download-only).
     /// Windows: "11-25h2", "11-24h2" or "11-23h2". Omitted, Windows uses 25H2, or the newest
     /// installed Windows 11 image if 25H2 isn't built. Arch: the default, "rolling"; "x86apps"
     /// (Arch that also runs x86 Linux programs); or a pinned download, "rolling-YYYYMMDD" /
-    /// "rolling-x86apps-YYYYMMDD".
+    /// "rolling-x86apps-YYYYMMDD". macOS: a major release, e.g. "26"; omitted, it is this Mac's,
+    /// or the newest installed macOS image if that isn't built.
     version: Option<String>,
     /// VM name: up to 64 letters, digits, ".", "-" or "_" (default "<os>-<n>"). With a name,
     /// retrying a create that timed out returns the same VM instead of making another.
     name: Option<String>,
-    /// Memory in GB (default 8 on Windows, 4 on Ubuntu and Arch). A non-default size boots cold
-    /// (~25 s Windows, ~15 s Ubuntu and Arch) instead of resuming the image's snapshot.
+    /// Memory in GB (default 8 on Windows and macOS, 4 on Ubuntu and Arch; macOS needs 4). A non-default size boots cold
+    /// (~25 s Windows, ~15 s Ubuntu and Arch, longer on macOS) instead of resuming the image's snapshot.
     #[schemars(range(min = 2, max = 64))]
     memory_gb: Option<u32>,
-    /// CPUs (default 4). A non-default count boots cold, like memory_gb.
+    /// CPUs (default 4; macOS needs 2). A non-default count boots cold, like memory_gb.
     #[schemars(range(min = 1, max = 16))]
     cpus: Option<u32>,
     /// Cut the VM off from the internet and this Mac; run_command, files, the desktop tools
@@ -530,7 +536,7 @@ fn create_plan(os: Option<OsArg>, version: Option<&str>, from: Option<&str>) -> 
         }),
         (None, Some(image)) => Ok(CreatePlan::Image(image)),
         (None, None) => {
-            bail!("os is required (ubuntu, windows or arch) unless from_checkpoint is given")
+            bail!("os is required (ubuntu, windows, macos or arch) unless from_checkpoint is given")
         }
     }
 }
@@ -1083,11 +1089,11 @@ impl Gateway {
 
     #[tool(
         title = "Run command",
-        description = "Run a shell command in the instance over SSH: PowerShell on windows, bash on ubuntu and arch.\n\
+        description = "Run a shell command in the instance over SSH: PowerShell on windows, bash on macos, ubuntu and arch.\n\
                           Returns the exit code, stdout and stderr; each stream is trimmed to its first and\n\
                           last 10,000 characters (write big output to a file and download_file it).\n\
                           At `timeout` seconds (default 120) agentpc attempts to stop a foreground run, with what\n\
-                          it started in the VM (best effort on Windows, where a process whose launcher has\n\
+                          it started in the VM (best effort on Windows and macOS, where a process whose launcher has\n\
                           already exited can be missed), and returns its partial output; if the stop can't be\n\
                           confirmed (or the connection fails before its end is known), the reply says so and gives a job_id for\n\
                           get_job_status / stop_job. A foreground run whose request is cancelled\n\

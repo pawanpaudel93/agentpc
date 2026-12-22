@@ -17,11 +17,11 @@ cargo test --locked
 say "shell syntax"
 sh -n install.sh
 bash -n guests/arch/build.sh
-for f in guests/arch/prepare.sh guests/arch/x86apps.sh guests/ubuntu/*.sh guests/helpers/*; do
+for f in guests/arch/prepare.sh guests/arch/x86apps.sh guests/macos/*.sh guests/ubuntu/*.sh guests/helpers/*; do
   sh -n "$f"
 done
 say "shellcheck"
-shellcheck -S warning install.sh guests/arch/*.sh guests/ubuntu/*.sh guests/helpers/* \
+shellcheck -S warning install.sh guests/arch/*.sh guests/macos/*.sh guests/ubuntu/*.sh guests/helpers/* \
   scripts/check.sh scripts/release.sh scripts/test-guest-helpers.sh \
   scripts/test-arch-power-key.sh
 
