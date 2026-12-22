@@ -50,7 +50,8 @@ codesign -d -r- "$app" 2>/dev/null | sed -n 's/^\(# \)\{0,1\}designated => //p' 
 [ -s "$tmp/requirement" ] || die "cua-driver has no signing requirement"
 csreq -r "$tmp/requirement" -b "$tmp/csreq"
 csreq=$(od -An -tx1 -v "$tmp/csreq" | tr -d ' \n')
-# SSH sessions too, so that `osascript` and `screencapture` work in run_command.
+# SSH sessions too, so that `osascript` and `screencapture` work in run_command, and with Full
+# Disk Access: without it they can't read Downloads, Desktop and Documents, and nobody is asked.
 ssh=/usr/libexec/sshd-keygen-wrapper
 db="/Library/Application Support/com.apple.TCC/TCC.db"
 grant() { # service client type csreq
@@ -65,7 +66,8 @@ $(grant kTCCServiceScreenCapture "$client" 0 "X'$csreq'"),
 $(grant kTCCServicePostEvent "$client" 0 "X'$csreq'"),
 $(grant kTCCServiceAccessibility "$ssh" 1 NULL),
 $(grant kTCCServiceScreenCapture "$ssh" 1 NULL),
-$(grant kTCCServicePostEvent "$ssh" 1 NULL);
+$(grant kTCCServicePostEvent "$ssh" 1 NULL),
+$(grant kTCCServiceSystemPolicyAllFiles "$ssh" 1 NULL);
 COMMIT;"
 rows=$(sqlite3 -cmd '.timeout 30000' "$db" "SELECT count(*) FROM access WHERE auth_value=2 AND
   client='$client' AND service IN ('kTCCServiceAccessibility','kTCCServiceScreenCapture');")
@@ -89,6 +91,13 @@ later=3024-01-01T00:00:00Z
 } > "$tmp/approvals.plist"
 plutil -convert binary1 "$tmp/approvals.plist"
 install -o agent -g staff -m 644 "$tmp/approvals.plist" "$approvals/ScreenCaptureApprovals.plist"
+
+# --- Local network ------------------------------------------------------------------------
+# The Mac (10.0.2.2) is on the VM's own network, which macOS 15 and newer keep apps such as
+# Chrome from until someone clicks Allow. Apple's setting (TN3179, macOS 15.5) opens it to all;
+# it counts from the next boot, and the build restarts after this script.
+defaults write com.apple.network.local-network AllowedEthernetLocalNetworkAddresses \
+    -array 10.0.2.0/24
 
 # --- The driver's daemon ------------------------------------------------------------------
 # In the desktop session, where it can see the screen; `cua-driver mcp` over SSH talks to it.
