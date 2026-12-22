@@ -1255,7 +1255,7 @@ fn clone_image_disk(inst: &Instance) -> Result<()> {
 /// First `create` from an image: fetch it (Ubuntu, Arch), or say how to build it (Windows,
 /// macOS).
 fn provision_image(image: &Image) -> Result<()> {
-    if image.os == Os::Windows {
+    if matches!(image.os, Os::Windows | Os::Macos) {
         crate::image::check_buildable(image)?;
     }
     match image.os {
