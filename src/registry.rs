@@ -615,7 +615,7 @@ async fn fetch_bounded(req: reqwest::RequestBuilder, d: &Descriptor) -> Result<V
 }
 
 /// Hex sha256 of a file's content, or `None` if it can't be read.
-fn file_sha256(p: &Path) -> Option<String> {
+pub(crate) fn file_sha256(p: &Path) -> Option<String> {
     use std::io::Read;
     let mut f = std::fs::File::open(p).ok()?;
     let mut hasher = Sha256::new();

@@ -273,7 +273,7 @@ or use any other name (windows-custom). For macOS it is a restore image (.ipsw) 
     Build {
         /// Image to build, e.g. ubuntu, ubuntu-22.04, ubuntu-x86apps, arch, arch-x86apps, windows, windows-11-24h2, macos
         image: String,
-        /// Windows ARM64 ISO to install from (default: $WIN_ISO, an earlier download,
+        /// Windows ISO for this computer's processor type to install from (default: $WIN_ISO, an earlier download,
         /// a Home/Pro ISO of that release in ~/Downloads, else download it), or macOS restore
         /// image (.ipsw; default: an earlier download, else Apple's)
         #[arg(long)]

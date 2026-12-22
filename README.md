@@ -106,7 +106,10 @@ agentpc builds on ARM64 and x86_64 Linux and starts VMs with KVM there, but isn'
   on an x86_64 computer, the first `agentpc create ubuntu` or `agentpc create arch` builds an
   x86_64 image instead (Arch is then Arch Linux itself, not Arch Linux ARM). Those run x86
   programs directly, so they have no `x86apps` variants.
-- Windows images can't be built on Linux yet.
+- Windows images are built from the ISO for the computer's processor type: `agentpc image build
+  windows` downloads Microsoft's x64 or ARM64 one. On x86_64 only 25H2 has a download; other
+  releases need `--iso <path>`. Unpacking the drivers needs `xz`.
+- macOS images can't be built on Linux yet.
 
 ## Quick start
 

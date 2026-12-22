@@ -75,9 +75,15 @@ impl Arch {
     }
 }
 
+/// The parts of Hyper-V's interface that KVM offers and Windows uses when it finds them: cheaper
+/// clocks and timers, and no false hang reports when the host is busy. They can be saved and
+/// restored with the VM.
+const HYPERV: &str =
+    ",hv-relaxed,hv-vapic,hv-spinlocks=0xfff,hv-vpindex,hv-synic,hv-time,hv-stimer";
+
 /// The QEMU options that depend on the host: `machine` with its accelerator and CPU, and what
-/// makes the two machine types alike.
-pub fn machine_args(arch: Arch, macos: bool, machine: &str) -> Vec<String> {
+/// makes the two machine types alike. `windows`: the guest is Windows.
+pub fn machine_args(arch: Arch, macos: bool, machine: &str, windows: bool) -> Vec<String> {
     let (options, accel) = match (arch, macos) {
         (Arch::Arm64, true) => (",highmem=on", "hvf"),
         // `max` is the newest interrupt controller the host's KVM offers. QEMU otherwise prefers
@@ -86,13 +92,17 @@ pub fn machine_args(arch: Arch, macos: bool, machine: &str) -> Vec<String> {
         (Arch::X86_64, true) => ("", "hvf"),
         (Arch::X86_64, false) => ("", "kvm"),
     };
+    let mut cpu = "host".to_string();
+    if windows && accel == "kvm" && arch == Arch::X86_64 {
+        cpu.push_str(HYPERV);
+    }
     let mut args = vec![
         "-machine".to_string(),
         format!("{machine}{options}"),
         "-accel".into(),
         accel.into(),
         "-cpu".into(),
-        "host".into(),
+        cpu,
     ];
     match arch {
         Arch::Arm64 => args.extend(
@@ -296,7 +306,7 @@ mod tests {
     #[test]
     fn a_mac_keeps_its_machine_options() {
         assert_eq!(
-            machine_args(Arch::Arm64, true, "virt-11.1"),
+            machine_args(Arch::Arm64, true, "virt-11.1", true),
             [
                 "-machine",
                 "virt-11.1,highmem=on",
@@ -313,8 +323,20 @@ mod tests {
     #[test]
     fn linux_hosts_use_kvm() {
         for arch in [Arch::Arm64, Arch::X86_64] {
-            let args = machine_args(arch, false, arch.machine());
-            assert_eq!(args[2..4], ["-accel", "kvm"], "{arch:?}");
+            let args = machine_args(arch, false, arch.machine(), false);
+            assert_eq!(args[2..6], ["-accel", "kvm", "-cpu", "host"], "{arch:?}");
+        }
+    }
+
+    #[test]
+    fn windows_gets_hyper_v_features_from_kvm_on_x86_64() {
+        for (arch, macos, has) in [
+            (Arch::X86_64, false, true),
+            (Arch::X86_64, true, false),
+            (Arch::Arm64, false, false),
+        ] {
+            let args = machine_args(arch, macos, arch.machine(), true);
+            assert_eq!(args[5].contains("hv-time"), has, "{arch:?} {macos}");
         }
     }
 
