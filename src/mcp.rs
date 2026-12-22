@@ -162,7 +162,7 @@ Rules:
   immutable history: records age out, scan_truncated means a huge directory may have hidden jobs, and a
   queued, missing or unknown record is unresolved, not proof the command never started.
 - Waiting for a server: wait_for_service {name, guest_port, protocol?, timeout_seconds?, path?,
-  expected_status?, job_id?} polls only the VM's own 127.0.0.1 (IPv4): protocol tcp (default) is ready
+  expected_status?, job_id?} polls only the VM's own 127.0.0.1 (IPv4; on macOS also ::1): protocol tcp (default) is ready
   when a connection is accepted; protocol http is ready when GET path (default \"/\", a path not a
   URL, with no credentials in it: it is echoed back and visible in the VM's process list) answers
   expected_status (default 200), with redirects not followed and no response body, header or guest
@@ -176,7 +176,7 @@ Rules:
   or signals the service or the job, and cancelling it only stops probing, but each probe makes
   short-lived connections (and one GET), so it can consume a one-shot listener.
 - Reach a server in the VM from the Mac with forward_port (works even for servers bound to the
-  guest's own 127.0.0.1); it returns a 127.0.0.1:<port> address and lasts until the VM stops.
+  guest's own 127.0.0.1, or on macOS ::1); it returns a 127.0.0.1:<port> address and lasts until the VM stops.
   For a UDP server pass protocol: \"udp\"; it must listen on 0.0.0.0 (on Windows, also allow
   the port in its firewall: New-NetFirewallRule -Direction Inbound -Protocol UDP -LocalPort <port>
   -Action Allow). list_forwards /
@@ -1153,7 +1153,8 @@ impl Gateway {
 
     #[tool(
         title = "Upload file",
-        description = "Copy a file or directory from this Mac into a VM (scp).",
+        description = "Copy a file or directory from this Mac into a VM. Symbolic links in a directory are kept\n\
+                          for macOS VMs (so an app keeps its signature) and followed for the others.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -1173,7 +1174,8 @@ impl Gateway {
 
     #[tool(
         title = "Download file",
-        description = "Copy a file or directory from a VM to this Mac (scp).",
+        description = "Copy a file or directory from a VM to this Mac. Symbolic links in a directory are kept\n\
+                          for macOS VMs (so an app keeps its signature) and followed for the others.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -1195,7 +1197,7 @@ impl Gateway {
         title = "Forward port",
         description = "Make a server running inside a VM reachable from this Mac: forwards a port on\n\
                           127.0.0.1 to the guest port until the VM stops. Returns the host address. TCP (default)\n\
-                          reaches servers on the guest's own 127.0.0.1. protocol \"udp\" (game, DNS, QUIC, relay\n\
+                          reaches servers on the guest's own 127.0.0.1 (on macOS also ::1). protocol \"udp\" (game, DNS, QUIC, relay\n\
                           servers) needs the guest server listening on 0.0.0.0 (a Windows guest also needs an\n\
                           inbound firewall rule for the port) and doesn't work on offline VMs.\n\
                           Other VMs reach a forward at 10.0.2.2:<host_port>.",
@@ -1379,7 +1381,8 @@ impl Gateway {
         name = "wait_for_service",
         title = "Wait for service",
         description = "Wait until a TCP port or an HTTP path in a VM answers, looking only at that VM's own\n\
-                          127.0.0.1 (IPv4 loopback only: a service listening just on ::1 shows as refused; never\n\
+                          127.0.0.1 (IPv4 loopback only: a service listening just on ::1 shows as refused, except on\n\
+                          macOS, where ::1 is tried too; never\n\
                           another host, URL or proxy). protocol tcp (default): ready when a\n\
                           connection to guest_port is accepted. protocol http: ready when GET path (default \"/\",\n\
                           a path starting with /, not a URL) answers with expected_status (default 200); redirects\n\
@@ -2287,7 +2290,7 @@ async fn wait_for_service(
     a: WaitServiceArgs,
     cancelled: impl std::future::Future<Output = ()>,
 ) -> CallToolResult {
-    let req = match readiness::Request::new(
+    let mut req = match readiness::Request::new(
         &a.name,
         a.guest_port,
         a.protocol.as_deref(),
@@ -2314,6 +2317,9 @@ async fn wait_for_service(
                 format!("VM {} is not running; start_vm first", a.name),
             )
             .into_result();
+    }
+    if inst.os == Os::Macos {
+        req.host = "localhost";
     }
     let generation = jobs::vm_generation(&inst.dir, inst.slot);
     let (inst, name, generation) = (&inst, &req.name, &generation);

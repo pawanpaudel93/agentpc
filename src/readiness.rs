@@ -1,6 +1,6 @@
 //! wait_for_service: wait until a TCP port or an HTTP path in a VM answers.
 //!
-//! Only the VM's own IPv4 127.0.0.1 is probed, by a fixed read-only script run over SSH (a raw
+//! Only the VM's own 127.0.0.1 (then ::1, on macOS) is probed, by a fixed read-only script run over SSH (a raw
 //! socket under bash `/dev/tcp` and GNU `timeout` on Linux, a .NET `TcpClient` on Windows). The
 //! guest prints only whitelisted words, so no response body, header or guest text reaches the
 //! result. `wait` polls on a monotonic deadline, abandons a probe that hangs, ends early only for a
@@ -173,9 +173,12 @@ pub struct Readiness {
     pub state: ReadyState,
     /// The VM that was asked about.
     pub name: String,
+    #[serde(skip, default = "loopback")]
+    #[schemars(skip)]
+    host: &'static str,
     /// `tcp` or `http`; null when the arguments were refused.
     pub protocol: Option<Protocol>,
-    /// The port that was checked, on the VM's own 127.0.0.1.
+    /// The port that was checked, on the VM's own 127.0.0.1 (or ::1, on macOS).
     pub guest_port: Option<u16>,
     /// http only: the request target actually sent (escaped), echoed back, so keep credentials out
     /// of it.
@@ -223,6 +226,7 @@ impl Readiness {
             schema_version: SCHEMA_VERSION,
             state,
             name: name.to_string(),
+            host: LOOPBACK,
             protocol: None,
             guest_port: None,
             path: None,
@@ -301,11 +305,12 @@ fn last_check(r: &Readiness) -> String {
 pub fn render_text(r: &Readiness) -> String {
     let who = match (r.protocol, r.guest_port) {
         (Some(Protocol::Http), Some(p)) => format!(
-            "GET {} on 127.0.0.1:{p} in VM {}",
+            "GET {} on {}:{p} in VM {}",
             r.path.as_deref().unwrap_or("/"),
+            r.host,
             r.name
         ),
-        (Some(Protocol::Tcp), Some(p)) => format!("TCP port 127.0.0.1:{p} in VM {}", r.name),
+        (Some(Protocol::Tcp), Some(p)) => format!("TCP port {}:{p} in VM {}", r.host, r.name),
         _ => format!("VM {}", r.name),
     };
     let tally = format!(
@@ -431,6 +436,16 @@ pub struct Request {
     target: Option<String>,
     pub expected: Option<u16>,
     pub job_id: Option<u64>,
+    /// What the results call the VM's own address: `127.0.0.1`, or `localhost` where the probe
+    /// tries ::1 too (`macos_probe_script`).
+    pub host: &'static str,
+}
+
+/// What every probe tries (first).
+const LOOPBACK: &str = "127.0.0.1";
+
+fn loopback() -> &'static str {
+    LOOPBACK
 }
 
 impl Request {
@@ -526,6 +541,7 @@ impl Request {
             target,
             expected,
             job_id,
+            host: LOOPBACK,
         })
     }
 
@@ -540,6 +556,7 @@ impl Request {
     /// A result about this request, before anything has been learned.
     fn result(&self, state: ReadyState) -> Readiness {
         let mut r = Readiness::base(&self.name, state);
+        r.host = self.host;
         r.protocol = Some(self.protocol);
         r.guest_port = Some(self.port);
         r.path = self.target.clone();
@@ -547,11 +564,14 @@ impl Request {
         r.timeout_seconds = Some(self.timeout.as_secs());
         r.criterion = Some(match (&self.target, self.expected) {
             (Some(t), Some(s)) => format!(
-                "GET {t} on the VM's 127.0.0.1:{} answers with HTTP status {s} (redirects are \
+                "GET {t} on the VM's {}:{} answers with HTTP status {s} (redirects are \
                  not followed)",
-                self.port
+                self.host, self.port
             ),
-            _ => format!("the VM's 127.0.0.1:{} accepts a TCP connection", self.port),
+            _ => format!(
+                "the VM's {}:{} accepts a TCP connection",
+                self.host, self.port
+            ),
         });
         if let Some(id) = self.job_id {
             r.job = Some(JobObservation {
@@ -1019,8 +1039,8 @@ fn finish(req: &Request, tr: Tracker, outcome: Outcome, elapsed: Duration) -> Re
                 ),
                 _ => format!(
                     "A TCP connection proves only that something accepted a connection on \
-                     127.0.0.1:{} in the VM",
-                    req.port
+                     {}:{} in the VM",
+                    req.host, req.port
                 ),
             };
             note = format!("{proves}. {ENDPOINT_NOTE}");
@@ -1141,7 +1161,7 @@ fn fill(template: &str, values: &[(&str, &str)]) -> String {
     out
 }
 
-/// Ubuntu and Arch. A raw `/dev/tcp` socket to the literal 127.0.0.1, so no proxy variable,
+/// Ubuntu and Arch. A raw `/dev/tcp` socket to the literal 127.0.0.1 (each of HOSTS in turn), so no proxy variable,
 /// name lookup or redirect logic can matter, under GNU `timeout` so a listener that never
 /// accepts cannot hold it. The locale is fixed because the one error word it reads must not be
 /// translated. The body is fixed text in single quotes: the port, seconds, and path reach it
@@ -1151,7 +1171,11 @@ const LINUX_PROBE: &str = r#"LC_ALL=C; export LC_ALL
 emit() { printf 'AGENTPC_READY %s\n' "$*"; }
 port=__PORT__; secs=__SECS__; proto=__PROTO__; path=__PATH__
 body='
-if ! exec 3<>"/dev/tcp/127.0.0.1/$1" 2>/dev/null; then
+open=
+for h in __HOSTS__; do
+  if exec 3<>"/dev/tcp/$h/$1" 2>/dev/null; then open=1; break; fi
+done
+if [ -z "$open" ]; then
   d=$( (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>&1 )
   case $d in
     *"Connection refused"*) echo failed refused ;;
@@ -1198,6 +1222,10 @@ emit end ok"#;
 
 /// wait_for_service's bash.
 pub fn linux_probe_script(q: &Query, budget: Duration) -> String {
+    unix_probe_script(q, budget, "127.0.0.1")
+}
+
+fn unix_probe_script(q: &Query, budget: Duration, hosts: &str) -> String {
     let proto = match q.protocol {
         Protocol::Tcp => "tcp",
         Protocol::Http => "http",
@@ -1208,6 +1236,7 @@ pub fn linux_probe_script(q: &Query, budget: Duration) -> String {
             ("__PORT__", &q.port.to_string()),
             ("__SECS__", &whole_seconds(budget).to_string()),
             ("__PROTO__", proto),
+            ("__HOSTS__", hosts),
             ("__PATH__", &bash_quote(&q.target)),
         ],
     )
@@ -1225,9 +1254,10 @@ const MACOS_TIMEOUT: &str = r#"timeout() {
 }
 "#;
 
-/// `linux_probe_script` for macOS, whose bash 3.2 has `/dev/tcp` too.
+/// `linux_probe_script` for macOS, whose bash 3.2 has `/dev/tcp` too. It tries ::1 as well, where
+/// a server on `localhost` listens there (see `ops::tunnel_host`).
 pub fn macos_probe_script(q: &Query, budget: Duration) -> String {
-    MACOS_TIMEOUT.to_string() + &linux_probe_script(q, budget)
+    MACOS_TIMEOUT.to_string() + &unix_probe_script(q, budget, "127.0.0.1 ::1")
 }
 
 /// Windows PowerShell 5.1 (and 7): a raw `TcpClient` to the literal 127.0.0.1, which no proxy

@@ -318,4 +318,17 @@ fn the_service_probe_needs_no_gnu_timeout() {
     assert!(took < Duration::from_secs(8), "{took:?}");
     drop(server);
     assert_eq!(probe(port, "tcp").0.connect, Connect::Refused);
+    // A server on `localhost` there has only ::1. A machine without IPv6 shows at least that the
+    // second address is tried, with another in its place.
+    let v6 = std::net::TcpListener::bind("[::1]:0").ok();
+    let second = if v6.is_some() { "::1" } else { "127.0.0.2" };
+    let server = v6.unwrap_or_else(|| std::net::TcpListener::bind("127.0.0.2:0").unwrap());
+    let port = server.local_addr().unwrap().port();
+    let r = Request::new("vm", port.into(), Some("http"), None, None, None, None).unwrap();
+    let script = macos_probe_script(&r.query(), Duration::from_secs(2));
+    assert_eq!(script.matches(" ::1;").count(), 1);
+    let out = mac.run(&script.replace(" ::1;", &format!(" {second};")));
+    let seen = parse_probe(&out.stdout, r.protocol).unwrap();
+    assert_eq!(seen.connect, Connect::Open);
+    assert_eq!(seen.http, Some(HttpReply::NoResponse));
 }
