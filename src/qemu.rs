@@ -225,14 +225,21 @@ pub fn save_state(inst: &Instance, out: &Path) -> Result<()> {
 }
 
 /// Like `save_state`, but the VM runs on: `copy_disk` runs while it is still paused, so
-/// the disk it copies matches the saved RAM. Where this Mac can't save a macOS VM's memory at
-/// all, only the disk is copied and `out` isn't written.
+/// the disk it copies matches the saved RAM. Where this computer can't save a macOS VM's memory
+/// at all, only the disk is copied and `out` isn't written.
 pub fn checkpoint(
     inst: &Instance,
     out: &Path,
     copy_disk: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
     let mut q = Qmp::connect(inst)?;
+    if !can_save_memory(inst) {
+        // Pausing also writes what QEMU still holds of the disk.
+        q.execute("stop", None)?;
+        let saved = copy_disk();
+        q.execute("cont", None)?;
+        return saved;
+    }
     let saved = match pause_and_save(inst, &mut q, out) {
         // Refused before anything was saved, so the VM is still paused.
         Err(e) if crate::vz::cant_save(&e) => {
@@ -243,6 +250,12 @@ pub fn checkpoint(
     };
     q.execute("cont", None)?;
     saved
+}
+
+/// Whether saved memory brings this VM back. For macOS in QEMU that is only known once an image's
+/// snapshot was made, which tries it (`image::snapshot_locked`).
+fn can_save_memory(inst: &Instance) -> bool {
+    inst.os != Os::Macos || inst.os.in_vz() || inst.image.has_snapshot()
 }
 
 fn pause_and_save(inst: &Instance, q: &mut Qmp, out: &Path) -> Result<()> {
@@ -336,7 +349,7 @@ fn launch(
     incoming: Option<&Path>,
     installer: bool,
 ) -> Result<()> {
-    if inst.os == Os::Macos {
+    if inst.os.in_vz() {
         return launch_macos(inst, incoming, crate::vz::Boot::Normal);
     }
     let d = &inst.dir;
@@ -355,12 +368,17 @@ fn launch(
     }
     let fwd = format!("hostfwd=tcp:127.0.0.1:{}-:22", inst.ssh_port());
     let (mem, cpus) = inst.size();
-    let mut args: Vec<String> = vec![
-        "-smp".into(),
-        cpus.to_string(),
-        "-m".into(),
-        format!("{mem}G"),
-    ];
+    let (cpu, smp) = if inst.os == Os::Macos {
+        crate::macos_x86::check_host()?;
+        (crate::macos_x86::cpu()?, crate::macos_x86::smp(cpus))
+    } else {
+        let cpu = match inst.os {
+            Os::Windows => crate::host::windows_cpu(Arch::HOST, crate::host::MACOS),
+            _ => "host",
+        };
+        (cpu.into(), cpus.to_string())
+    };
+    let mut args: Vec<String> = vec!["-smp".into(), smp, "-m".into(), format!("{mem}G")];
     match inst.os {
         Os::Windows => {
             args.extend(
@@ -407,7 +425,7 @@ fn launch(
                 inst.disk().display()
             ));
         }
-        Os::Macos => unreachable!("macOS VMs don't run in QEMU"),
+        Os::Macos => args.extend(crate::macos_x86::qemu_args(inst)?),
     }
     if let Some(state) = incoming {
         args.extend(["-incoming".into(), format!("file:{}", state.display())]);
@@ -422,12 +440,7 @@ fn launch(
         }
     }
     let firmware = edk2()?;
-    let host_args = crate::host::machine_args(
-        Arch::HOST,
-        crate::host::MACOS,
-        &machine,
-        inst.os == Os::Windows,
-    );
+    let host_args = crate::host::machine_args(Arch::HOST, crate::host::MACOS, &machine, &cpu);
     cmd.args(host_args)
         .args(&args)
         .arg("-drive")
@@ -488,9 +501,10 @@ fn launch(
 fn spawn(inst: &Instance, mut cmd: Command, limit: Duration) -> Result<()> {
     let log_path = inst.dir.join("qemu.log");
     let log_file = std::fs::File::create(&log_path)?;
-    let program = match inst.os {
-        Os::Macos => "the virtualization helper",
-        Os::Windows | Os::Ubuntu | Os::Arch => "qemu",
+    let program = if inst.os.in_vz() {
+        "the virtualization helper"
+    } else {
+        "qemu"
     };
     cmd.stdin(Stdio::null())
         .stdout(log_file.try_clone()?)
@@ -585,13 +599,26 @@ fn wait_gone(inst: &Instance) {
     }
 }
 
+/// Ask the guest to shut down, by its power button. macOS answers that with a question on the
+/// screen, so in QEMU it is told over SSH.
+fn ask_to_shut_down(inst: &Instance, deadline: Instant) {
+    if inst.os == Os::Macos && !inst.os.in_vz() {
+        let limit = deadline.saturating_duration_since(Instant::now());
+        // It may cut the connection before it answers.
+        let _ = crate::ops::ssh_within(inst, "sudo -n shutdown -h now", limit);
+        return;
+    }
+    let _ = Qmp::connect_until(inst, deadline)
+        .and_then(|mut q| q.execute("system_powerdown", None).map(|_| ()));
+}
+
 /// Clean ACPI shutdown, forcing QEMU to quit if the guest ignores it.
 pub fn stop(inst: &Instance) -> Result<()> {
     let Some(pid) = inst.pid() else {
         crate::vz::settle(inst);
         return Ok(());
     };
-    let _ = Qmp::connect(inst).and_then(|mut q| q.execute("system_powerdown", None));
+    ask_to_shut_down(inst, Instant::now() + Duration::from_secs(20));
     let deadline = Instant::now() + Duration::from_secs(180);
     while Instant::now() < deadline {
         if !inst.running() {
@@ -622,6 +649,10 @@ pub fn stop_until(inst: &Instance, deadline: Instant) -> Result<()> {
         deadline,
         || inst.running(),
         |command, deadline| {
+            if command == "system_powerdown" {
+                ask_to_shut_down(inst, deadline);
+                return Ok(());
+            }
             Qmp::connect_until(inst, deadline)
                 .and_then(|mut q| q.execute(command, None).map(|_| ()))
         },

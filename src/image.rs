@@ -322,8 +322,12 @@ pub(crate) fn build_locked(image: &Image, iso: Option<PathBuf>) -> Result<()> {
         std::fs::create_dir_all(&d).with_context(|| format!("create {}", d.display()))?;
     }
     crate::instance::secure_home();
-    if os == Os::Macos {
+    if os.in_vz() {
         crate::vz::require_clones()?;
+    } else if os == Os::Macos {
+        // Known before the downloads.
+        crate::macos_x86::smc_key()?;
+        crate::macos_x86::check_host()?;
     }
     ensure_ssh_key()?;
     // An interrupted build's VM goes first: its disk may be the space that is missing.
@@ -338,7 +342,8 @@ pub(crate) fn build_locked(image: &Image, iso: Option<PathBuf>) -> Result<()> {
     let need_gb = match os {
         Os::Windows => 35,
         // Its download, if there is one, is checked with it (see `macos::restore_image`).
-        Os::Macos => crate::macos::BUILD_GB,
+        Os::Macos if os.in_vz() => crate::macos::BUILD_GB,
+        Os::Macos => crate::macos_x86::BUILD_GB,
         Os::Ubuntu | Os::Arch if image.x86_apps() => 16,
         Os::Ubuntu | Os::Arch => 12,
     };
@@ -348,12 +353,16 @@ pub(crate) fn build_locked(image: &Image, iso: Option<PathBuf>) -> Result<()> {
         return build_arch(image, &name);
     }
     let restore = match os {
-        Os::Macos => {
+        Os::Macos if os.in_vz() => {
             // Made first, so a Mac that can't run macOS VMs says so before the download.
             crate::vz::helper()?;
             Some(crate::macos::restore_image(image, iso.clone())?)
         }
-        Os::Windows | Os::Ubuntu | Os::Arch => None,
+        Os::Windows | Os::Ubuntu | Os::Arch | Os::Macos => None,
+    };
+    let recovery = match os {
+        Os::Macos if !os.in_vz() => Some(crate::macos_x86::recovery_disk(image, iso.clone())?),
+        _ => None,
     };
     let iso_path = match os {
         Os::Windows => {
@@ -364,10 +373,11 @@ pub(crate) fn build_locked(image: &Image, iso: Option<PathBuf>) -> Result<()> {
         Os::Ubuntu | Os::Arch | Os::Macos => None,
     };
     let guard = BuildGuard::new(Instance::create_scratch(&name, image)?);
-    match (&iso_path, &restore) {
-        (Some(iso), _) => build_windows(&guard.inst, iso)?,
-        (None, Some((ipsw, release))) => crate::macos::build(&guard.inst, ipsw, release)?,
-        (None, None) => build_ubuntu(&guard.inst)?,
+    match (&iso_path, &restore, &recovery) {
+        (Some(iso), ..) => build_windows(&guard.inst, iso)?,
+        (_, Some((ipsw, release)), _) => crate::macos::build(&guard.inst, ipsw, release)?,
+        (.., Some(recovery)) => crate::macos_x86::build(&guard.inst, recovery)?,
+        (None, None, None) => build_ubuntu(&guard.inst)?,
     }
     // Bake the defaults into the image too, so the prepare step at snapshot time (after a
     // pull, say) finds them in place instead of redoing slow work like installing Chrome.
@@ -382,6 +392,9 @@ pub(crate) fn build_locked(image: &Image, iso: Option<PathBuf>) -> Result<()> {
             "macOS {} ({}) restore image",
             release.version, release.build
         );
+    }
+    if recovery.is_some() {
+        info.base = "Apple's macOS installer, from Recovery".into();
     }
     info.built = crate::instance::local_date();
     info.base_setup = base_setup_id(image);
@@ -538,7 +551,7 @@ pub(crate) fn snapshot_locked(image: &Image) -> Result<()> {
     );
     // On macOS the old one goes only once the new memory is saved: its disk is an APFS clone, so
     // keeping both takes little space.
-    if os != Os::Macos {
+    if !os.in_vz() {
         image.remove_snapshot();
     }
     let state_tmp = state.with_extension("state.tmp");
@@ -551,7 +564,8 @@ pub(crate) fn snapshot_locked(image: &Image) -> Result<()> {
     match qemu::save_state(inst, &state_tmp) {
         // Apple's framework refuses to save some Macs' VMs (nor could it restore an older
         // snapshot). The image works without: its VMs boot, which takes half a minute longer.
-        Err(e) if crate::vz::cant_save(&e) => {
+        Err(e) if crate::vz::cant_save(&e) || (os == Os::Macos && !os.in_vz()) => {
+            let _ = std::fs::remove_file(&state_tmp);
             image.remove_snapshot();
             log!("no snapshot for {image} ({e:#}); its VMs will boot instead of resuming");
             return Ok(());
@@ -579,6 +593,13 @@ pub(crate) fn snapshot_locked(image: &Image) -> Result<()> {
     };
     let _ = std::fs::rename(sidecar(&state_tmp), sidecar(&state));
     std::fs::rename(&state_tmp, &state)?;
+    if os == Os::Macos && !os.in_vz() && !resumes(inst, &state) {
+        image.remove_snapshot();
+        std::fs::remove_dir_all(&inst.dir)?;
+        guard.keep();
+        log!("no snapshot for {image}; its VMs will boot instead of resuming");
+        return Ok(());
+    }
     for p in [&disk, &vars, &state] {
         let mut perm = std::fs::metadata(p)?.permissions();
         perm.set_readonly(true);
@@ -600,9 +621,25 @@ pub(crate) fn snapshot_locked(image: &Image) -> Result<()> {
     Ok(())
 }
 
+/// Whether the saved VM comes back from `state`. QEMU keeps nothing of the SMC it gives macOS, so
+/// a snapshot of macOS is tried before VMs depend on it.
+fn resumes(inst: &Instance, state: &Path) -> bool {
+    log!("trying the snapshot");
+    let tried =
+        qemu::start_resumed(inst, state).and_then(|()| wait_ready(inst, Duration::from_secs(120)));
+    qemu::quit(inst);
+    match tried {
+        Ok(_) => true,
+        Err(e) => {
+            log!("macOS doesn't come back from saved memory here ({e:#})");
+            false
+        }
+    }
+}
+
 /// Write the stopped (or saved) VM's disk to `to` as a whole of its own.
 fn flatten(inst: &Instance, to: &Path) -> Result<()> {
-    if inst.os == Os::Macos {
+    if inst.os.in_vz() {
         crate::vz::wait_released(inst)?;
         // Already whole; an APFS clone, which needs a new file.
         let _ = std::fs::remove_file(to);
@@ -623,7 +660,7 @@ fn flatten(inst: &Instance, to: &Path) -> Result<()> {
 
 /// Give a scratch VM a disk on top of `image`'s (a qcow2 overlay) and a copy of its vars.
 fn clone_image(inst: &Instance, image: &Image) -> Result<()> {
-    if image.os == Os::Macos {
+    if image.os.in_vz() {
         std::fs::copy(image.disk(), inst.disk())?;
         crate::ops::set_writable(&inst.disk())?;
         crate::ops::copy_identity(&image.identity(), inst)?;
@@ -1050,7 +1087,12 @@ pub fn base_setup_id(image: &Image) -> String {
     match image.os {
         Os::Ubuntu => h.update(ubuntu_user_data(Arch::HOST)),
         Os::Arch => h.update(arch_build(Arch::HOST)),
-        Os::Macos => h.update(crate::macos::SETUP),
+        Os::Macos => {
+            h.update(crate::macos::SETUP);
+            if !image.os.in_vz() {
+                crate::macos_x86::add_setup_id(&mut h);
+            }
+        }
         Os::Windows => {
             h.update(windows_answers(Arch::HOST));
             h.update(WIN_SETUP_COMPLETE);
@@ -1133,9 +1175,12 @@ pub(crate) fn check_variant(image: &Image, arch: Arch) -> Result<()> {
     Ok(())
 }
 
-/// Fail where `image` can't be built: macOS ones are made with Apple's framework.
+/// Fail where `image` can't be built: macOS for ARM64 only runs on a Mac.
 pub(crate) fn check_buildable(image: &Image) -> Result<()> {
     check_variant(image, Arch::HOST)?;
+    if image.os == Os::Macos && !crate::host::MACOS && can_build(image.os) {
+        return crate::macos_x86::check_release(image);
+    }
     if !can_build(image.os) {
         bail!(
             "agentpc can't build {} images on {} {} yet",
@@ -1151,7 +1196,8 @@ pub(crate) fn check_buildable(image: &Image) -> Result<()> {
 pub(crate) fn can_build(os: Os) -> bool {
     match os {
         Os::Ubuntu | Os::Arch | Os::Windows => true,
-        Os::Macos => crate::host::MACOS,
+        // Apple's framework on a Mac, QEMU on a PC.
+        Os::Macos => crate::host::MACOS || Arch::HOST == Arch::X86_64,
     }
 }
 
@@ -2125,7 +2171,7 @@ fn allocated(p: &Path) -> u64 {
 
 /// Bytes that `flatten`ing the disk at `p` writes: none for macOS's, which are APFS clones.
 fn copy_size(os: Os, p: &Path) -> u64 {
-    if os == Os::Macos { 0 } else { allocated(p) }
+    if os.in_vz() { 0 } else { allocated(p) }
 }
 
 /// Wait up to 30 min for `need` free bytes, so a long build isn't thrown away when the
@@ -2169,7 +2215,7 @@ fn promote_image(inst: &Instance) -> Result<()> {
     image.remove_snapshot();
     let vars_tmp = vars.with_extension("fd.tmp");
     std::fs::copy(inst.vars(), &vars_tmp)?;
-    if image.os == Os::Macos {
+    if image.os.in_vz() {
         // Belongs to the new disk only, so the old one goes first (see promote_files).
         let _ = std::fs::remove_file(&disk);
         let _ = std::fs::remove_file(image.identity());
@@ -2189,7 +2235,12 @@ mod tests {
         use super::{Os, allocated, copy_size};
         let file = std::env::temp_dir().join(format!("agentpc-space-{}", std::process::id()));
         std::fs::write(&file, vec![1u8; 1 << 20]).unwrap();
-        assert_eq!(copy_size(Os::Macos, &file), 0);
+        let macos = if crate::host::MACOS {
+            0
+        } else {
+            allocated(&file)
+        };
+        assert_eq!(copy_size(Os::Macos, &file), macos);
         assert_eq!(copy_size(Os::Windows, &file), allocated(&file));
         std::fs::remove_file(&file).unwrap();
     }

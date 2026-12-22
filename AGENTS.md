@@ -361,6 +361,8 @@ that act, it is marked destructive, and driver updates inside a VM stay blocked.
   (`windows-11-24h2`, `windows-11-23h2`; `agentpc image build --help` lists them).
   So must a macOS image: `agentpc image build macos` (this Mac's own release; downloads ~18 GB
   from Apple, ~30 min, ~70 GB free disk with the download), or `macos-15`, `macos-26` (no newer than the Mac's).
+  On an x86_64 Linux host it is `agentpc image build macos --accept-apple-license` (macOS 15, or
+  `macos-26`; experimental): only the user can accept that license, so never add the flag yourself.
   If `list_vms` shows no windows or macos image, ask the user to run that. Don't start a build
   yourself unless asked.
 - Open the host browser only when the user asks to watch: `create_vm` with
@@ -398,6 +400,13 @@ that act, it is marked destructive, and driver updates inside a VM stay blocked.
   typing over VNC and runs `guests/macos/setup.sh`; the images are never pushed or pulled. The
   guest's bash is 3.2 and its tools are BSD's; `tests/macos_guest.rs` runs the job and probe
   scripts, on a Mac with its own.
+- On an x86_64 Linux host macOS runs in QEMU instead (`Os::in_vz()` tells which), through OpenCore
+  (version and sha256 pinned in `src/macos_x86.rs`, which holds the build and QEMU options). The
+  build starts Apple's Recovery twice with a FAT setup disk and types the command for
+  `guests/macos/recovery.sh` over VNC: once to install macOS, once to add `firstboot.sh` and OpenCore
+  to its disk. Never add Apple's SMC key or any Apple file to the repo. After changing OpenCore's
+  pin or settings, run its own checker: `AGENTPC_HOME=$(mktemp -d) cargo test opencore_accepts --
+  --ignored`. No macOS has been installed this way yet: it needs a real Linux computer.
 - Ports derive from the instance slot n: SSH 47000+n, noVNC websocket 47200+n,
   VNC 47300+n; the shared browser viewer is on 8100.
 - `src/host.rs` holds what differs between macOS and Linux hosts, and between ARM64 and

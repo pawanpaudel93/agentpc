@@ -682,7 +682,7 @@ else {{ 'missing' }}"#
 }
 
 /// `ssh` that gives up after `limit`: a wedged guest command would otherwise block forever.
-fn ssh_within(inst: &Instance, remote: &str, limit: Duration) -> Option<Output> {
+pub(crate) fn ssh_within(inst: &Instance, remote: &str, limit: Duration) -> Option<Output> {
     let mut child = Command::new("ssh")
         .args(ssh_args(inst, remote))
         .stdin(Stdio::null())
@@ -775,7 +775,7 @@ pub fn clone_disk(inst: &Instance) -> Result<()> {
     let _ = std::fs::remove_file(inst.disk());
     let _ = std::fs::remove_file(inst.dir.join("tz"));
     forget_checkpoint_origin(inst);
-    if inst.os == Os::Macos {
+    if inst.os.in_vz() {
         // Apple's framework takes only whole disks; `fs::copy` onto a new file is an APFS
         // clone, which is as quick and takes no space either.
         std::fs::copy(&base, inst.disk())?;
@@ -979,7 +979,9 @@ fn precheck(os: Os, name: Option<&str>, memory: Option<u32>, cpus: Option<u32>) 
         if memory.unwrap_or(default.0) < min_mem || cpus.unwrap_or(default.1) < min_cpus {
             bail!("a macOS VM needs at least {min_mem} GB of memory and {min_cpus} CPUs");
         }
-        crate::vz::require_clones()?;
+        if os.in_vz() {
+            crate::vz::require_clones()?;
+        }
     }
     check_memory(memory.unwrap_or(default.0))?;
     ensure_free_space(4, "create a VM")
@@ -1280,6 +1282,11 @@ fn provision_image(image: &Image) -> Result<()> {
              {} image build {image}",
             crate::setup::cmd_name()
         ),
+        Os::Macos if !crate::host::MACOS => bail!(
+            "no {image} image yet; build it once (an hour or more, downloads macOS from Apple; \
+             the command first says what it needs): {} image build {image}",
+            crate::setup::cmd_name()
+        ),
         Os::Macos => bail!(
             "no {image} image yet; build it once (~30 min, downloads macOS from Apple): \
              {} image build {image}",
@@ -1411,11 +1418,21 @@ fn macos_notes(inst: &Instance) -> String {
         .filter(|o| same_machine(inst, o))
         .map(|o| o.name)
         .collect();
-    macos_notes_text(&same, crate::vz::open_to_network(inst.vnc_port()), inst)
+    // QEMU keeps its ports on 127.0.0.1.
+    let open = inst
+        .os
+        .in_vz()
+        .then(|| crate::vz::open_to_network(inst.vnc_port()))
+        .flatten();
+    macos_notes_text(&same, open, inst)
 }
 
 /// Whether two macOS VMs have the same machine identifier.
 fn same_machine(a: &Instance, b: &Instance) -> bool {
+    if !a.os.in_vz() {
+        // In QEMU it is in the boot loader's settings, on the image's disk.
+        return a.image == b.image;
+    }
     let id = |i: &Instance| crate::vz::Identity::read(&i.identity()).map(|i| i.machine_id);
     matches!((id(a), id(b)), (Ok(a), Ok(b)) if a == b)
 }
@@ -1573,7 +1590,7 @@ fn clone_checkpoint_files(cp: &Path, inst: &Instance) -> Result<()> {
     set_writable(&inst.disk())?;
     std::fs::copy(&vars, inst.vars()).context("copy the checkpoint's firmware vars")?;
     set_writable(&inst.vars())?;
-    if inst.os == Os::Macos {
+    if inst.os.in_vz() {
         copy_identity(&inst.image.identity(), inst)?;
     }
     std::fs::write(inst.dir.join("base"), "checkpoint")?;
@@ -1688,8 +1705,9 @@ fn checkpoint_saved_text(label: &str, name: &str, memory: bool, flush: &Flush) -
         (false, Flush::Stopped) => format!("checkpoint {label} of {name} saved (disk)"),
         // Only a macOS VM (qemu::checkpoint).
         (false, _) => format!(
-            "checkpoint {label} of {name} saved (disk only: this Mac can't save a macOS VM's \
-             memory, so restore_vm boots it and what was running is not restored)"
+            "checkpoint {label} of {name} saved (disk only: this {} can't save a macOS VM's \
+             memory, so restore_vm boots it and what was running is not restored)",
+            crate::host::NAME
         ),
     };
     match flush {
@@ -1734,7 +1752,7 @@ pub fn checkpoint(inst: &Instance, label: &str) -> Result<String> {
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp)?;
     let copy = || -> Result<()> {
-        if inst.os == Os::Macos && !inst.running() {
+        if inst.os.in_vz() && !inst.running() {
             crate::vz::wait_released(inst)?;
         }
         std::fs::copy(inst.disk(), tmp.join(inst.os.disk_name()))?;

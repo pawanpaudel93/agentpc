@@ -13,19 +13,27 @@ die() {
 }
 
 # This edits security settings, so only ever in a virtual Mac.
-case $(sysctl -n hw.model) in
-    VirtualMac*) ;;
-    *) die "not a virtual Mac" ;;
-esac
+[ "$(sysctl -n kern.hv_vmm_present)" = 1 ] || die "not a virtual Mac"
+# On an Intel guest the boot loader turns it off, which csrutil can call a custom configuration.
 case $(csrutil status) in
-    *"status: disabled"*) ;;
+    *"status: disabled"* | *"Filesystem Protections: disabled"*) ;;
     *) die "System Integrity Protection is still on" ;;
 esac
 
 # --- cua-driver ---------------------------------------------------------------------------
 version=0.30.3
-sha256=48bb0dc46477455691a75ecea442ea2b9fb6b65151c93b8aad7ce194b64a8818
-name=cua-driver-rs-$version-darwin-arm64
+case $(uname -m) in
+    arm64)
+        arch=arm64
+        sha256=48bb0dc46477455691a75ecea442ea2b9fb6b65151c93b8aad7ce194b64a8818
+        ;;
+    x86_64)
+        arch=x86_64
+        sha256=ba2cd2959b79e38bc929cbfffb5858abc5dac0e621abc43f7bdfbe329fba2c93
+        ;;
+    *) die "no cua-driver for $(uname -m)" ;;
+esac
+name=cua-driver-rs-$version-darwin-$arch
 app=/Applications/CuaDriver.app
 tmp=$(mktemp -d /tmp/agentpc-setup.XXXXXX)
 trap 'rm -rf "$tmp"' EXIT

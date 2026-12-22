@@ -382,7 +382,8 @@ pinned driver's schema). Tools that act still go through `use_desktop_tool`.
   Windows release matters; without it you get 25H2, or the newest Windows 11 image installed.
 - macOS images can't be downloaded either. If there is none, ask the user to build one once with
   `agentpc image build macos` (~30 min, ~18 GB from Apple, ~70 GB free disk with it); `version` is a major
-  release such as `"26"`, no newer than the Mac's own.
+  release such as `"26"`, no newer than the Mac's own. On an x86_64 Linux host the command also needs
+  `--accept-apple-license`: only the user can accept that license, so never run it with the flag yourself.
 - Don't put real credentials or secrets into a VM. The guest login is `agent` / `agent` (desktop
   and sudo; SSH takes only agentpc's key), and the VMs are reachable from anything on the Mac.
 - VMs you create, start, reset or restore are stopped (never deleted) when the session ends,
