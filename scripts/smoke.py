@@ -38,6 +38,7 @@ without an owner, because a new server stops such VMs.
 
 import argparse
 import hashlib
+import http.server
 import json
 import os
 import platform
@@ -2086,9 +2087,63 @@ def macos_lifecycle(m, vm, r):
         r.check("macos: the forward reaches the guest's sshd", poll(banner, 20))
         m.tool("delete_forward", name=vm, host_port=port)
 
+    # A server on `localhost` has only ::1 there, as Vite's and Node's do.
+    serve6 = ("/usr/bin/perl -MIO::Socket::IP -e '$s = IO::Socket::IP->new(LocalHost => \"::1\", LocalPort => 8766, "
+              "Listen => 5, ReuseAddr => 1) or die; while ($c = $s->accept) { print $c \"six\\n\"; close $c }'")
+    sh(serve6, background=True)
+    res = m.call("wait_for_service", name=vm, guest_port=8766, timeout_seconds=15)
+    r.check("macos: wait_for_service sees a server on ::1", structured(res).get("state") == "ready", brief(res))
+    ok, out = m.tool("forward_port", name=vm, guest_port=8766)
+    fwd = re.search(r"127\.0\.0\.1:(\d+)", out) if ok else None
+    if r.check("macos: forward_port to it", fwd, out[:200]):
+        port = int(fwd.group(1))
+        def six():
+            try:
+                with socket.create_connection(("127.0.0.1", port), timeout=5) as c:
+                    return c.recv(16) == b"six\n"
+            except OSError:
+                return False
+        r.check("macos: the forward reaches a server on ::1", poll(six, 20))
+        m.tool("delete_forward", name=vm, host_port=port)
+
+    ok, out = sh("ls ~/Downloads ~/Desktop ~/Documents")
+    r.check("macos: run_command reads Downloads, Desktop and Documents", ok, out[-300:])
+
+    # An app's frameworks hold links, which its signature covers.
+    tmp = tempfile.mkdtemp(prefix="agentpc-smoke-")
+    try:
+        up = os.path.join(tmp, "Up.framework")
+        os.makedirs(os.path.join(up, "Versions", "A"))
+        with open(os.path.join(up, "Versions", "A", "Up"), "w") as f:
+            f.write("code\n")
+        os.symlink("A", os.path.join(up, "Versions", "Current"))
+        os.symlink("Versions/Current/Up", os.path.join(up, "Up"))
+        ok, out = m.tool("upload_file", name=vm, host_path=up, guest_path="smoke-dir")
+        _, links = sh("cd ~/smoke-dir && readlink Up Versions/Current && cat Up")
+        r.check("macos: upload_file keeps a folder's links", ok and stdout(links).split() == ["Versions/Current/Up", "A", "code"], f"{out[:200]} | {links[-200:]}")
+        down = os.path.join(tmp, "down")
+        ok, out = m.tool("download_file", name=vm, guest_path="smoke-dir", host_path=down)
+        r.check("macos: download_file keeps a folder's links", ok and os.path.islink(os.path.join(down, "Up")) and os.path.islink(os.path.join(down, "Versions", "Current")), out[:300])
+        # The driver's app, whose signature the build checked, there and back.
+        app = os.path.join(tmp, "smoke.app")
+        m.tool("download_file", name=vm, guest_path="/Applications/CuaDriver.app", host_path=app)
+        ok, out = m.tool("upload_file", name=vm, host_path=app, guest_path="smoke-app.app")
+        _, sealed = sh("codesign --verify --deep --strict ~/smoke-app.app && echo sealed")
+        r.check("macos: a copied app keeps its signature", ok and stdout(sealed).strip() == "sealed", f"{out[:200]} | {sealed[-300:]}")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
     sh("echo before > ~/smoke-marker")
+    _, sums = sh("dd if=/dev/urandom of=$HOME/smoke-big bs=1m count=512 2>/dev/null; shasum -a 256 ~/smoke-big")
     ok, out = m.tool("checkpoint_vm", name=vm, label="smoke")
+    r.check("macos: the guest's writes reach the disk before a checkpoint", ok and "not flushed" not in out, out[:300])
     if r.check("macos: checkpoint_vm", ok, out[:200]):
+        copy = f"{vm}-copy"
+        ok, out = m.tool("create_vm", from_checkpoint=f"{vm}/smoke", name=copy)
+        _, copied = m.tool("run_command", name=copy, command="shasum -a 256 ~/smoke-big")
+        digest = stdout(sums).split()[:1]
+        r.check("macos: a VM made from the checkpoint has what was written just before it", ok and digest and digest == stdout(copied).split()[:1], f"{out[:200]} | {copied[-200:]}")
+        m.tool("delete_vm", name=copy)
         sh("echo after > ~/smoke-marker")
         ok, out = m.tool("restore_vm", name=vm, label="smoke")
         _, marker = sh("cat ~/smoke-marker")
@@ -2119,6 +2174,24 @@ def macos(m, vm, r):
         ok, app = m.desktop(vm, "launch_app", bundle_id="com.google.Chrome", urls=["https://www.wikipedia.org"])
         second = ok and poll(lambda: page_window("Wikipedia"))
         r.check("a second launch_app opens its page in the running Chrome", bool(second), str(app)[:200])
+        # macOS 15 and newer keep apps from the local network, which the Mac is on, unless told.
+        class Page(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                body = b"<title>smoke-mac-page</title>served by the Mac"
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *_):
+                pass
+        with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Page) as mac:
+            threading.Thread(target=mac.serve_forever, daemon=True).start()
+            ok, app = m.desktop(vm, "launch_app", bundle_id="com.google.Chrome", urls=[f"http://10.0.2.2:{mac.server_port}/"])
+            seen = ok and poll(lambda: page_window("smoke-mac-page"))
+            r.check("Chrome reaches a server on the Mac at 10.0.2.2", bool(seen), str(app)[:200])
+            mac.shutdown()
 
     ok, app = m.desktop(vm, "launch_app", bundle_id="com.apple.TextEdit", additional_arguments=["-NSShowAppCentricOpenPanelInsteadOfUntitledFile", "NO"])
     pid = app.get("pid") if isinstance(app, dict) else None
