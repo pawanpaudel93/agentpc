@@ -310,6 +310,24 @@ fn forward_udp(inst: &Instance, guest_port: u16, host_port: Option<u16>) -> Resu
     Ok(forward_udp_text(inst, host_port, guest_port))
 }
 
+/// Make a VM's UDP forwards again in a network that has just been restarted, by `run`ning
+/// monitor commands in it. One that can't be made loses its record, so it isn't listed.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn add_udp_forwards_again(inst: &Instance, run: impl Fn(&str) -> Result<String>) {
+    for (host, protocol, guest, alive) in list_forwards(inst) {
+        if protocol != Protocol::Udp || !alive {
+            continue;
+        }
+        let why = match run(&hostfwd_add_cmd(host, guest)) {
+            Ok(out) if out.is_empty() => continue,
+            Ok(out) => out,
+            Err(e) => format!("{e:#}"),
+        };
+        log!("{}: UDP forward {host} is gone: {why}", inst.name);
+        let _ = std::fs::remove_file(inst.dir.join("forwards").join(format!("{host}.udp")));
+    }
+}
+
 fn forward_udp_text(inst: &Instance, host_port: u16, guest_port: u16) -> String {
     format!(
         "udp 127.0.0.1:{host_port} -> {}:{guest_port} (until the VM stops or the forward is \
@@ -1047,7 +1065,51 @@ fn boot_from(inst: &Instance, state: Option<&Path>) -> Result<String> {
         set_fex_memory_model(inst);
     }
     log!("{} ready in {:.1}s", inst.name, took.as_secs_f32());
-    Ok(info(inst))
+    Ok(info(inst) + &macos_notes(inst))
+}
+
+/// What the user of a macOS VM that is up should know about this run: that another running VM
+/// has the same machine identity, and that its VNC port is open to the network.
+fn macos_notes(inst: &Instance) -> String {
+    if inst.os != Os::Macos {
+        return String::new();
+    }
+    let same: Vec<String> = Instance::list()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|o| o.name != inst.name && o.os == Os::Macos && o.running())
+        .filter(|o| same_machine(inst, o))
+        .map(|o| o.name)
+        .collect();
+    macos_notes_text(&same, crate::vz::open_to_network(inst.vnc_port()), inst)
+}
+
+/// Whether two macOS VMs have the same machine identifier.
+fn same_machine(a: &Instance, b: &Instance) -> bool {
+    let id = |i: &Instance| crate::vz::Identity::read(&i.identity()).map(|i| i.machine_id);
+    matches!((id(a), id(b)), (Ok(a), Ok(b)) if a == b)
+}
+
+fn macos_notes_text(same: &[String], open: Option<std::net::IpAddr>, inst: &Instance) -> String {
+    let mut s = String::new();
+    if !same.is_empty() {
+        s += &format!(
+            "\n  note: {} runs with the same machine identity (serial number, UUID), as every VM \
+             of an image has. Apple advises against running such VMs together: stop one if \
+             software in them tells Macs apart by it",
+            same.join(", ")
+        );
+    }
+    if let Some(ip) = open {
+        s += &format!(
+            "\n  warning: this VM's screen is open to your network at {ip}:{}, protected only by \
+             its 8-character VNC password (Apple's framework opens the port). On a network you \
+             don't trust, turn on \"Block all incoming connections\" in the macOS \
+             firewall or stop the VM",
+            inst.vnc_port()
+        );
+    }
+    s
 }
 
 /// Tell FEX in an x86apps guest whether this run's CPU is in TSO mode (qemu::hardware_tso),
@@ -1288,9 +1350,21 @@ fn flush_guest(inst: &Instance) -> Result<()> {
     Ok(())
 }
 
-fn checkpoint_saved_text(label: &str, name: &str, kind: &str, flush: &Flush) -> String {
-    let saved = format!("checkpoint {label} of {name} saved ({kind})");
+/// `memory`: whether it has the VM's memory too.
+fn checkpoint_saved_text(label: &str, name: &str, memory: bool, flush: &Flush) -> String {
+    let saved = match (memory, flush) {
+        (true, _) => format!("checkpoint {label} of {name} saved (disk and memory)"),
+        (false, Flush::Stopped) => format!("checkpoint {label} of {name} saved (disk)"),
+        // Only a macOS VM (qemu::checkpoint).
+        (false, _) => format!(
+            "checkpoint {label} of {name} saved (disk only: this Mac can't save a macOS VM's \
+             memory, so restore_vm boots it and what was running is not restored)"
+        ),
+    };
     match flush {
+        Flush::NotFlushed(why) if !memory => format!(
+            "{saved}; not flushed: {why}. The guest's latest writes may be missing from the disk."
+        ),
         Flush::NotFlushed(why) => format!(
             "{saved}; not flushed: {why}. The guest's latest writes may be missing from its disk, \
              so a VM made from this checkpoint with create_vm(from_checkpoint) could lack them; \
@@ -1303,7 +1377,8 @@ fn checkpoint_saved_text(label: &str, name: &str, kind: &str, flush: &Flush) -> 
 /// Save the instance's disk and, if it's running, its RAM under `label` (replacing an
 /// older checkpoint of that name). A running VM first writes its pending data to disk (bounded
 /// by FLUSH_LIMIT; a failure is reported, not fatal), then pauses for a few seconds and carries
-/// on. Disk copies are APFS clones, so they take no space until the VM writes more.
+/// on. Disk copies are APFS clones, so they take no space until the VM writes more. Where this
+/// Mac can't save a macOS VM's memory, the checkpoint has only its disk, and the reply says so.
 pub fn checkpoint(inst: &Instance, label: &str) -> Result<String> {
     let _lock = inst.lock()?;
     let dir = checkpoint_dir(inst, label)?;
@@ -1339,16 +1414,16 @@ pub fn checkpoint(inst: &Instance, label: &str) -> Result<String> {
     };
     if let Err(e) = saved {
         let _ = std::fs::remove_dir_all(&tmp);
-        return Err(e);
+        return Err(if inst.os == Os::Macos {
+            e.context("no checkpoint was made (one of the stopped VM needs no saved memory)")
+        } else {
+            e
+        });
     }
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::rename(&tmp, &dir)?;
-    let kind = if dir.join("state").is_file() {
-        "disk and memory"
-    } else {
-        "disk"
-    };
-    Ok(checkpoint_saved_text(label, &inst.name, kind, &flush))
+    let memory = dir.join("state").is_file();
+    Ok(checkpoint_saved_text(label, &inst.name, memory, &flush))
 }
 
 /// Put the instance back exactly as it was at checkpoint `label` and start it: it resumes
@@ -1962,23 +2037,63 @@ mod tests {
     #[test]
     fn a_checkpoint_that_was_not_flushed_says_so() {
         assert_eq!(
-            checkpoint_saved_text("v1", "vm", "disk and memory", &Flush::Flushed),
+            checkpoint_saved_text("v1", "vm", true, &Flush::Flushed),
             "checkpoint v1 of vm saved (disk and memory)"
         );
         assert_eq!(
-            checkpoint_saved_text("v1", "vm", "disk", &Flush::Stopped),
+            checkpoint_saved_text("v1", "vm", false, &Flush::Stopped),
             "checkpoint v1 of vm saved (disk)"
         );
-        let t = checkpoint_saved_text(
-            "v1",
-            "vm",
-            "disk and memory",
-            &Flush::NotFlushed("timed out".into()),
-        );
+        let t = checkpoint_saved_text("v1", "vm", true, &Flush::NotFlushed("timed out".into()));
         assert!(
             t.starts_with("checkpoint v1 of vm saved (disk and memory); not flushed: timed out"),
             "{t}"
         );
+    }
+
+    /// A running VM whose memory couldn't be saved: restoring boots it, which the reply says.
+    #[test]
+    fn a_checkpoint_without_memory_says_so() {
+        let t = checkpoint_saved_text("v1", "vm", false, &Flush::Flushed);
+        assert!(t.contains("disk only") && t.contains("boots"), "{t}");
+        let t = checkpoint_saved_text("v1", "vm", false, &Flush::NotFlushed("no".into()));
+        assert!(t.contains("not flushed: no"), "{t}");
+        assert!(!t.contains("resumes the saved memory"), "{t}");
+    }
+
+    #[test]
+    fn macos_vms_warn_of_a_shared_identity_and_an_open_screen() {
+        let image: Image = "macos-26".parse().unwrap();
+        let inst = Instance {
+            name: "b".into(),
+            os: image.os,
+            image,
+            slot: 1,
+            dir: "/h/b".into(),
+        };
+        assert_eq!(macos_notes_text(&[], None, &inst), "");
+        let t = macos_notes_text(&["a".into()], None, &inst);
+        assert!(t.contains("note: a runs with the same machine"), "{t}");
+        let t = macos_notes_text(&[], Some("192.168.1.5".parse().unwrap()), &inst);
+        assert!(t.contains("192.168.1.5:47301"), "{t}");
+    }
+
+    #[test]
+    fn a_restarted_network_skips_forwards_of_an_earlier_run() {
+        // A record counts only while the VM it was made in runs, and none does here.
+        let dir = shutdown_fixture();
+        std::fs::create_dir_all(dir.join("forwards")).unwrap();
+        std::fs::write(dir.join("forwards/5000.udp"), "1\n53\n").unwrap();
+        let image: Image = "macos-26".parse().unwrap();
+        let inst = Instance {
+            name: "m".into(),
+            os: image.os,
+            image,
+            slot: 1,
+            dir: dir.clone(),
+        };
+        add_udp_forwards_again(&inst, |c| panic!("a stopped VM's forward was made: {c}"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

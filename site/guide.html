@@ -334,7 +334,8 @@ Stop-Service wuauserv; Set-Service wuauserv -StartupType Disabled</code></pre>
               <li><strong>Two at a time.</strong> Apple allows two running macOS VMs per Mac.</li>
               <li><strong>System Integrity Protection is off</strong> in the guest: only then can agentpc give the desktop driver its Accessibility and Screen Recording permissions. Don't test there what depends on it.</li>
               <li><strong>Clean install.</strong> Homebrew and the Xcode command line tools aren't installed; bash is 3.2 and the shell tools are BSD's. <code translate="no">agent</code> has passwordless <code translate="no">sudo</code>.</li>
-              <li><strong>No Apple Account.</strong> Don't sign in to one: every VM of an image shares the image's machine identity.</li>
+              <li><strong>No Apple Account.</strong> Don't sign in to one: every VM of an image shares the image's machine identity (serial number, UUID). Apple advises against running two such VMs at the same time; agentpc allows it and says so when the second one starts.</li>
+              <li><strong>Checkpoints without memory.</strong> Where Apple's framework can't save a VM's memory, <code translate="no">checkpoint</code> keeps the disk only and says so; <code translate="no">restore</code> then boots it.</li>
             </ul>
             <h3>Arch guest tips</h3>
             <ul>
@@ -396,7 +397,7 @@ Stop-Service wuauserv; Set-Service wuauserv -StartupType Disabled</code></pre>
           <section class="doc-section" id="security">
             <h2>Security</h2>
             <ul>
-              <li>Everything listens on <code translate="no">127.0.0.1</code> only, with one possible exception: Apple's framework opens a macOS VM's VNC port (<code translate="no">47300 + n</code>) and takes no address to bind to, so it may also accept connections from your network. It asks for the VM's VNC password.</li>
+              <li>Everything listens on <code translate="no">127.0.0.1</code> only, with one possible exception: Apple's framework opens a macOS VM's VNC port (<code translate="no">47300 + n</code>) and takes no address to bind to, so it may also accept connections from your network. It asks for the VM's VNC password, and agentpc warns at the VM's start if the port answers on your network address.</li>
               <li>Before handing out a viewer link, agentpc authenticates the local viewer with a fresh HMAC-SHA256 challenge. The private identity key is not returned over HTTP; a recorded response cannot authenticate a different challenge.</li>
               <li>The desktop-control servers inside VMs are unauthenticated; any process on your Mac can reach them.</li>
               <li>Each VM has its own VNC password. The viewer URL from <code translate="no">agentpc info</code> carries it in the URL fragment, so the browser viewer connects without a prompt. <code translate="no">--open</code> and <code translate="no">open_in_browser: true</code> open that same local viewer. Treat these links as credentials: do not share them, include them in logs, or capture the address bar in screenshots; browsers can retain visited URLs in history.</li>

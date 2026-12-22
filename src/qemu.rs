@@ -184,14 +184,22 @@ pub fn save_state(inst: &Instance, out: &Path) -> Result<()> {
 }
 
 /// Like `save_state`, but the VM runs on: `copy_disk` runs while it is still paused, so
-/// the disk it copies matches the saved RAM.
+/// the disk it copies matches the saved RAM. Where this Mac can't save a macOS VM's memory at
+/// all, only the disk is copied and `out` isn't written.
 pub fn checkpoint(
     inst: &Instance,
     out: &Path,
     copy_disk: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
     let mut q = Qmp::connect(inst)?;
-    let saved = pause_and_save(inst, &mut q, out).and_then(|()| copy_disk());
+    let saved = match pause_and_save(inst, &mut q, out) {
+        // Refused before anything was saved, so the VM is still paused.
+        Err(e) if crate::vz::cant_save(&e) => {
+            log!("{}: {e:#}; saving its disk only", inst.name);
+            copy_disk()
+        }
+        saved => saved.and_then(|()| copy_disk()),
+    };
     q.execute("cont", None)?;
     saved
 }

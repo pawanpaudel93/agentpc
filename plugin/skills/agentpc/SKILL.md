@@ -247,7 +247,10 @@ pinned driver's schema). Tools that act still go through `use_desktop_tool`.
 - `run_command` runs bash 3.2 as `agent`, with passwordless `sudo` and macOS's own (BSD) tools.
   Homebrew and the Xcode tools are not installed. The screen is 1280x800.
 - System Integrity Protection is off in the guest, so don't use it to test what depends on SIP.
-- Apple allows two running macOS VMs per Mac: stop or delete one before starting a third.
+- Apple allows two running macOS VMs per Mac: stop or delete one before starting a third. VMs of
+  one image share its machine identity (serial number, UUID), which a reply notes when two run together.
+- A `checkpoint_vm` reply of "disk only" means this Mac can't save a macOS VM's memory:
+  `restore_vm` then boots it.
 
 ## Ubuntu (desktop tools from cua-driver, XFCE on X11)
 

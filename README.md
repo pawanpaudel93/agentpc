@@ -649,7 +649,11 @@ already running — then rerun the command. If its reply was `connection_lost` w
   test there what depends on it.
 - **Clean install.** Homebrew and the Xcode command line tools aren't installed; bash is 3.2 and the
   shell tools are BSD's. `agent` has passwordless `sudo`.
-- **No Apple Account.** Don't sign in to one: every VM of an image shares the image's machine identity.
+- **No Apple Account.** Don't sign in to one: every VM of an image shares the image's machine identity
+  (serial number, UUID). Apple advises against running two such VMs at the same time; agentpc allows
+  it and says so when the second one starts.
+- **Checkpoints without memory.** Where Apple's framework can't save a VM's memory, `checkpoint` keeps
+  the disk only and says so; `restore` then boots it.
 - **Images stay on your Mac.** Apple's license doesn't allow redistributing them, so `image pull` and
   `image push` refuse macOS.
 
@@ -734,7 +738,7 @@ To only reclaim disk space, `agentpc clean` deletes what can be downloaded again
 - Everything listens on `127.0.0.1` only, with one possible exception: a macOS VM's VNC port
   (`47300 + n`) is opened by Apple's framework, which takes no address to bind to, so it may also
   accept connections from your network. It asks for the VM's VNC password; the macOS firewall can
-  block it.
+  block it. agentpc checks when the VM starts and warns if the port answers on your network address.
 - The desktop-control servers inside the VMs are unauthenticated; any process on your Mac can
   reach them.
 - Each VM has its own VNC password (`vnc-pass`, mode 0600, in its instance dir). The viewer URL

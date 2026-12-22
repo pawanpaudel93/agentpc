@@ -166,6 +166,7 @@ mod tests {
         paused: AtomicBool,
         quit: AtomicBool,
         powerdown: AtomicBool,
+        cant_save: AtomicBool,
     }
 
     impl Machine for Fake {
@@ -187,6 +188,9 @@ mod tests {
         fn save(&self, to: &Path) -> Result<()> {
             if !self.paused.load(Ordering::SeqCst) {
                 bail!("not paused");
+            }
+            if self.cant_save.load(Ordering::SeqCst) {
+                bail!("{} (some device)", crate::vz::CANT_SAVE);
             }
             std::thread::sleep(std::time::Duration::from_millis(50));
             Ok(std::fs::write(to, b"ram")?)
@@ -255,6 +259,22 @@ mod tests {
         let err = qemu::checkpoint(&inst, &bad, || Ok(())).unwrap_err();
         assert!(format!("{err:#}").contains("saving vm failed"), "{err:#}");
         assert_eq!(qemu::status(&inst), Some(qemu::RunState::Running));
+
+        assert!(!crate::vz::cant_save(&err), "it may work the next time");
+
+        // Where memory can't be saved at all, the disk still is, paused.
+        fake.cant_save.store(true, Ordering::SeqCst);
+        let (none, seen) = (dir.join("none"), AtomicBool::new(false));
+        qemu::checkpoint(&inst, &none, || {
+            seen.store(fake.paused.load(Ordering::SeqCst), Ordering::SeqCst);
+            Ok(())
+        })
+        .unwrap();
+        assert!(seen.load(Ordering::SeqCst) && !none.exists());
+        assert_eq!(qemu::status(&inst), Some(qemu::RunState::Running));
+        assert!(crate::vz::cant_save(
+            &qemu::save_state(&inst, &none).unwrap_err()
+        ));
 
         q.execute("system_powerdown", None).unwrap();
         assert!(fake.powerdown.load(Ordering::SeqCst));

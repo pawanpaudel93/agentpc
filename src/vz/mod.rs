@@ -19,8 +19,10 @@ pub mod rfb;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod ws;
 
+use std::net::{IpAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -40,6 +42,41 @@ pub const MIN_SIZE: (u32, u32) = (4, 2);
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub const MAX_RUNNING: usize = 2;
 
+/// How the helper's refusal to save a VM's memory starts, when this Mac can't save (or restore)
+/// any macOS VM's. It reaches agentpc as text, through the control socket.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const CANT_SAVE: &str = "this Mac can't save a macOS VM's memory";
+
+/// Whether saving failed because this Mac can't do it, and not for a reason that may pass.
+pub fn cant_save(e: &anyhow::Error) -> bool {
+    format!("{e:#}").contains(CANT_SAVE)
+}
+
+/// An address of this Mac's, other than loopback, on which `port` answers: then other machines
+/// may reach it too.
+pub fn open_to_network(port: u16) -> Option<IpAddr> {
+    let out = Command::new("/sbin/ifconfig").output().ok()?;
+    network_addresses(&String::from_utf8_lossy(&out.stdout))
+        .into_iter()
+        .find(|ip| {
+            TcpStream::connect_timeout(&(*ip, port).into(), Duration::from_millis(500)).is_ok()
+        })
+}
+
+/// The addresses in `ifconfig`'s output other machines could use. (Link-local IPv6 ones, which
+/// it prints with their interface, don't parse and are left out.)
+fn network_addresses(ifconfig: &str) -> Vec<IpAddr> {
+    ifconfig
+        .lines()
+        .filter_map(|l| {
+            let mut words = l.split_whitespace();
+            matches!(words.next()?, "inet" | "inet6").then_some(())?;
+            words.next()?.parse::<IpAddr>().ok()
+        })
+        .filter(|ip| !ip.is_loopback())
+        .collect()
+}
+
 /// What a macOS image and its VMs are bound to: made when the image is installed and copied to
 /// each VM. Apple calls these opaque; both are kept as base64.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -49,13 +86,13 @@ pub struct Identity {
     pub machine_id: String,
 }
 
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 impl Identity {
     pub fn read(path: &Path) -> Result<Self> {
         let bytes = std::fs::read(path).with_context(|| format!("read {}", path.display()))?;
         serde_json::from_slice(&bytes).with_context(|| format!("read {}", path.display()))
     }
 
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub fn write(&self, path: &Path) -> Result<()> {
         std::fs::write(path, serde_json::to_vec(self)?)
             .with_context(|| format!("write {}", path.display()))
@@ -289,6 +326,22 @@ mod tests {
         );
         assert_eq!(run_args(&inst, None, Boot::Recovery)[2], "--recovery");
         assert_eq!(run_args(&inst, None, Boot::Provision)[2], "--provision");
+    }
+
+    #[test]
+    fn finds_the_addresses_others_could_use() {
+        let mac = "lo0: flags=8049<UP,LOOPBACK> mtu 16384\n\tinet 127.0.0.1 netmask 0xff000000\n\
+                   \tinet6 ::1 prefixlen 128\n\tinet6 fe80::1%lo0 prefixlen 64 scopeid 0x1\n\
+                   en0: flags=8863<UP> mtu 1500\n\tether 00:11:22:33:44:55\n\
+                   \tinet6 fe80::c1%en0 prefixlen 64 secured scopeid 0xb\n\
+                   \tinet 192.168.1.5 netmask 0xffffff00 broadcast 192.168.1.255\n\
+                   \tinet6 2001:db8::5 prefixlen 64 autoconf secured\n";
+        let want: Vec<IpAddr> = vec![
+            "192.168.1.5".parse().unwrap(),
+            "2001:db8::5".parse().unwrap(),
+        ];
+        assert_eq!(network_addresses(mac), want);
+        assert_eq!(network_addresses(""), Vec::<IpAddr>::new());
     }
 
     #[test]

@@ -35,6 +35,8 @@ thread_local! {
     static VM: RefCell<Option<Retained<VZVirtualMachine>>> = const { RefCell::new(None) };
     /// Apple's VNC server for it, kept alive.
     static VNC: RefCell<Option<Retained<AnyObject>>> = const { RefCell::new(None) };
+    /// Why Apple's framework can't save this VM's memory, if it can't.
+    static UNSAVABLE: RefCell<Option<String>> = const { RefCell::new(None) };
     /// The installer, during an install.
     static INSTALLER: RefCell<Option<Retained<VZMacOSInstaller>>> = const { RefCell::new(None) };
 }
@@ -299,6 +301,21 @@ struct Machine {
 }
 
 impl Machine {
+    /// Bring the network back if it died, with its UDP forwards. (TCP ones are SSH tunnels,
+    /// which end with their connection.)
+    fn keep_network(&self) -> Result<()> {
+        let mut network = self.network.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(network) = network.as_mut() else {
+            return Ok(());
+        };
+        if network.revive(Duration::from_secs(10))? {
+            crate::ops::add_udp_forwards_again(&self.inst, |line| {
+                net::monitor_command(&self.monitor, line)
+            });
+        }
+        Ok(())
+    }
+
     /// End the helper: with the VM gone, or to make it so.
     fn exit(&self, code: i32) -> ! {
         drop(self.network.lock().map(|mut n| n.take()));
@@ -348,6 +365,9 @@ impl qmp::Machine for Machine {
     }
 
     fn save(&self, to: &Path) -> Result<()> {
+        if let Some(why) = on_main(|| UNSAVABLE.with_borrow(Clone::clone))? {
+            bail!("{} ({why})", super::CANT_SAVE);
+        }
         let _ = std::fs::remove_file(to);
         let to = to.to_path_buf();
         complete_vm(
@@ -414,6 +434,12 @@ fn make_vm(inst: &Instance, build: bool) -> Result<net::Network> {
         log,
     })?;
     let config = configure(inst, fd, build)?;
+    // SAFETY: a check of a valid configuration, on the main thread. (macOS 14, which any macOS
+    // guest needs.)
+    UNSAVABLE.set(
+        unsafe { config.validateSaveRestoreSupportWithError() }
+            .map_or_else(|e| Some(describe(&e)), |()| None),
+    );
     // SAFETY: the configuration was validated; the VM belongs to the main queue, which this
     // thread runs.
     let vm = unsafe { VZVirtualMachine::initWithConfiguration(VZVirtualMachine::alloc(), &config) };
@@ -475,6 +501,11 @@ pub fn run_main(dir: &Path, state_file: Option<&Path>, boot: Boot) -> Result<()>
                     machine.exit(1);
                 }
                 _ => {}
+            }
+            // Without its network nothing reaches the VM any more, so it can't just run on.
+            if let Err(e) = machine.keep_network() {
+                log!("FAIL: {e:#}; ending the VM");
+                machine.exit(1);
             }
         }
     })

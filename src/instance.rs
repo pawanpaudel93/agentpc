@@ -673,20 +673,26 @@ impl Instance {
         None
     }
 
-    /// Whether `pid` is a QEMU process (or, for macOS, the helper `vz` runs a VM in) launched
-    /// for this instance (its argv names this instance's dir), guarding signals against a recycled pid. None when `ps` can't run.
+    /// Whether `pid` is a QEMU process (or, for macOS, the helper `vz` runs or installs a VM
+    /// in) launched for this instance, guarding signals against a recycled pid. None when `ps`
+    /// can't run.
     fn pid_is_our_qemu(&self, pid: i32) -> Option<bool> {
         let out = std::process::Command::new("ps")
             .args(["-ww", "-o", "command=", "-p", &pid.to_string()])
             .output()
             .ok()?;
-        let cmd = String::from_utf8_lossy(&out.stdout);
+        Some(self.is_our_command(&String::from_utf8_lossy(&out.stdout)))
+    }
+
+    /// Whether the command line `cmd` is such a process's: its argv names this instance's dir.
+    fn is_our_command(&self, cmd: &str) -> bool {
+        let helper = [crate::vz::RUN_COMMAND, crate::vz::INSTALL_COMMAND]
+            .iter()
+            .any(|c| cmd.contains(&format!(" {c} ")));
         // The directory with its trailing slash: VM `a`'s path is a prefix of VM `ab`'s.
-        Some(
-            (cmd.contains("qemu-system") || cmd.contains(&format!(" {} ", crate::vz::RUN_COMMAND)))
-                && (cmd.contains(&format!("{}/", self.dir.display()))
-                    || cmd.contains(&*self.qmp_socket().to_string_lossy())),
-        )
+        (helper || cmd.contains("qemu-system"))
+            && (cmd.contains(&format!("{}/", self.dir.display()))
+                || cmd.contains(&*self.qmp_socket().to_string_lossy()))
     }
 
     pub fn running(&self) -> bool {
@@ -1243,6 +1249,32 @@ mod tests {
                 "ubuntu-24.04.snapshot.state.machine",
             ]
         );
+    }
+
+    #[test]
+    fn knows_its_own_processes() {
+        use super::Instance;
+        let image: Image = "macos-26".parse().unwrap();
+        let inst = Instance {
+            name: "a".into(),
+            os: image.os,
+            image,
+            slot: 1,
+            dir: "/h/instances/a".into(),
+        };
+        let ours = |cmd: &str| inst.is_our_command(cmd);
+        assert!(ours("/h/lib/agentpc-vz-1 __vz-run /h/instances/a/"));
+        assert!(ours(
+            "/h/lib/agentpc-vz-1 __vz-install /h/instances/a/ /h/cache/x.ipsw 80"
+        ));
+        assert!(ours(
+            "qemu-system-aarch64 -drive file=/h/instances/a/disk.qcow2"
+        ));
+        assert!(!ours(
+            "/h/lib/agentpc-vz-1 __vz-install /h/instances/ab/ x 80"
+        ));
+        assert!(!ours("vim /h/instances/a/qemu.log"));
+        assert!(!ours(""));
     }
 
     #[test]

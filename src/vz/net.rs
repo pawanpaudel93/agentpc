@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 
+use crate::log;
 use crate::qemu::{Qmp, qemu_bin};
 
 /// The MAC address of every macOS VM: each has a network of its own, and saved memory only
@@ -36,7 +37,13 @@ pub struct Config<'a> {
 pub struct Network {
     child: Child,
     _alive: ChildStdin,
+    started: Instant,
+    /// QEMU's end of the socket pair, kept so another QEMU can take over (`revive`).
+    socket: UnixDatagram,
+    ssh_port: u16,
+    offline: bool,
     monitor: PathBuf,
+    log: File,
 }
 
 impl Network {
@@ -46,53 +53,93 @@ impl Network {
         for s in [&vm, &net] {
             buffers(s);
         }
-        let _ = std::fs::remove_file(config.monitor);
-        // sh waits on stdin, which only this process holds open, then ends QEMU.
-        let script = r#""$@" </dev/null & p=$!; cat >/dev/null; kill "$p" 2>/dev/null; wait"#;
-        let mut cmd = Command::new("/bin/sh");
-        cmd.args(["-c", script, "agentpc-net"])
-            .arg(qemu_bin()?)
-            .args(arguments(config.ssh_port, config.offline, config.monitor))
-            .stdin(Stdio::piped())
-            .stdout(config.log.try_clone()?)
-            .stderr(config.log);
-        let fd = net.as_raw_fd();
-        // SAFETY: only dup2 and fcntl, both async-signal-safe, between fork and exec.
-        unsafe {
-            cmd.pre_exec(move || {
-                // dup2 clears close-on-exec, except onto itself.
-                let ok = if fd == FD {
-                    fcntl(fd, F_SETFD, 0) == 0
-                } else {
-                    dup2(fd, FD) == FD
-                };
-                if ok {
-                    Ok(())
-                } else {
-                    Err(std::io::Error::last_os_error())
-                }
-            });
-        }
-        let mut child = cmd.spawn().context("start the VM's network")?;
-        let alive = child.stdin.take().context("the network's stdin")?;
+        let (child, alive) = launch(&config, &net)?;
         let network = Self {
             child,
             _alive: alive,
+            started: Instant::now(),
+            socket: net,
+            ssh_port: config.ssh_port,
+            offline: config.offline,
             monitor: config.monitor.to_path_buf(),
+            log: config.log,
         };
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while let Err(e) = Qmp::connect_path_until(&network.monitor, deadline) {
-            if Instant::now() > deadline {
-                bail!("the VM's network (QEMU) did not start: {e:#}");
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
         Ok((network, vm.into()))
+    }
+
+    /// Start it again if it has ended, on the same socket, so the VM only sees frames lost.
+    /// Returns whether it did; fails if it had not even lasted `least`.
+    pub fn revive(&mut self, least: Duration) -> Result<bool> {
+        let Some(st) = self.child.try_wait()? else {
+            return Ok(false);
+        };
+        if self.started.elapsed() < least {
+            bail!("the VM's network (QEMU) keeps ending ({st})");
+        }
+        log!("the VM's network (QEMU) ended ({st}); starting it again");
+        let config = Config {
+            ssh_port: self.ssh_port,
+            offline: self.offline,
+            monitor: &self.monitor,
+            log: self.log.try_clone()?,
+        };
+        (self.child, self._alive) = launch(&config, &self.socket)?;
+        self.started = Instant::now();
+        Ok(true)
     }
 
     pub fn monitor(&self) -> &Path {
         &self.monitor
     }
+}
+
+/// Run QEMU on `net`, in a shell that ends when it does; returns once its monitor answers.
+fn launch(config: &Config, net: &UnixDatagram) -> Result<(Child, ChildStdin)> {
+    let _ = std::fs::remove_file(config.monitor);
+    // A subshell waits on stdin, which only this process holds open, then ends QEMU.
+    let script = r#""$@" </dev/null & p=$!
+exec 4<&0
+(cat <&4 >/dev/null; kill "$p") 3<&- 2>/dev/null & c=$!
+wait "$p"; s=$?
+kill "$c" 2>/dev/null
+exit "$s""#;
+    let mut cmd = Command::new("/bin/sh");
+    cmd.args(["-c", script, "agentpc-net"])
+        .arg(qemu_bin()?)
+        .args(arguments(config.ssh_port, config.offline, config.monitor))
+        .stdin(Stdio::piped())
+        .stdout(config.log.try_clone()?)
+        .stderr(config.log.try_clone()?);
+    let fd = net.as_raw_fd();
+    // SAFETY: only dup2 and fcntl, both async-signal-safe, between fork and exec.
+    unsafe {
+        cmd.pre_exec(move || {
+            // dup2 clears close-on-exec, except onto itself.
+            let ok = if fd == FD {
+                fcntl(fd, F_SETFD, 0) == 0
+            } else {
+                dup2(fd, FD) == FD
+            };
+            if ok {
+                Ok(())
+            } else {
+                Err(std::io::Error::last_os_error())
+            }
+        });
+    }
+    let mut child = cmd.spawn().context("start the VM's network")?;
+    let alive = child.stdin.take().context("the network's stdin")?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while let Err(e) = Qmp::connect_path_until(config.monitor, deadline) {
+        if let Some(st) = child.try_wait()? {
+            bail!("the VM's network (QEMU) did not start ({st})");
+        }
+        if Instant::now() > deadline {
+            bail!("the VM's network (QEMU) did not start: {e:#}");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    Ok((child, alive))
 }
 
 /// Run a human-monitor command (`hostfwd_add net0 …`) in the network listening at `path`.
@@ -170,6 +217,61 @@ mod tests {
         f.extend(body);
         f.resize(f.len().max(60), 0);
         f
+    }
+
+    /// A network whose QEMU dies is noticed and comes back on the same socket.
+    #[test]
+    fn a_dead_network_is_started_again() {
+        if qemu_bin().is_err() {
+            eprintln!("no QEMU here; skipped");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("agentpc-vznet2-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let port = std::net::TcpListener::bind(("127.0.0.1", 0))
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let monitor = dir.join("net.qmp");
+        let (mut net, fd) = Network::start(Config {
+            ssh_port: port,
+            offline: false,
+            monitor: &monitor,
+            log: File::create(dir.join("log")).unwrap(),
+        })
+        .unwrap();
+        assert!(!net.revive(Duration::ZERO).unwrap(), "it is still up");
+        let end = |net: &mut Network| {
+            let _ = Qmp::connect_path_until(&monitor, Instant::now() + Duration::from_secs(5))
+                .unwrap()
+                .execute("quit", None);
+            let until = Instant::now() + Duration::from_secs(10);
+            while net.child.try_wait().unwrap().is_none() {
+                assert!(Instant::now() < until, "its shell outlived QEMU");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        end(&mut net);
+        let e = net.revive(Duration::from_secs(600)).unwrap_err();
+        assert!(format!("{e:#}").contains("keeps ending"), "{e:#}");
+        assert!(net.revive(Duration::ZERO).unwrap());
+
+        let sock = UnixDatagram::from(fd);
+        sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut arp = vec![0, 1, 8, 0, 6, 4, 0, 1];
+        arp.extend([0x52, 0x54, 0, 0x12, 0x34, 0x56, 10, 0, 2, 15]);
+        arp.extend([0, 0, 0, 0, 0, 0, 10, 0, 2, 2]);
+        sock.send(&frame(0x0806, &arp)).unwrap();
+        let mut buf = [0u8; 2048];
+        loop {
+            sock.recv(&mut buf).expect("an ARP reply");
+            if buf[12..14] == [8, 6] {
+                break;
+            }
+        }
+        end(&mut net);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Frames really cross QEMU's NAT: the gateway answers ARP, and a host port can be

@@ -58,7 +58,10 @@ Windows. Safari and Google Chrome are installed: `launch_app` `com.google.Chrome
 `additional_arguments`, then `get_window_state`, reads a page. `run_command` runs bash as
 `agent`, with passwordless `sudo`; its tools are macOS's own (BSD), and Homebrew and the Xcode
 tools are not installed. System Integrity Protection is off in the guest. At most two macOS VMs
-run at once per Mac (Apple's limit): stop or delete one before starting a third.
+run at once per Mac (Apple's limit): stop or delete one before starting a third. VMs of one image
+share its machine identity (serial number, UUID), which a reply notes when two run together. A
+`checkpoint_vm` reply of "disk only" means this Mac can't save a macOS VM's memory: `restore_vm`
+then boots it.
 
 `list_desktop_tools` shows each tool's required arguments, and a call with wrong arguments returns
 the tool's argument list (a wrong tool name returns close matches). If `get_window_state` comes

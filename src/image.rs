@@ -386,7 +386,11 @@ pub(crate) fn snapshot_locked(image: &Image) -> Result<()> {
         image.snapshot_vars(),
         image.snapshot_state(),
     );
-    image.remove_snapshot();
+    // On macOS the old one goes only once the new memory is saved: its disk is an APFS clone, so
+    // keeping both takes little space.
+    if os != Os::Macos {
+        image.remove_snapshot();
+    }
     let state_tmp = state.with_extension("state.tmp");
     let mem = u64::from(inst.size().0) << 30;
     // The flattened convert writes the image's data plus the overlay's in full.
@@ -395,14 +399,24 @@ pub(crate) fn snapshot_locked(image: &Image) -> Result<()> {
         &format!("save the {} snapshot", inst.image),
     )?;
     match qemu::save_state(inst, &state_tmp) {
-        // Apple's framework refuses to save some Macs' VMs. The image works without: its VMs
-        // boot, which takes half a minute longer.
-        Err(e) if os == Os::Macos => {
+        // Apple's framework refuses to save some Macs' VMs (nor could it restore an older
+        // snapshot). The image works without: its VMs boot, which takes half a minute longer.
+        Err(e) if crate::vz::cant_save(&e) => {
+            image.remove_snapshot();
             log!("no snapshot for {image} ({e:#}); its VMs will boot instead of resuming");
             return Ok(());
         }
+        Err(e) if os == Os::Macos => {
+            let _ = std::fs::remove_file(&state_tmp);
+            return Err(e.context(format!(
+                "the {image} image is usable, but capturing its snapshot failed (`{} image \
+                 snapshot {image}` tries again)",
+                crate::setup::cmd_name()
+            )));
+        }
         saved => saved?,
     }
+    image.remove_snapshot();
     let disk_tmp = disk.with_extension(format!("{}.tmp", image.os.disk_ext()));
     flatten(inst, &disk_tmp)?;
     std::fs::rename(&disk_tmp, &disk)?;
