@@ -409,12 +409,6 @@ pub fn doctor() -> Result<bool> {
         let kvm = crate::host::check_acceleration();
         let problem = kvm.as_ref().err().map(|e| e.to_string());
         check("KVM", kvm.is_ok(), &problem.unwrap_or_default());
-        if Arch::HOST != Arch::Arm64 {
-            println!(
-                "  warn there are no {} images yet, so no VM can be made here",
-                Arch::HOST.name()
-            );
-        }
     }
     // hvf_tso.c needs macOS 15's Hypervisor API; older hosts fall back to FEX's emulation.
     if let Some(v) = &macos
@@ -484,11 +478,13 @@ pub fn doctor() -> Result<bool> {
             }
         } else {
             let hint = match os {
-                _ if !MACOS && (os == Os::Windows || Arch::HOST != Arch::Arm64) => {
+                _ if !crate::image::can_build(os) => {
                     println!("  info {os}: not available on this computer yet");
                     continue;
                 }
                 Os::Windows => format!("{cmd} image build windows"),
+                // Only ARM64 images are published.
+                Os::Ubuntu if Arch::HOST != Arch::Arm64 => format!("{cmd} image build ubuntu"),
                 Os::Ubuntu => format!("{cmd} image pull ubuntu (or {cmd} image build ubuntu)"),
                 Os::Arch => format!("{cmd} image pull arch (or {cmd} image build arch)"),
                 Os::Macos => format!("{cmd} image build macos"),

@@ -15,6 +15,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 
+use crate::host::Arch;
 use crate::instance::{Image, Os, cache_dir, images_dir};
 use crate::ops::run;
 use crate::{image, log};
@@ -33,7 +34,17 @@ const MAX_LAYER: u64 = 512 << 20;
 /// The image config is a small JSON document.
 const MAX_CONFIG: u64 = 64 << 10;
 
-/// One package for all images, tagged by image name (`<repo>:ubuntu-24.04`).
+/// The tag of an image, or of an OS's default one, for processors of type `arch`. ARM64 images came
+/// first and have the plain name.
+fn tag(arch: Arch, name: &str) -> String {
+    match arch {
+        Arch::Arm64 => name.into(),
+        Arch::X86_64 => format!("{}-{name}", arch.dpkg()),
+    }
+}
+
+/// One package for all images, tagged by image name (`<repo>:ubuntu-24.04`, and
+/// `<repo>:amd64-ubuntu-24.04` for x86_64).
 /// `AGENTPC_IMAGE_REPO` overrides the repo (e.g. a local test registry).
 fn reference(tag: &str) -> String {
     let repo = std::env::var("AGENTPC_IMAGE_REPO").unwrap_or_else(|_| DEFAULT_REPO.into());
@@ -133,10 +144,11 @@ pub fn push(image: &Image) -> Result<()> {
     parts.sort();
     // Only rolling tags go in the push: including the dated tag here would overwrite
     // an earlier publication after recapturing an image with the same build date.
-    let mut tags = vec![image.to_string()];
-    let dated = format!("{image}-{}", info.built);
+    let name = tag(Arch::HOST, &image.to_string());
+    let dated = format!("{name}-{}", info.built);
+    let mut tags = vec![name];
     if image.version == os.default_version() {
-        tags.push(os.to_string());
+        tags.push(tag(Arch::HOST, &os.to_string()));
     }
     let target = reference(&tags.join(","));
     let host = target.split('/').next().unwrap_or_default().to_string();
@@ -304,7 +316,7 @@ fn parse(reference: &str) -> Result<Ref> {
 }
 
 async fn download(image: &Image) -> Result<()> {
-    let at = reference(&image.to_string());
+    let at = reference(&tag(Arch::HOST, &image.to_string()));
     let r = parse(&at)?;
     let scheme = if plain_http(&r.host) { "http" } else { "https" };
     let base = format!("{scheme}://{}/v2/{}", r.host, r.repo);
@@ -728,6 +740,12 @@ fn replace_readonly(from: &Path, to: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn images_of_the_two_processor_types_have_their_own_tags() {
+        assert_eq!(tag(Arch::Arm64, "ubuntu-24.04"), "ubuntu-24.04");
+        assert_eq!(tag(Arch::X86_64, "ubuntu-24.04"), "amd64-ubuntu-24.04");
+    }
 
     #[test]
     fn dated_tags_are_write_once_and_checks_fail_closed() {

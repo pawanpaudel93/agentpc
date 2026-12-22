@@ -10,25 +10,62 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 
+use crate::host::Arch;
 use crate::instance::{Instance, Os, kill};
 use crate::log;
 
 pub fn qemu_bin() -> Result<PathBuf> {
-    which(crate::host::Arch::HOST.qemu())
-        .with_context(|| format!("qemu not found; {}", crate::setup::QEMU_HINT))
+    which(Arch::HOST.qemu()).with_context(|| format!("qemu not found; {}", crate::setup::QEMU_HINT))
 }
 
 /// The EDK2 (UEFI) firmware VMs start with.
 pub fn edk2() -> Result<crate::host::Firmware> {
     let bin = qemu_bin()?;
-    crate::host::firmware(crate::host::Arch::HOST, &bin).with_context(|| {
+    crate::host::firmware(Arch::HOST, &bin).with_context(|| {
         format!(
             "no {} UEFI firmware found for {}; {}",
-            crate::host::Arch::HOST.name(),
+            Arch::HOST.name(),
             bin.display(),
             crate::setup::QEMU_HINT
         )
     })
+}
+
+/// Give a VM an empty firmware variable store.
+pub fn create_vars(inst: &Instance) -> Result<()> {
+    if Arch::HOST == Arch::Arm64 {
+        // The ARM64 firmware formats a blank one.
+        std::fs::File::create(inst.vars())?.set_len(64 << 20)?;
+        return Ok(());
+    }
+    let template = edk2()?.vars;
+    crate::ops::run(
+        "qemu-img",
+        &[
+            "convert",
+            "-f",
+            &template.format,
+            "-O",
+            "raw",
+            &template.path.to_string_lossy(),
+            &inst.vars().to_string_lossy(),
+        ],
+    )
+}
+
+/// Replace a variable store this computer's firmware can't use with an empty one. On a PC it sits
+/// right below the firmware's code, so its size must be the one that build was made for, and
+/// distributions ship different ones: an image or a VM can come from another. Losing the
+/// variables is harmless, as the disks boot from the default path.
+fn fit_vars(inst: &Instance) -> Result<()> {
+    if Arch::HOST == Arch::X86_64 && std::fs::metadata(inst.vars())?.len() != edk2()?.vars.size()? {
+        log!(
+            "{}: resetting its firmware settings to fit this computer's",
+            inst.name
+        );
+        create_vars(inst)?;
+    }
+    Ok(())
 }
 
 pub fn which(cmd: &str) -> Option<PathBuf> {
@@ -47,7 +84,7 @@ pub fn machine_type() -> String {
     static CACHED: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     CACHED
         .get_or_init(|| {
-            let alias = crate::host::Arch::HOST.machine();
+            let alias = Arch::HOST.machine();
             let Ok(bin) = qemu_bin() else {
                 return alias.into();
             };
@@ -86,7 +123,7 @@ fn resume_machine(state: &Path) -> String {
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| crate::host::Arch::HOST.machine().into())
+        .unwrap_or_else(|| Arch::HOST.machine().into())
 }
 
 /// Boot an instance in the background. `extra` adds install media for image builds.
@@ -313,6 +350,9 @@ fn launch(
     std::fs::write(d.join("machine"), &machine)?;
     crate::image::check_arch(&inst.image)?;
     crate::host::check_acceleration()?;
+    if incoming.is_none() {
+        fit_vars(inst)?;
+    }
     let fwd = format!("hostfwd=tcp:127.0.0.1:{}-:22", inst.ssh_port());
     let (mem, cpus) = inst.size();
     let mut args: Vec<String> = vec![
@@ -382,15 +422,14 @@ fn launch(
         }
     }
     let firmware = edk2()?;
-    let host_args =
-        crate::host::machine_args(crate::host::Arch::HOST, crate::host::MACOS, &machine);
+    let host_args = crate::host::machine_args(Arch::HOST, crate::host::MACOS, &machine);
     cmd.args(host_args)
         .args(&args)
         .arg("-drive")
         .arg(format!(
             "if=pflash,unit=0,format={},readonly=on,file={}",
-            firmware.format,
-            firmware.path.display()
+            firmware.code.format,
+            firmware.code.path.display()
         ))
         .arg("-drive")
         .arg(format!(

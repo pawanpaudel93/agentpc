@@ -16,6 +16,40 @@ use crate::{log, qemu};
 // Guest assets ship inside the binary: an installed agentpc has no repo next to it.
 const UBUNTU_USER_DATA: &str = include_str!("../guests/ubuntu/user-data");
 
+/// What an x86_64 Ubuntu guest has instead of what the ARM64 one does, in the first-boot setup
+/// (the cua-driver build and the checksums of its two programs) and in `prepare.sh`. The files
+/// themselves stay ARM64's, so a change for x86_64 doesn't make every ARM64 image out of date.
+const UBUNTU_X86_64: &[(&str, &str)] = &[
+    ("aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu"),
+    (
+        "b9d31159bc1358c7069173cea0e025e8b3b3febad50cfce8059548a943e87187",
+        "af20e087a4aa538de4165b40924882a1134f28f10aaa1e7106e45ce3ca73145d",
+    ),
+    (
+        "f9f9e0db8cb12ce631bb6b74deec0ece7823bb4e3ff31d48b493e9c4b590c2b9",
+        "ed8933760b3bb9e5554e2509bda0ffb9296eba19c5403cbe244a3dc2d5ea45d2",
+    ),
+];
+const UBUNTU_X86_64_PREPARE: &[(&str, &str)] = &[("[arch=arm64 ", "[arch=amd64 ")];
+
+/// `text` with each pair's first string replaced by its second, on x86_64.
+fn for_arch(arch: Arch, text: &str, x86_64: &[(&str, &str)]) -> String {
+    match arch {
+        Arch::Arm64 => text.into(),
+        Arch::X86_64 => x86_64
+            .iter()
+            .fold(text.into(), |t: String, (from, to)| t.replace(from, to)),
+    }
+}
+
+fn ubuntu_user_data(arch: Arch) -> String {
+    for_arch(arch, UBUNTU_USER_DATA, UBUNTU_X86_64)
+}
+
+fn ubuntu_prepare(arch: Arch) -> String {
+    for_arch(arch, UBUNTU_PREPARE, UBUNTU_X86_64_PREPARE)
+}
+
 /// A Windows ARM64 ISO with the checksum and size dockur/windows-arm records for it. The
 /// checksum is what makes a third-party mirror safe to use: a tampered file is rejected.
 pub(crate) struct WinIso {
@@ -768,13 +802,17 @@ fn prepare_scripts(inst: &Instance) -> Result<()> {
         run_guest_script(inst, script, "x86apps")?;
     }
     log!("applying agent defaults to {}", inst.os);
-    let script = match inst.os {
-        Os::Ubuntu => UBUNTU_PREPARE,
-        Os::Arch => ARCH_PREPARE,
-        Os::Windows => WIN_PREPARE,
-        Os::Macos => MACOS_PREPARE,
-    };
-    run_guest_script(inst, script, "prepare")
+    run_guest_script(inst, &prepare_script(inst.os), "prepare")
+}
+
+/// `guests/<os>/prepare.*`, for this computer's processor type.
+fn prepare_script(os: Os) -> String {
+    match os {
+        Os::Ubuntu => ubuntu_prepare(Arch::HOST),
+        Os::Arch => ARCH_PREPARE.into(),
+        Os::Windows => WIN_PREPARE.into(),
+        Os::Macos => MACOS_PREPARE.into(),
+    }
 }
 
 /// Upload `script` and run it as root (Linux, macOS) or as the agent user (Windows).
@@ -868,12 +906,7 @@ pub fn guest_scripts_id(image: &Image) -> String {
             h.update(body);
         }
     }
-    h.update(match image.os {
-        Os::Ubuntu => UBUNTU_PREPARE,
-        Os::Arch => ARCH_PREPARE,
-        Os::Windows => WIN_PREPARE,
-        Os::Macos => MACOS_PREPARE,
-    });
+    h.update(prepare_script(image.os));
     h.finalize()[..8]
         .iter()
         .map(|b| format!("{b:02x}"))
@@ -888,7 +921,7 @@ pub fn base_setup_id(image: &Image) -> String {
     let mut h = Sha256::new();
     h.update(CUA_DRIVER_VERSION);
     match image.os {
-        Os::Ubuntu => h.update(UBUNTU_USER_DATA),
+        Os::Ubuntu => h.update(ubuntu_user_data(Arch::HOST)),
         Os::Arch => h.update(ARCH_BUILD),
         Os::Macos => h.update(crate::macos::SETUP),
         Os::Windows => {
@@ -961,16 +994,40 @@ pub fn require_host_arch(image: &Image, arch: &str) -> Result<()> {
     }
 }
 
-/// Fail where `image` can't be built: the setup disks of Ubuntu and Windows are made with
-/// macOS's tools, and every build installs an ARM64 system.
-pub(crate) fn check_buildable(image: &Image) -> Result<()> {
-    if Arch::HOST != Arch::Arm64 {
-        bail!("agentpc can't build {} images yet", Arch::HOST.name());
-    }
-    if !crate::host::MACOS && image.os != Os::Arch {
-        bail!("agentpc can't build {} images on Linux yet", image.os);
+/// Fail for an image that makes no sense on processors of type `arch`: x86apps ones translate x86
+/// programs for ARM64.
+pub(crate) fn check_variant(image: &Image, arch: Arch) -> Result<()> {
+    if arch == Arch::X86_64 && image.x86_apps() {
+        bail!(
+            "x86apps images are for ARM64 computers; this one runs x86 programs in a plain {} VM",
+            image.os
+        );
     }
     Ok(())
+}
+
+/// Fail where `image` can't be built: Windows' setup disk is made with macOS's tools, and the Arch
+/// build installs Arch Linux ARM.
+pub(crate) fn check_buildable(image: &Image) -> Result<()> {
+    check_variant(image, Arch::HOST)?;
+    if !can_build(image.os) {
+        bail!(
+            "agentpc can't build {} images on {} {} yet",
+            image.os,
+            Arch::HOST.name(),
+            if crate::host::MACOS { "macOS" } else { "Linux" }
+        );
+    }
+    Ok(())
+}
+
+/// Whether this computer can make images of `os`.
+pub(crate) fn can_build(os: Os) -> bool {
+    match os {
+        Os::Ubuntu => true,
+        Os::Arch => Arch::HOST == Arch::Arm64,
+        Os::Windows | Os::Macos => crate::host::MACOS,
+    }
 }
 
 pub fn read_info(image: &Image) -> Option<ImageInfo> {
@@ -1339,11 +1396,6 @@ pub(crate) fn public_key() -> PathBuf {
     ssh_key().with_extension("pub")
 }
 
-fn create_vars(inst: &Instance) -> Result<()> {
-    std::fs::File::create(inst.vars())?.set_len(64 << 20)?;
-    Ok(())
-}
-
 /// A Windows ISO already on this Mac for `version`: `--iso`, `$WIN_ISO`, an earlier download,
 /// or a Home/Pro ISO of that release in `~/Downloads`. An explicitly named path is returned
 /// even if it doesn't exist.
@@ -1522,7 +1574,7 @@ fn build_windows(inst: &Instance, iso: &Path) -> Result<()> {
             "64G",
         ],
     )?;
-    create_vars(inst)?;
+    qemu::create_vars(inst)?;
     let extra = vec![
         "-drive".to_string(),
         format!("file={},id=setup,format=raw,if=none", setup.display()),
@@ -1735,9 +1787,69 @@ fn copy_files(src: &Path, dst: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Write `img`, a small FAT disk named `label` holding `files`: a setup disk made without the
+/// operating system's own tools.
+fn fat_disk(img: &Path, label: &str, files: &[(&str, &str)]) -> Result<()> {
+    use std::io::Write;
+    let mut name = [b' '; 11];
+    name[..label.len()].copy_from_slice(label.as_bytes());
+    let mut file = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(img)?;
+    file.set_len(1 << 20)?;
+    fatfs::format_volume(
+        &mut file,
+        fatfs::FormatVolumeOptions::new().volume_label(name),
+    )?;
+    let fs = fatfs::FileSystem::new(file, fatfs::FsOptions::new())?;
+    for (name, body) in files {
+        let mut f = fs.root_dir().create_file(name)?;
+        f.write_all(body.as_bytes())?;
+        f.flush()?;
+    }
+    fs.unmount()?;
+    Ok(())
+}
+
+/// Write the disk cloud-init reads Ubuntu's first-boot setup from. It looks for the name `cidata`
+/// on an ISO or a FAT disk.
+fn ubuntu_seed(inst: &Instance, user_data: &str) -> Result<PathBuf> {
+    let meta_data = "instance-id: ubuntu-agent\nlocal-hostname: ubuntu-agent\n";
+    if !crate::host::MACOS {
+        let img = inst.dir.join("seed.img");
+        let files = [("user-data", user_data), ("meta-data", meta_data)];
+        fat_disk(&img, "CIDATA", &files).context("write the first-boot setup disk")?;
+        return Ok(img);
+    }
+    let seed = inst.dir.join("seed");
+    std::fs::create_dir_all(&seed)?;
+    std::fs::write(seed.join("user-data"), user_data)?;
+    std::fs::write(seed.join("meta-data"), meta_data)?;
+    let iso = inst.dir.join("seed.iso");
+    run(
+        "hdiutil",
+        &[
+            "makehybrid",
+            "-quiet",
+            "-iso",
+            "-joliet",
+            "-default-volume-name",
+            "cidata",
+            "-o",
+            &iso.to_string_lossy(),
+            &seed.to_string_lossy(),
+        ],
+    )?;
+    Ok(iso)
+}
+
 fn build_ubuntu(inst: &Instance) -> Result<()> {
     let version = inst.image.release();
-    let file = format!("ubuntu-{version}-server-cloudimg-arm64.img");
+    let arch = Arch::HOST.dpkg();
+    let file = format!("ubuntu-{version}-server-cloudimg-{arch}.img");
     let base = cache_dir().join(&file);
     if !base.is_file() {
         log!("downloading the Ubuntu {version} cloud image");
@@ -1761,7 +1873,7 @@ fn build_ubuntu(inst: &Instance) -> Result<()> {
         .is_err()
         {
             bail!(
-                "no Ubuntu {version} cloud image for arm64; releases are listed at \
+                "no Ubuntu {version} cloud image for {arch}; releases are listed at \
                  https://cloud-images.ubuntu.com/releases/"
             );
         }
@@ -1783,39 +1895,17 @@ fn build_ubuntu(inst: &Instance) -> Result<()> {
             "40G",
         ],
     )?;
-    create_vars(inst)?;
+    qemu::create_vars(inst)?;
 
-    let seed = inst.dir.join("seed");
-    std::fs::create_dir_all(&seed)?;
     let pubkey = std::fs::read_to_string(public_key()).context("read SSH public key")?;
-    std::fs::write(
-        seed.join("user-data"),
-        UBUNTU_USER_DATA.replace("__SSH_KEY__", &format!("\"{}\"", pubkey.trim())),
-    )?;
-    std::fs::write(
-        seed.join("meta-data"),
-        "instance-id: ubuntu-agent\nlocal-hostname: ubuntu-agent\n",
-    )?;
-    let iso = inst.dir.join("seed.iso");
-    run(
-        "hdiutil",
-        &[
-            "makehybrid",
-            "-quiet",
-            "-iso",
-            "-joliet",
-            "-default-volume-name",
-            "cidata",
-            "-o",
-            &iso.to_string_lossy(),
-            &seed.to_string_lossy(),
-        ],
-    )?;
+    let user_data =
+        ubuntu_user_data(Arch::HOST).replace("__SSH_KEY__", &format!("\"{}\"", pubkey.trim()));
+    let seed = ubuntu_seed(inst, &user_data)?;
     qemu::start(
         inst,
         &[
             "-drive".into(),
-            format!("file={},if=virtio,format=raw,readonly=on", iso.display()),
+            format!("file={},if=virtio,format=raw,readonly=on", seed.display()),
         ],
     )?;
     log!("provisioning Ubuntu (~3 min)");
@@ -1955,6 +2045,65 @@ mod tests {
             std::fs::set_permissions(p, perm).unwrap();
         }
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_ubuntu_setup_is_fitted_to_the_processor() {
+        use super::*;
+        // An ARM64 image keeps the fingerprint of the files as they are.
+        assert_eq!(ubuntu_user_data(Arch::Arm64), UBUNTU_USER_DATA);
+        assert_eq!(ubuntu_prepare(Arch::Arm64), UBUNTU_PREPARE);
+        for (text, pairs) in [
+            (UBUNTU_USER_DATA, UBUNTU_X86_64),
+            (UBUNTU_PREPARE, UBUNTU_X86_64_PREPARE),
+        ] {
+            let fitted = for_arch(Arch::X86_64, text, pairs);
+            for (from, to) in pairs {
+                assert!(text.contains(from), "nothing to replace: {from}");
+                assert!(fitted.contains(to) && !fitted.contains(from));
+            }
+        }
+    }
+
+    #[test]
+    fn x86apps_images_are_for_arm64_only() {
+        use super::*;
+        let image: Image = "ubuntu-x86apps".parse().unwrap();
+        assert!(check_variant(&image, Arch::Arm64).is_ok());
+        assert!(check_variant(&image, Arch::X86_64).is_err());
+        assert!(check_variant(&"ubuntu".parse().unwrap(), Arch::X86_64).is_ok());
+    }
+
+    #[test]
+    fn a_setup_disk_holds_its_files_under_its_name() {
+        let img = std::env::temp_dir().join(format!("agentpc-fat-{}", std::process::id()));
+        let long = "x".repeat(20_000);
+        super::fat_disk(&img, "CIDATA", &[("user-data", &long), ("meta-data", "a")]).unwrap();
+        let file = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .open(&img)
+            .unwrap();
+        let fs = fatfs::FileSystem::new(file, fatfs::FsOptions::new()).unwrap();
+        assert_eq!(fs.volume_label(), "CIDATA");
+        let mut names: Vec<String> = fs
+            .root_dir()
+            .iter()
+            .map(|e| e.unwrap())
+            .filter(|e| e.is_file())
+            .map(|e| e.file_name())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["meta-data", "user-data"]);
+        let mut read = String::new();
+        std::io::Read::read_to_string(
+            &mut fs.root_dir().open_file("user-data").unwrap(),
+            &mut read,
+        )
+        .unwrap();
+        assert_eq!(read, long);
+        drop(fs);
+        std::fs::remove_file(img).unwrap();
     }
 
     #[test]
