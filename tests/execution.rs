@@ -1146,6 +1146,18 @@ fn group_alive(pidfile: &std::path::Path) -> bool {
             .is_ok_and(|s| s.success())
     })
 }
+/// Whether anything of the group is left after it was told to end. A killed orphan counts as
+/// alive to `kill -0` until pid 1 reaps it, so it gets a moment (far less than its `sleep 30`).
+async fn group_survives(pidfile: &std::path::Path) -> bool {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while group_alive(pidfile) {
+        if std::time::Instant::now() > deadline {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    false
+}
 
 /// The guest-side stop, played locally: records why it was asked, kills the recorded group
 /// (after `delay`), and answers `answer`.
@@ -1274,7 +1286,7 @@ async fn a_cancelled_request_stops_its_started_run_once_and_keeps_partial_output
         res.structured_content.as_ref().unwrap()["request_cancelled"],
         true
     );
-    assert!(!group_alive(&pidfile));
+    assert!(!group_survives(&pidfile).await);
     drained(&sup).await;
 }
 
@@ -1327,7 +1339,7 @@ async fn dropping_the_waiting_handler_still_stops_the_run() {
     assert_eq!(cleanups.calls(), [StopCause::RequestCancelled]);
     assert_eq!(o.state, ExecutionState::Cancelled);
     assert_eq!(o.termination_confirmed, Some(true));
-    assert!(!group_alive(&pidfile));
+    assert!(!group_survives(&pidfile).await);
     drained(&sup).await;
 }
 
@@ -1678,7 +1690,7 @@ async fn shutdown_signals_and_drains_runs_within_its_deadline() {
         [StopCause::RequestCancelled, StopCause::RequestCancelled]
     );
     for p in &pidfiles {
-        assert!(!group_alive(p));
+        assert!(!group_survives(p).await);
     }
     // Closed: nothing new starts.
     let mut invoked = false;
@@ -1818,7 +1830,7 @@ async fn a_cancellation_after_a_lost_connection_still_stops_the_command() {
         )
         .await
         .unwrap();
-        let alive = group_alive(&pidfile);
+        let alive = group_survives(&pidfile).await;
         kill_group(&pidfile, "-KILL");
         assert_eq!(cleanups.calls(), [StopCause::RequestCancelled], "{n}");
         assert!(!alive, "{n}: the command was left running");
@@ -1918,7 +1930,7 @@ async fn a_cancellation_after_a_lost_connection_still_stops_the_command() {
     .await
     .unwrap();
     let took = started.elapsed();
-    let alive = group_alive(&pidfile);
+    let alive = group_survives(&pidfile).await;
     kill_group(&pidfile, "-KILL");
     assert!(took < Duration::from_secs(5), "{took:?}");
     assert_eq!(cleanups.calls(), [StopCause::RequestCancelled]);
@@ -2241,7 +2253,7 @@ mod rpc {
         .await;
         assert_eq!(*srv.returned.lock().unwrap(), ["Cancelled"]);
         assert_eq!(srv.cleanups.calls(), [StopCause::RequestCancelled]);
-        assert!(!group_alive(&srv.pidfile));
+        assert!(!group_survives(&srv.pidfile).await);
         drained(&srv.sup).await;
     }
 
@@ -2285,7 +2297,7 @@ mod rpc {
         assert_eq!(srv.cleanups.calls(), [StopCause::RequestCancelled]);
         let _ = tokio::time::timeout(Duration::from_secs(10), served).await;
         drained(&srv.sup).await;
-        assert!(!group_alive(&srv.pidfile));
+        assert!(!group_survives(&srv.pidfile).await);
     }
 
     /// Cancelling a background start's request mid-launch doesn't stop the launch or the job
