@@ -66,11 +66,19 @@ pub fn upload(inst: &Instance, host: &Path, guest: &str) -> Result<String> {
     if !host.exists() {
         bail!("{} does not exist", host.display());
     }
-    scp(
-        inst,
-        &host.to_string_lossy(),
-        &format!("agent@127.0.0.1:{guest}"),
-    )?;
+    if inst.os == Os::Macos && host.is_dir() {
+        let mut pack = local_tar();
+        pack.arg("-cf").arg("-").arg("-C").arg(host).arg(".");
+        let name = last_component(&host.to_string_lossy()).to_string();
+        let unpack = guest_command(inst, &crate::guest::unpack_folder(guest, &name));
+        pipe(pack, unpack)?;
+    } else {
+        scp(
+            inst,
+            &host.to_string_lossy(),
+            &format!("agent@127.0.0.1:{guest}"),
+        )?;
+    }
     Ok(format!(
         "copied {} to {}:{guest}",
         host.display(),
@@ -80,16 +88,106 @@ pub fn upload(inst: &Instance, host: &Path, guest: &str) -> Result<String> {
 
 /// Copy a file or directory out of the VM.
 pub fn download(inst: &Instance, guest: &str, host: &Path) -> Result<String> {
-    scp(
-        inst,
-        &format!("agent@127.0.0.1:{guest}"),
-        &host.to_string_lossy(),
-    )?;
+    if inst.os == Os::Macos && ssh(inst, &crate::guest::is_folder(guest))?.status.success() {
+        let dest = folder_target(host, last_component(guest));
+        if !dest.is_dir() {
+            std::fs::create_dir(&dest).with_context(|| format!("create {}", dest.display()))?;
+        }
+        let mut unpack = local_tar();
+        unpack.arg("-xf").arg("-").arg("-C").arg(&dest);
+        pipe(
+            guest_command(inst, &crate::guest::pack_folder(guest)),
+            unpack,
+        )?;
+    } else {
+        scp(
+            inst,
+            &format!("agent@127.0.0.1:{guest}"),
+            &host.to_string_lossy(),
+        )?;
+    }
     Ok(format!(
         "copied {}:{guest} to {}",
         inst.name,
         host.display()
     ))
+}
+
+// Folders to and from a macOS guest go through tar. `scp -r` follows symbolic links, and an app
+// whose frameworks have copies in place of their links no longer matches its signature.
+
+/// The Mac's own tar, whatever else is on PATH, without extended attributes: scp never copied
+/// them, and a quarantine mark would come along.
+fn local_tar() -> Command {
+    let mut c = Command::new("/usr/bin/tar");
+    c.env("COPYFILE_DISABLE", "1").env("LC_ALL", "en_US.UTF-8");
+    c
+}
+
+fn guest_command(inst: &Instance, script: &str) -> Command {
+    let mut c = Command::new("ssh");
+    c.args(ssh_args(inst, script));
+    c
+}
+
+/// The name a folder is copied under into an existing one, as scp takes it: "" for `.`, `..`
+/// and `/`, whose contents go straight in.
+fn last_component(path: &str) -> &str {
+    let name = path.trim_end_matches('/').rsplit('/').next().unwrap_or("");
+    if matches!(name, "." | ".." | "~") {
+        return "";
+    }
+    name
+}
+
+/// Where a folder called `name` goes when it is copied to `to`: into it if it is a folder, else
+/// `to` is its new name.
+fn folder_target(to: &Path, name: &str) -> PathBuf {
+    if to.is_dir() && !name.is_empty() {
+        to.join(name)
+    } else {
+        to.to_path_buf()
+    }
+}
+
+/// Run `from | to` and wait for both.
+fn pipe(mut from: Command, mut to: Command) -> Result<()> {
+    use std::process::Stdio;
+    let mut from = from
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("start the copy")?;
+    let out = from.stdout.take().context("the copy has no output")?;
+    let sender = std::thread::spawn({
+        let mut err = from.stderr.take().context("the copy has no errors")?;
+        move || {
+            let mut s = Vec::new();
+            let _ = std::io::Read::read_to_end(&mut err, &mut s);
+            s
+        }
+    });
+    let received = to
+        .stdin(out)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output();
+    // `to` holds the pipe's other end no more, so `from` ends too.
+    drop(to);
+    let sent = from.wait().context("wait for the copy")?;
+    let sender = sender.join().unwrap_or_default();
+    let received = received.context("start the copy")?;
+    if !sent.success() || !received.status.success() {
+        // The receiver's reason first: the sender only sees its pipe close.
+        let why: Vec<String> = [&received.stderr, &sender]
+            .iter()
+            .map(|e| String::from_utf8_lossy(e).trim().to_string())
+            .filter(|e| !e.is_empty())
+            .collect();
+        bail!("copy failed: {}", why.join("; "));
+    }
+    Ok(())
 }
 
 fn scp(inst: &Instance, from: &str, to: &str) -> Result<()> {
@@ -111,8 +209,8 @@ fn scp(inst: &Instance, from: &str, to: &str) -> Result<()> {
 }
 
 /// Make a server inside the VM reachable from this Mac. A detached SSH local tunnel
-/// (`ssh -N -L`) reaches servers bound to the guest's own 127.0.0.1 (the Vite/Next default),
-/// which QEMU's hostfwd cannot. The tunnel lives until the VM stops or it is removed
+/// (`ssh -N -L`) reaches servers bound to the guest's own 127.0.0.1 (or, on macOS, ::1: see
+/// `tunnel_host`), which QEMU's hostfwd cannot. The tunnel lives until the VM stops or it is removed
 /// (`remove_forward`/`stop_forwards`); its pid is recorded under
 /// `<instance>/forwards/<host_port>.pid`. With no `host_port`, a free one is picked.
 /// UDP can't go through an SSH tunnel, so a UDP forward is a QEMU hostfwd instead
@@ -179,7 +277,10 @@ pub fn forward(
         "-o",
         "ExitOnForwardFailure=yes",
         "-L",
-        &format!("127.0.0.1:{host_port}:127.0.0.1:{guest_port}"),
+        &format!(
+            "127.0.0.1:{host_port}:{}:{guest_port}",
+            tunnel_host(inst.os)
+        ),
         "agent@127.0.0.1",
     ])
     .stdin(std::process::Stdio::null())
@@ -220,6 +321,15 @@ pub fn forward(
         let _ = child.wait();
     });
     Ok(forward_url(inst, host_port, guest_port))
+}
+
+/// What a tunnel connects to in the guest. On macOS a server on `localhost` (Vite's and Node's
+/// default) listens on ::1 alone, which comes first there; sshd tries each address of the name.
+fn tunnel_host(os: Os) -> &'static str {
+    match os {
+        Os::Macos => "localhost",
+        Os::Windows | Os::Ubuntu | Os::Arch => "127.0.0.1",
+    }
 }
 
 fn forward_url(inst: &Instance, host_port: u16, guest_port: u16) -> String {
@@ -679,6 +789,7 @@ fn precheck(os: Os, name: Option<&str>, memory: Option<u32>, cpus: Option<u32>) 
         if memory.unwrap_or(default.0) < min_mem || cpus.unwrap_or(default.1) < min_cpus {
             bail!("a macOS VM needs at least {min_mem} GB of memory and {min_cpus} CPUs");
         }
+        crate::vz::require_clones()?;
     }
     check_memory(memory.unwrap_or(default.0))?;
     ensure_free_space(4, "create a VM")
@@ -1331,7 +1442,8 @@ fn flush_step(running: bool, flush: impl FnOnce() -> Result<()>) -> Flush {
 
 fn flush_command(os: Os) -> String {
     match os {
-        Os::Ubuntu | Os::Arch | Os::Macos => crate::guest::LINUX_FLUSH.to_string(),
+        Os::Ubuntu | Os::Arch => crate::guest::LINUX_FLUSH.to_string(),
+        Os::Macos => crate::guest::MACOS_FLUSH.to_string(),
         Os::Windows => windows_command(crate::guest::WINDOWS_FLUSH),
     }
 }
@@ -2008,6 +2120,58 @@ unsafe extern "C" {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn folders_are_copied_under_the_name_scp_would_use() {
+        for (path, name) in [
+            ("/Applications/Foo.app", "Foo.app"),
+            ("Foo.app/", "Foo.app"),
+            ("~/My Apps/Foo.app", "Foo.app"),
+            (".", ""),
+            ("a/..", ""),
+            ("~", ""),
+            ("/", ""),
+        ] {
+            assert_eq!(last_component(path), name, "{path}");
+        }
+        let here = std::env::temp_dir();
+        assert_eq!(folder_target(&here, "x"), here.join("x"));
+        assert_eq!(folder_target(&here, ""), here);
+        let new = here.join("agentpc-no-such-folder");
+        assert_eq!(folder_target(&new, "x"), new);
+    }
+
+    #[test]
+    fn a_failed_copy_says_why_and_never_hangs() {
+        let sh = |s: &str| {
+            let mut c = Command::new("sh");
+            c.args(["-c", s]);
+            c
+        };
+        pipe(sh("echo hi"), sh("grep -q hi")).unwrap();
+        // The receiver gives up at once, with far more to come than a pipe holds.
+        let e = pipe(
+            sh("head -c 10000000 /dev/zero"),
+            sh("echo no room >&2; exit 1"),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(e.starts_with("copy failed: no room"), "{e}");
+        let e = pipe(sh("echo unreadable >&2; exit 1"), sh("cat"))
+            .unwrap_err()
+            .to_string();
+        assert_eq!(e, "copy failed: unreadable");
+    }
+
+    #[test]
+    fn a_macos_guest_gets_its_own_flush_and_tunnel_host() {
+        assert_eq!(flush_command(Os::Macos), crate::guest::MACOS_FLUSH);
+        assert_eq!(flush_command(Os::Ubuntu), "sync");
+        assert_eq!(tunnel_host(Os::Macos), "localhost");
+        for os in [Os::Ubuntu, Os::Arch, Os::Windows] {
+            assert_eq!(tunnel_host(os), "127.0.0.1");
+        }
+    }
 
     #[test]
     fn a_macos_vm_smaller_than_apple_allows_is_refused_up_front() {
