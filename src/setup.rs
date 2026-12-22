@@ -452,15 +452,14 @@ pub fn doctor() -> Result<bool> {
         "",
     );
 
-    if MACOS {
-        println!("windows image build:");
-        // Not required: image build downloads Microsoft's ISO when none is found.
-        match find_windows_iso(Os::Windows.default_version(), None).filter(|p| p.is_file()) {
-            Some(p) => println!("  ok   Windows ISO: {}", p.display()),
-            None => println!(
-                "  ok   Windows ISO: none yet; image build downloads it from Microsoft (7.3 GB)"
-            ),
-        }
+    println!("windows image build:");
+    // Not required: image build downloads Microsoft's ISO when none is found.
+    match find_windows_iso(Os::Windows.default_version(), None).filter(|p| p.is_file()) {
+        Some(p) => println!("  ok   Windows ISO: {}", p.display()),
+        None => println!(
+            "  ok   Windows ISO: none yet; image build downloads it from Microsoft ({:.1} GB)",
+            crate::image::windows_isos(Arch::HOST)[0].size as f64 / 1e9
+        ),
     }
 
     // No image yet is the normal fresh-install state, not a failure: report it as info

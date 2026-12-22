@@ -1081,10 +1081,11 @@ fn provision_image(image: &Image) -> Result<()> {
         }
         Os::Windows if crate::image::windows_iso_entry(&image.version).is_none() => bail!(
             "no {image} image, and no known download for windows-{}; build one from your own \
-             ARM64 ISO ({} image build {image} --iso <path>) or use one of: {}",
+             {} ISO ({} image build {image} --iso <path>) or use one of: {}",
             image.version,
+            crate::image::windows_arch(Arch::HOST),
             crate::setup::cmd_name(),
-            crate::image::WINDOWS_ISOS
+            crate::image::windows_isos(Arch::HOST)
                 .iter()
                 .map(|w| format!("windows-{}", w.version))
                 .collect::<Vec<_>>()

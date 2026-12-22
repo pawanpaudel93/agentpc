@@ -422,7 +422,12 @@ fn launch(
         }
     }
     let firmware = edk2()?;
-    let host_args = crate::host::machine_args(Arch::HOST, crate::host::MACOS, &machine);
+    let host_args = crate::host::machine_args(
+        Arch::HOST,
+        crate::host::MACOS,
+        &machine,
+        inst.os == Os::Windows,
+    );
     cmd.args(host_args)
         .args(&args)
         .arg("-drive")
