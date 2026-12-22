@@ -43,6 +43,14 @@ impl Arch {
         }
     }
 
+    /// Debian's and Ubuntu's name for it.
+    pub fn dpkg(self) -> &'static str {
+        match self {
+            Arch::Arm64 => "arm64",
+            Arch::X86_64 => "amd64",
+        }
+    }
+
     /// QEMU's name for it, also in firmware descriptors.
     fn qemu_name(self) -> &'static str {
         match self {
@@ -129,12 +137,43 @@ fn check_kvm(device: &Path) -> Result<()> {
     }
 }
 
-/// UEFI firmware code, as a QEMU flash drive.
+/// An image of a QEMU flash drive.
 #[derive(Debug, PartialEq, Eq)]
-pub struct Firmware {
+pub struct Flash {
     pub path: PathBuf,
     /// `raw` or `qcow2`.
     pub format: String,
+}
+
+impl Flash {
+    fn raw(path: PathBuf) -> Self {
+        Self {
+            path,
+            format: "raw".into(),
+        }
+    }
+
+    /// The size of the drive, which for qcow2 isn't the file's.
+    pub fn size(&self) -> Result<u64> {
+        use std::io::Read;
+        if self.format == "raw" {
+            return Ok(std::fs::metadata(&self.path)?.len());
+        }
+        // The qcow2 header: magic, version, backing file (offset, size), cluster bits, size.
+        let mut header = [0; 32];
+        std::fs::File::open(&self.path)?.read_exact(&mut header)?;
+        if &header[..4] != b"QFI\xfb" {
+            bail!("{} is not a qcow2 file", self.path.display());
+        }
+        Ok(u64::from_be_bytes(header[24..].try_into()?))
+    }
+}
+
+/// UEFI firmware: its code, and the empty variable store a new VM gets a copy of.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Firmware {
+    pub code: Flash,
+    pub vars: Flash,
 }
 
 /// The firmware for `arch`: the build QEMU ships next to its binary `qemu` (Homebrew, or QEMU
@@ -143,11 +182,17 @@ pub fn firmware(arch: Arch, qemu: &Path) -> Option<Firmware> {
     let resolved = std::fs::canonicalize(qemu).unwrap_or_else(|_| qemu.to_path_buf());
     for bin in [qemu, &resolved] {
         if let Some(prefix) = bin.parent().and_then(Path::parent) {
-            let path = prefix.join(format!("share/qemu/edk2-{}-code.fd", arch.qemu_name()));
-            if path.is_file() {
+            let share = prefix.join("share/qemu");
+            let code = share.join(format!("edk2-{}-code.fd", arch.qemu_name()));
+            // QEMU has one variable store per processor family, named after its 32-bit member.
+            let vars = share.join(match arch {
+                Arch::Arm64 => "edk2-arm-vars.fd",
+                Arch::X86_64 => "edk2-i386-vars.fd",
+            });
+            if code.is_file() {
                 return Some(Firmware {
-                    path,
-                    format: "raw".into(),
+                    code: Flash::raw(code),
+                    vars: Flash::raw(vars),
                 });
             }
         }
@@ -212,17 +257,21 @@ fn usable_firmware(arch: Arch, d: &Value) -> Option<Firmware> {
         .any(|f| has(&d["features"], f));
     let map = &d["mapping"];
     // Without variables of its own (`stateless`, or no template) a build can't use a VM's.
-    let split = map["device"] == "flash"
-        && matches!(map["mode"].as_str(), None | Some("split"))
-        && map["nvram-template"].is_object();
+    let split = map["device"] == "flash" && matches!(map["mode"].as_str(), None | Some("split"));
     if !ours || unfit || !split {
         return None;
     }
-    let format = map["executable"]["format"].as_str()?;
-    let path = PathBuf::from(map["executable"]["filename"].as_str()?);
-    (matches!(format, "raw" | "qcow2") && path.is_file()).then(|| Firmware {
-        path,
-        format: format.into(),
+    let flash = |file: &Value| {
+        let format = file["format"].as_str()?;
+        let path = PathBuf::from(file["filename"].as_str()?);
+        (matches!(format, "raw" | "qcow2") && path.is_file()).then(|| Flash {
+            path,
+            format: format.into(),
+        })
+    };
+    Some(Firmware {
+        code: flash(&map["executable"])?,
+        vars: flash(&map["nvram-template"])?,
     })
 }
 
@@ -292,6 +341,25 @@ mod tests {
     }
 
     #[test]
+    fn a_flash_drives_size_is_the_guests() {
+        let path = std::env::temp_dir().join(format!("agentpc-flash-{}", std::process::id()));
+        let flash = |format: &str| Flash {
+            path: path.clone(),
+            format: format.into(),
+        };
+        let mut qcow2 = b"QFI\xfb".to_vec();
+        qcow2.resize(24, 0);
+        qcow2.extend(540_672u64.to_be_bytes());
+        qcow2.resize(4096, 0);
+        std::fs::write(&path, qcow2).unwrap();
+        assert_eq!(flash("qcow2").size().unwrap(), 540_672);
+        assert_eq!(flash("raw").size().unwrap(), 4096);
+        std::fs::write(&path, [0; 64]).unwrap();
+        assert!(flash("qcow2").size().is_err());
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn firmware_is_found_through_the_distribution_descriptors() {
         let root = std::env::temp_dir().join(format!("agentpc-firmware-{}", std::process::id()));
         let (etc, share) = (root.join("etc"), root.join("share"));
@@ -318,7 +386,7 @@ mod tests {
             code
         };
         let dirs = [etc.as_path(), share.as_path()];
-        let path = |arch| described_firmware(arch, &dirs).map(|f| f.path);
+        let path = |arch| described_firmware(arch, &dirs).map(|f| f.code.path);
 
         describe(
             &share,
@@ -350,8 +418,14 @@ mod tests {
         assert_eq!(
             described_firmware(Arch::Arm64, &dirs),
             Some(Firmware {
-                path: plain,
-                format: "qcow2".into()
+                code: Flash {
+                    path: plain.clone(),
+                    format: "qcow2".into()
+                },
+                vars: Flash {
+                    path: plain,
+                    format: "qcow2".into()
+                },
             })
         );
         assert_eq!(path(Arch::X86_64), None);

@@ -29,8 +29,34 @@ use serde_json::json;
 use crate::execution::{self, Cancel, Captured, Mode, Probe, RecoveryAction, Reply, drain_ends};
 #[cfg(test)]
 use crate::execution::{CAPTURE_KEEP, clip};
+use crate::host::Arch;
 use crate::instance::{Image, Instance, Os};
 use crate::{jobs, ops, qemu, readiness};
+
+/// What `INSTRUCTIONS` says about programs for other processors, from its first words to its last.
+/// It holds on ARM64 only.
+const ARM64_GUESTS: (&str, &str) = (
+    "All guests are ARM64.",
+    "hardware (fast; needs macOS 15+) or emulated.\n",
+);
+const X86_64_GUESTS: &str = "\
+Guests are x86_64, like this computer, so x86_64 programs and containers run directly at full
+speed: ignore the x86apps version, which is for ARM64 computers. i386 programs on Ubuntu need
+sudo dpkg --add-architecture i386 && sudo apt update, then their libraries (libc6:i386).
+";
+
+/// `INSTRUCTIONS`, for a computer of type `arch`.
+fn instructions(arch: Arch) -> String {
+    let (first, last) = ARM64_GUESTS;
+    match (INSTRUCTIONS.find(first), INSTRUCTIONS.find(last)) {
+        (Some(start), Some(end)) if arch == Arch::X86_64 => format!(
+            "{}{X86_64_GUESTS}{}",
+            &INSTRUCTIONS[..start],
+            &INSTRUCTIONS[end + last.len()..]
+        ),
+        _ => INSTRUCTIONS.into(),
+    }
+}
 
 const INSTRUCTIONS: &str = "\
 Controls instant, resettable Windows, macOS, Ubuntu and Arch Linux ARM desktop VMs on this Mac. Treat
@@ -1529,7 +1555,7 @@ impl ServerHandler for Gateway {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("agentpc", env!("CARGO_PKG_VERSION")))
-            .with_instructions(INSTRUCTIONS)
+            .with_instructions(instructions(Arch::HOST))
     }
 }
 
@@ -2834,6 +2860,18 @@ fn reply(r: Result<Vec<ContentBlock>>) -> CallToolResult {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn instructions_describe_guests_of_this_computers_processor() {
+        use crate::host::Arch;
+        assert_eq!(super::instructions(Arch::Arm64), super::INSTRUCTIONS);
+        let x86 = super::instructions(Arch::X86_64);
+        assert!(x86.contains("Guests are x86_64"));
+        for arm in ["All guests are ARM64", "FEX", "Prism"] {
+            assert!(!x86.contains(arm), "{arm}");
+        }
+        assert!(x86.contains("An Arch Linux ARM guest"), "cut too much");
+    }
+
     #[test]
     fn create_plans_come_from_os_version_or_a_checkpoint() {
         use super::{CreatePlan, OsArg, create_plan};

@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 
+use crate::host::Arch;
 use crate::instance::{Image, Instance, Os, ssh_key};
 use crate::{log, qemu, viewer};
 
@@ -1109,6 +1110,7 @@ pub(crate) fn fetch_image_locked(image: &Image) -> Result<()> {
     if image.exists() {
         return Ok(());
     }
+    crate::image::check_variant(image, Arch::HOST)?;
     log!("no {image} image yet; downloading it");
     if let Err(e) = crate::registry::pull_locked(image) {
         // A dated build exists only in the registry; building here would make today's.
