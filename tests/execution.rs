@@ -467,9 +467,7 @@ async fn unconfirmed_cancel_is_bounded_even_with_pipes_held_open() {
     let elapsed = started.elapsed();
     // The orphaned sleeps still hold the pipes; clean them up (their process group).
     let pgid = std::fs::read_to_string(&pidfile).unwrap();
-    let _ = std::process::Command::new("kill")
-        .args(["-9", &format!("-{}", pgid.trim())])
-        .status();
+    let _ = bash_kill("-9", pgid.trim()).status();
     assert!(
         elapsed < FAST.session_grace + FAST.drain_grace + Duration::from_secs(3),
         "{elapsed:?}"
@@ -506,9 +504,7 @@ async fn a_cancel_that_hangs_is_cut_off_at_its_deadline() {
     .await
     .unwrap();
     let pgid = std::fs::read_to_string(&pidfile).unwrap();
-    let _ = std::process::Command::new("kill")
-        .args(["-9", &format!("-{}", pgid.trim())])
-        .status();
+    let _ = bash_kill("-9", pgid.trim()).status();
     assert!(
         matches!(f.cancel, Some(Cancel::Unconfirmed(_))),
         "{:?}",
@@ -1129,18 +1125,22 @@ fn group(pidfile: &std::path::Path) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+/// bash's own `kill`: procps 4.0.4's takes `-TERM -<group>` for a signal to every process.
+fn bash_kill(sig: &str, group: &str) -> std::process::Command {
+    let mut c = std::process::Command::new("bash");
+    c.args(["-c", r#"kill "$1" -- "-$2""#, "kill", sig, group]);
+    c
+}
+
 fn kill_group(pidfile: &std::path::Path, sig: &str) {
     if let Some(g) = group(pidfile) {
-        let _ = std::process::Command::new("kill")
-            .args([sig, &format!("-{g}")])
-            .status();
+        let _ = bash_kill(sig, &g).status();
     }
 }
 
 fn group_alive(pidfile: &std::path::Path) -> bool {
     group(pidfile).is_some_and(|g| {
-        std::process::Command::new("kill")
-            .args(["-0", &format!("-{g}")])
+        bash_kill("-0", &g)
             .stderr(std::process::Stdio::null())
             .status()
             .is_ok_and(|s| s.success())
