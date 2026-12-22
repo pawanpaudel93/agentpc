@@ -71,11 +71,41 @@ pub mod key {
     pub const COMMAND: u32 = 0xffe9;
 }
 
+/// How long the server may take to answer.
+const LIMIT: Duration = Duration::from_secs(10);
+
+/// Keep a silent client on the server on `port` from now on, starting with the connection
+/// `first`. On macOS 27.0 Apple's server crashes, and the VM with it, when a client comes after
+/// about a minute without any.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn hold(first: TcpStream, port: u16, password: String) {
+    std::thread::spawn(move || {
+        let mut client = Client::over(first, &password);
+        let mut told = false;
+        loop {
+            match client.and_then(Client::wait) {
+                Ok(()) => told = false,
+                Err(e) if !told => {
+                    crate::log!("no lasting connection to the VM's VNC server ({e:#}); retrying");
+                    told = true;
+                }
+                Err(_) => {}
+            }
+            std::thread::sleep(Duration::from_secs(1));
+            client = Client::connect(port, &password);
+        }
+    });
+}
+
 impl Client {
     pub fn connect(port: u16, password: &str) -> Result<Self> {
-        let limit = Duration::from_secs(10);
-        let stream = TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), limit)
+        let stream = TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), LIMIT)
             .context("connect to the VM's VNC server")?;
+        Self::over(stream, password)
+    }
+
+    fn over(stream: TcpStream, password: &str) -> Result<Self> {
+        let limit = LIMIT;
         stream.set_read_timeout(Some(limit))?;
         stream.set_write_timeout(Some(limit))?;
         let _ = stream.set_nodelay(true);
@@ -131,6 +161,15 @@ impl Client {
         let mut msg = vec![2, 0, 0, encodings.len() as u8];
         msg.extend(encodings.iter().flat_map(|e| e.to_be_bytes()));
         self.stream.write_all(&msg)?;
+        Ok(())
+    }
+
+    /// Stay connected, ask for nothing and drop what comes, until the server hangs up.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    fn wait(self) -> Result<()> {
+        self.stream.set_read_timeout(None)?;
+        // An error here is a hang-up too.
+        let _ = std::io::copy(&mut &self.stream, &mut std::io::sink());
         Ok(())
     }
 
@@ -342,6 +381,41 @@ mod tests {
         assert_eq!(Format::parse(&p).unwrap().rgb([0, 1, 2, 3]), [1, 2, 3]);
         p[0] = 16;
         assert!(Format::parse(&p).is_err());
+    }
+
+    /// The server's side of a login without a password, for a 1x1 display.
+    fn welcome(s: &mut TcpStream) {
+        s.write_all(b"RFB 003.008\n").unwrap();
+        s.read_exact(&mut [0; 12]).unwrap();
+        s.write_all(&[1, 1]).unwrap();
+        s.read_exact(&mut [0; 1]).unwrap();
+        s.write_all(&[0; 4]).unwrap();
+        s.read_exact(&mut [0; 1]).unwrap();
+        s.write_all(&[0, 1, 0, 1]).unwrap();
+        s.write_all(&[32, 24, 0, 1, 0, 255, 0, 255, 0, 255, 16, 8, 0, 0, 0, 0])
+            .unwrap();
+        s.write_all(&[0; 4]).unwrap();
+        s.read_exact(&mut [0; 20]).unwrap();
+    }
+
+    #[test]
+    fn holds_a_silent_connection_and_makes_it_again() {
+        let server = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = server.local_addr().unwrap().port();
+        let first = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        hold(first, port, "secret".into());
+        for _ in 0..2 {
+            let (mut s, _) = server.accept().unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            welcome(&mut s);
+            // A bell, which it ignores; then neither a word from it nor its end.
+            s.write_all(&[2]).unwrap();
+            s.set_read_timeout(Some(Duration::from_millis(300)))
+                .unwrap();
+            let e = s.read(&mut [0; 1]).expect_err("it says nothing");
+            assert_eq!(e.kind(), std::io::ErrorKind::WouldBlock);
+            // Dropped here: the next round is it coming back.
+        }
     }
 
     struct Kill(Child);

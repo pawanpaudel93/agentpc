@@ -531,12 +531,16 @@ fn bring_up(machine: &Arc<Machine>, state_file: Option<&Path>, boot: Boot) -> Re
     let (vnc_port, password) = (inst.vnc_port(), machine.password.clone());
     with_vm(move |vm| unsafe { start_vnc(vm, vnc_port, &password) })??;
     let deadline = Instant::now() + Duration::from_secs(10);
-    while std::net::TcpStream::connect(("127.0.0.1", vnc_port)).is_err() {
-        if Instant::now() > deadline {
-            bail!("the VM's VNC server did not open port {vnc_port}");
+    let connection = loop {
+        match std::net::TcpStream::connect(("127.0.0.1", vnc_port)) {
+            Ok(c) => break c,
+            Err(_) if Instant::now() > deadline => {
+                bail!("the VM's VNC server did not open port {vnc_port}")
+            }
+            Err(_) => std::thread::sleep(Duration::from_millis(50)),
         }
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    };
+    rfb::hold(connection, vnc_port, machine.password.clone());
     let browser = std::net::TcpListener::bind(("127.0.0.1", inst.ws_port()))
         .with_context(|| format!("open port {} for the browser viewer", inst.ws_port()))?;
     ws::serve(browser, vnc_port)?;
