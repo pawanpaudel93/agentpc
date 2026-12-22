@@ -32,6 +32,48 @@ const UBUNTU_X86_64: &[(&str, &str)] = &[
 ];
 const UBUNTU_X86_64_PREPARE: &[(&str, &str)] = &[("[arch=arm64 ", "[arch=amd64 ")];
 
+/// The same for the Arch build, which installs Arch Linux itself instead of Arch Linux ARM. Its
+/// root filesystem is a bare one, in a folder of the tarball: no kernel, no mirror chosen and no
+/// network set up.
+const ARCH_X86_64_BUILD: &[(&str, &str)] = &[
+    ("Arch Linux ARM", "Arch Linux"),
+    // Pierre Schmitz, who signs Arch's releases (archlinux.org/download).
+    (
+        "68B3537F39A313B3E574D06777193F152BDBE6A6",
+        "3E80CA1A8B89F69CBA57D98A76A5EF9054449A5C",
+    ),
+    (ARM64_ARCH_TARBALL, X86_64_ARCH_TARBALL),
+    (
+        "http://os.archlinuxarm.org/os/",
+        "https://geo.mirror.pkgbuild.com/iso/latest/",
+    ),
+    (
+        r#"bsdtar -xpf "$tarball" -C "$root""#,
+        r#"bsdtar -xpf "$tarball" -C "$root" --strip-components 1"#,
+    ),
+    (
+        "pacman-key --populate archlinuxarm\n",
+        r#"pacman-key --populate archlinux
+printf 'Server = https://%s.mirror.pkgbuild.com/$repo/os/$arch\n' geo fastly > /etc/pacman.d/mirrorlist
+printf '[Match]\nName=en*\n\n[Network]\nDHCP=yes\n' > /etc/systemd/network/20-wired.network
+# Without an id, the first boot stops to ask for settings.
+systemd-machine-id-setup
+"#,
+    ),
+    (
+        "--needed xorg-server ",
+        "--needed base linux mkinitcpio xorg-server ",
+    ),
+    ("/Image", "/vmlinuz-linux"),
+    ("ttyAMA0", "ttyS0"),
+    // arch-chroot holds the file while it runs.
+    (
+        r#"rm "$root/root/setup.sh""#,
+        r#"rm "$root/root/setup.sh"
+ln -sf /run/systemd/resolve/stub-resolv.conf "$root/etc/resolv.conf""#,
+    ),
+];
+
 /// `text` with each pair's first string replaced by its second, on x86_64.
 fn for_arch(arch: Arch, text: &str, x86_64: &[(&str, &str)]) -> String {
     match arch {
@@ -44,6 +86,12 @@ fn for_arch(arch: Arch, text: &str, x86_64: &[(&str, &str)]) -> String {
 
 fn ubuntu_user_data(arch: Arch) -> String {
     for_arch(arch, UBUNTU_USER_DATA, UBUNTU_X86_64)
+}
+
+fn arch_build(arch: Arch) -> String {
+    // Both install the same cua-driver.
+    let text = for_arch(arch, ARCH_BUILD, UBUNTU_X86_64);
+    for_arch(arch, &text, ARCH_X86_64_BUILD)
 }
 
 fn ubuntu_prepare(arch: Arch) -> String {
@@ -547,7 +595,15 @@ fn clone_image(inst: &Instance, image: &Image) -> Result<()> {
     crate::ops::set_writable(&inst.vars())
 }
 
-/// Build the Arch Linux ARM image: a helper VM of the default Ubuntu image gets a blank
+/// The Arch Linux that runs on processors of type `arch`.
+fn arch_linux(arch: Arch) -> &'static str {
+    match arch {
+        Arch::Arm64 => "Arch Linux ARM",
+        Arch::X86_64 => "Arch Linux",
+    }
+}
+
+/// Build the Arch image: a helper VM of the default Ubuntu image gets a blank
 /// second disk (/dev/vdb), `guests/arch/build.sh` installs Arch onto it, and that disk
 /// becomes the image. Then its snapshot is captured like any other image's.
 fn build_arch(image: &Image, name: &str) -> Result<()> {
@@ -586,11 +642,14 @@ fn build_arch(image: &Image, name: &str) -> Result<()> {
     )?;
     // The x86 part comes at the snapshot, from prepare_guest.
     let minutes = if image.x86_apps() { 10 } else { 6 };
-    log!("building Arch Linux ARM (~{minutes} min in all)");
+    log!(
+        "building {} (~{minutes} min in all)",
+        arch_linux(Arch::HOST)
+    );
     let took = wait_ready(inst, Duration::from_secs(Os::Ubuntu.boot_timeout()))?;
     log!("{} ready in {}s", inst.name, took.as_secs());
     let script = inst.dir.join("build.sh");
-    std::fs::write(&script, ARCH_BUILD)?;
+    std::fs::write(&script, arch_build(Arch::HOST))?;
     crate::ops::upload(inst, &script, "/tmp/agentpc-arch-build.sh")?;
     let cached = seed_alarm_cache(inst)?;
     let tarball = run_arch_build(inst)?;
@@ -621,7 +680,7 @@ fn build_arch(image: &Image, name: &str) -> Result<()> {
     image.remove_snapshot();
     // Blank vars: edk2 initializes them at first boot and finds systemd-boot on the disk.
     let vars_tmp = vars.with_extension("fd.tmp");
-    std::fs::File::create(&vars_tmp)?.set_len(64 << 20)?;
+    qemu::create_vars(&vars_tmp)?;
     promote_files(&tmp, &vars_tmp, &disk, &vars)?;
     std::fs::remove_dir_all(&inst.dir)?;
     // The image is in place and the helper VM gone; snapshot_locked guards its own VM.
@@ -631,11 +690,15 @@ fn build_arch(image: &Image, name: &str) -> Result<()> {
     let built = crate::instance::local_date();
     let info = ImageInfo {
         os: Os::Arch.to_string(),
-        version: "Arch Linux ARM".into(),
+        version: arch_linux(Arch::HOST).into(),
         version_id: crate::instance::ARCH_VERSION.into(),
-        arch: "arm64".into(),
+        arch: Arch::HOST.dpkg().into(),
         base: format!(
-            "Arch Linux ARM aarch64 tarball, {}",
+            "{} tarball, {}",
+            match Arch::HOST {
+                Arch::Arm64 => "Arch Linux ARM aarch64",
+                Arch::X86_64 => "Arch Linux x86_64 bootstrap",
+            },
             tarball.unwrap_or_else(|| built.clone())
         ),
         built,
@@ -647,14 +710,28 @@ fn build_arch(image: &Image, name: &str) -> Result<()> {
     snapshot_locked(image)
 }
 
-/// The Arch Linux ARM tarball and its signature. build.sh verifies and uses them when
-/// they are in `ALARM_GUEST_DIR` at its start, and leaves the ones it downloads there.
-const ALARM_FILES: [&str; 2] = [
-    "ArchLinuxARM-aarch64-latest.tar.gz",
-    "ArchLinuxARM-aarch64-latest.tar.gz.sig",
-];
+/// The root filesystems the Arch build starts from.
+const ARM64_ARCH_TARBALL: &str = "ArchLinuxARM-aarch64-latest.tar.gz";
+const X86_64_ARCH_TARBALL: &str = "archlinux-bootstrap-x86_64.tar.zst";
+
+/// The Arch tarball and its signature. build.sh verifies and uses them when they are in
+/// `ALARM_GUEST_DIR` at its start, and leaves the ones it downloads there.
+fn alarm_files() -> [String; 2] {
+    let tarball = alarm_tarball();
+    [tarball.into(), format!("{tarball}.sig")]
+}
+
+fn alarm_tarball() -> &'static str {
+    match Arch::HOST {
+        Arch::Arm64 => ARM64_ARCH_TARBALL,
+        Arch::X86_64 => X86_64_ARCH_TARBALL,
+    }
+}
+
 /// The tarball's Last-Modified date, which build.sh reports; optional, carried along if present.
-const ALARM_DATE: &str = "ArchLinuxARM-aarch64-latest.tar.gz.date";
+fn alarm_date() -> String {
+    format!("{}.date", alarm_tarball())
+}
 /// Where build.sh looks for (and leaves) the tarball in the helper VM.
 const ALARM_GUEST_DIR: &str = "/home/agent/agentpc-alarm";
 
@@ -666,7 +743,7 @@ fn alarm_cache_dir() -> PathBuf {
 /// Hand the cached tarball to the helper VM, if the host has one. Returns whether it did.
 fn seed_alarm_cache(inst: &Instance) -> Result<bool> {
     let dir = alarm_cache_dir();
-    if !ALARM_FILES.iter().all(|f| dir.join(f).is_file()) {
+    if !alarm_files().iter().all(|f| dir.join(f).is_file()) {
         return Ok(false);
     }
     let out = ssh(inst, &format!("mkdir -p {ALARM_GUEST_DIR}"))?;
@@ -677,16 +754,13 @@ fn seed_alarm_cache(inst: &Instance) -> Result<bool> {
             String::from_utf8_lossy(&out.stderr).trim()
         );
     }
-    log!("using the cached Arch Linux ARM tarball");
-    for f in ALARM_FILES {
-        crate::ops::upload(inst, &dir.join(f), &format!("{ALARM_GUEST_DIR}/{f}"))?;
+    log!("using the cached Arch tarball");
+    for f in alarm_files() {
+        crate::ops::upload(inst, &dir.join(&f), &format!("{ALARM_GUEST_DIR}/{f}"))?;
     }
-    if dir.join(ALARM_DATE).is_file() {
-        let _ = crate::ops::upload(
-            inst,
-            &dir.join(ALARM_DATE),
-            &format!("{ALARM_GUEST_DIR}/{ALARM_DATE}"),
-        );
+    let date = alarm_date();
+    if dir.join(&date).is_file() {
+        let _ = crate::ops::upload(inst, &dir.join(&date), &format!("{ALARM_GUEST_DIR}/{date}"));
     }
     Ok(true)
 }
@@ -700,26 +774,26 @@ fn keep_alarm_tarball(inst: &Instance) {
     let got = std::fs::create_dir_all(&dir)
         .map_err(anyhow::Error::from)
         .and_then(|()| {
-            for f in ALARM_FILES {
-                let part = part(f);
+            for f in alarm_files() {
+                let part = part(&f);
                 crate::ops::download(inst, &format!("{ALARM_GUEST_DIR}/{f}"), &part)?;
-                std::fs::rename(&part, dir.join(f))?;
+                std::fs::rename(&part, dir.join(&f))?;
             }
             // Only the date build.sh reports; without it a reused tarball says "cached".
-            let part = part(ALARM_DATE);
-            if crate::ops::download(inst, &format!("{ALARM_GUEST_DIR}/{ALARM_DATE}"), &part).is_ok()
-            {
-                let _ = std::fs::rename(&part, dir.join(ALARM_DATE));
+            let date = alarm_date();
+            let part = part(&date);
+            if crate::ops::download(inst, &format!("{ALARM_GUEST_DIR}/{date}"), &part).is_ok() {
+                let _ = std::fs::rename(&part, dir.join(&date));
             } else {
                 let _ = std::fs::remove_file(&part);
             }
             Ok(())
         });
     if let Err(e) = got {
-        for f in ALARM_FILES {
-            let _ = std::fs::remove_file(part(f));
+        for f in alarm_files() {
+            let _ = std::fs::remove_file(part(&f));
         }
-        log!("not caching the Arch Linux ARM tarball: {e:#}");
+        log!("not caching the Arch tarball: {e:#}");
     }
 }
 
@@ -750,7 +824,7 @@ fn run_arch_build(inst: &Instance) -> Result<Option<String>> {
         } else if let Some(t) = line.strip_prefix("alarm-tarball:") {
             tarball = Some(t.trim().to_string()).filter(|t| !t.is_empty());
             if let Some(t) = &tarball {
-                log!("Arch Linux ARM tarball: {t}");
+                log!("Arch tarball: {t}");
             }
         }
         if tail.len() == BUILD_TAIL {
@@ -761,7 +835,7 @@ fn run_arch_build(inst: &Instance) -> Result<Option<String>> {
     let st = child.wait()?;
     if !st.success() {
         bail!(
-            "building Arch Linux ARM failed ({st}); last output:\n{}",
+            "building Arch failed ({st}); last output:\n{}",
             Vec::from(tail).join("\n")
         );
     }
@@ -922,7 +996,7 @@ pub fn base_setup_id(image: &Image) -> String {
     h.update(CUA_DRIVER_VERSION);
     match image.os {
         Os::Ubuntu => h.update(ubuntu_user_data(Arch::HOST)),
-        Os::Arch => h.update(ARCH_BUILD),
+        Os::Arch => h.update(arch_build(Arch::HOST)),
         Os::Macos => h.update(crate::macos::SETUP),
         Os::Windows => {
             h.update(WIN_AUTOUNATTEND);
@@ -1006,8 +1080,7 @@ pub(crate) fn check_variant(image: &Image, arch: Arch) -> Result<()> {
     Ok(())
 }
 
-/// Fail where `image` can't be built: Windows' setup disk is made with macOS's tools, and the Arch
-/// build installs Arch Linux ARM.
+/// Fail where `image` can't be built: Windows' setup disk is made with macOS's tools.
 pub(crate) fn check_buildable(image: &Image) -> Result<()> {
     check_variant(image, Arch::HOST)?;
     if !can_build(image.os) {
@@ -1024,8 +1097,7 @@ pub(crate) fn check_buildable(image: &Image) -> Result<()> {
 /// Whether this computer can make images of `os`.
 pub(crate) fn can_build(os: Os) -> bool {
     match os {
-        Os::Ubuntu => true,
-        Os::Arch => Arch::HOST == Arch::Arm64,
+        Os::Ubuntu | Os::Arch => true,
         Os::Windows | Os::Macos => crate::host::MACOS,
     }
 }
@@ -1574,7 +1646,7 @@ fn build_windows(inst: &Instance, iso: &Path) -> Result<()> {
             "64G",
         ],
     )?;
-    qemu::create_vars(inst)?;
+    qemu::create_vars(&inst.vars())?;
     let extra = vec![
         "-drive".to_string(),
         format!("file={},id=setup,format=raw,if=none", setup.display()),
@@ -1895,7 +1967,7 @@ fn build_ubuntu(inst: &Instance) -> Result<()> {
             "40G",
         ],
     )?;
-    qemu::create_vars(inst)?;
+    qemu::create_vars(&inst.vars())?;
 
     let pubkey = std::fs::read_to_string(public_key()).context("read SSH public key")?;
     let user_data =
@@ -2048,19 +2120,23 @@ mod tests {
     }
 
     #[test]
-    fn the_ubuntu_setup_is_fitted_to_the_processor() {
+    fn the_linux_setups_are_fitted_to_the_processor() {
         use super::*;
         // An ARM64 image keeps the fingerprint of the files as they are.
         assert_eq!(ubuntu_user_data(Arch::Arm64), UBUNTU_USER_DATA);
         assert_eq!(ubuntu_prepare(Arch::Arm64), UBUNTU_PREPARE);
+        assert_eq!(arch_build(Arch::Arm64), ARCH_BUILD);
         for (text, pairs) in [
             (UBUNTU_USER_DATA, UBUNTU_X86_64),
             (UBUNTU_PREPARE, UBUNTU_X86_64_PREPARE),
+            (ARCH_BUILD, UBUNTU_X86_64),
+            (ARCH_BUILD, ARCH_X86_64_BUILD),
         ] {
             let fitted = for_arch(Arch::X86_64, text, pairs);
             for (from, to) in pairs {
                 assert!(text.contains(from), "nothing to replace: {from}");
-                assert!(fitted.contains(to) && !fitted.contains(from));
+                assert!(fitted.contains(to), "not put in: {to}");
+                assert!(to.contains(from) || !fitted.contains(from), "left: {from}");
             }
         }
     }

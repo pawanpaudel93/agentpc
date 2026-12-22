@@ -402,8 +402,9 @@ that act, it is marked destructive, and driver updates inside a VM stay blocked.
   VNC 47300+n; the shared browser viewer is on 8100.
 - `src/host.rs` holds what differs between macOS and Linux hosts, and between ARM64 and
   x86_64: the accelerator, UEFI firmware and QEMU machine. VMs run on the host's processor type.
-- `guests/ubuntu/` is written for ARM64; `UBUNTU_X86_64` in `image.rs` lists what an x86_64 guest
-  gets instead (bump cua-driver's checksums there too). x86_64 images have their own registry
+- `guests/ubuntu/` and `guests/arch/` are written for ARM64; `UBUNTU_X86_64` and
+  `ARCH_X86_64_BUILD` in `image.rs` list what an x86_64 guest gets instead (bump cua-driver's
+  checksums there too). x86_64 images have their own registry
   tags (`amd64-ubuntu-24.04`), so a push never replaces an ARM64 image.
 - Guest assets in `guests/` are embedded in the binary. A Windows build writes them to a
   FAT `setup.img`: `Autounattend.xml` drives Setup, `SetupComplete.cmd` runs after it, and

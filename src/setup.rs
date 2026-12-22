@@ -486,6 +486,7 @@ pub fn doctor() -> Result<bool> {
                 // Only ARM64 images are published.
                 Os::Ubuntu if Arch::HOST != Arch::Arm64 => format!("{cmd} image build ubuntu"),
                 Os::Ubuntu => format!("{cmd} image pull ubuntu (or {cmd} image build ubuntu)"),
+                Os::Arch if Arch::HOST != Arch::Arm64 => format!("{cmd} image build arch"),
                 Os::Arch => format!("{cmd} image pull arch (or {cmd} image build arch)"),
                 Os::Macos => format!("{cmd} image build macos"),
             };
