@@ -53,7 +53,8 @@ fn instructions(arch: Arch) -> String {
             "{}{X86_64_GUESTS}{}",
             &INSTRUCTIONS[..start],
             &INSTRUCTIONS[end + last.len()..]
-        ),
+        )
+        .replace("Arch Linux ARM", "Arch Linux"),
         _ => INSTRUCTIONS.into(),
     }
 }
@@ -2869,7 +2870,7 @@ mod tests {
         for arm in ["All guests are ARM64", "FEX", "Prism"] {
             assert!(!x86.contains(arm), "{arm}");
         }
-        assert!(x86.contains("An Arch Linux ARM guest"), "cut too much");
+        assert!(x86.contains("An Arch Linux guest"), "cut too much");
     }
 
     #[test]

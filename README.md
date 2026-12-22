@@ -103,9 +103,10 @@ agentpc builds on ARM64 and x86_64 Linux and starts VMs with KVM there, but isn'
   firmware and `qemu-img` from your distribution (`agentpc doctor` names the packages and checks
   `/dev/kvm`).
 - VMs run on the computer's own processor type. The published Ubuntu and Arch images are ARM64;
-  on an x86_64 computer, the first `agentpc create ubuntu` builds an x86_64 image instead. That
-  one runs x86 programs directly, so there is no `x86apps` variant of it.
-- Windows images can't be built on Linux yet, nor Arch images on x86_64.
+  on an x86_64 computer, the first `agentpc create ubuntu` or `agentpc create arch` builds an
+  x86_64 image instead (Arch is then Arch Linux itself, not Arch Linux ARM). Those run x86
+  programs directly, so they have no `x86apps` variants.
+- Windows images can't be built on Linux yet.
 
 ## Quick start
 

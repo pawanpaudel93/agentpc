@@ -31,11 +31,11 @@ pub fn edk2() -> Result<crate::host::Firmware> {
     })
 }
 
-/// Give a VM an empty firmware variable store.
-pub fn create_vars(inst: &Instance) -> Result<()> {
+/// Write an empty firmware variable store.
+pub fn create_vars(vars: &Path) -> Result<()> {
     if Arch::HOST == Arch::Arm64 {
         // The ARM64 firmware formats a blank one.
-        std::fs::File::create(inst.vars())?.set_len(64 << 20)?;
+        std::fs::File::create(vars)?.set_len(64 << 20)?;
         return Ok(());
     }
     let template = edk2()?.vars;
@@ -48,7 +48,7 @@ pub fn create_vars(inst: &Instance) -> Result<()> {
             "-O",
             "raw",
             &template.path.to_string_lossy(),
-            &inst.vars().to_string_lossy(),
+            &vars.to_string_lossy(),
         ],
     )
 }
@@ -63,7 +63,7 @@ fn fit_vars(inst: &Instance) -> Result<()> {
             "{}: resetting its firmware settings to fit this computer's",
             inst.name
         );
-        create_vars(inst)?;
+        create_vars(&inst.vars())?;
     }
     Ok(())
 }
