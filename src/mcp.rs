@@ -73,7 +73,7 @@ run_command a longer timeout or background: true, and after a kernel upgrade reb
 start_vm before loading new modules; /tmp is cleared at every boot) and its browser is Chromium:
 launch_app {\"name\": \"chromium\", \"additional_arguments\": [\"<url>\"]} where Ubuntu uses google-chrome.
 A macOS guest (os \"macos\") has bash with passwordless sudo, Safari and Google Chrome (launch_app
-{\"bundle_id\": \"com.google.Chrome\", \"additional_arguments\": [\"<url>\"]}; prefer bundle_id to name). Homebrew
+{\"bundle_id\": \"com.google.Chrome\", \"urls\": [\"<url>\"]}; prefer bundle_id to name). Homebrew
 and the Xcode tools are not installed. System Integrity Protection is off. Apple allows two
 running macOS VMs per Mac: stop or delete one before starting a third. Only the user can build
 the image (agentpc image build macos).
@@ -96,16 +96,17 @@ If get_window_state comes back \"degraded\" (no elements), act by pixels instead
 from the screenshot of a get_window_state call that included one (the default).
 
 Web pages on Ubuntu and macOS (Google Chrome) and Arch (Chromium: use \"chromium\" for \"google-chrome\"):
-- To read a page: launch_app {\"name\": \"google-chrome\", \"additional_arguments\": [\"<url>\"]},
-  then get_window_state on its window; the page's text, links and fields are in the tree.
+- To read a page: launch_app {\"name\": \"google-chrome\", \"additional_arguments\": [\"<url>\"]}
+  (macOS: {\"bundle_id\": \"com.google.Chrome\", \"urls\": [\"<url>\"]}; an app already running there
+  never gets additional_arguments), then get_window_state on its window; the page's text, links and fields are in the tree.
 - To drive a page with the browser_* tools: browser_prepare {\"allow_launch\": true, \"profile\":
   {\"mode\": \"isolated_new\"}, \"session\": \"<label>\"} -> list_windows {\"pid\": <prepared_pid>} ->
   get_browser_state {pid, window_id} for target_id/tab_id -> browser_navigate / browser_click /
   browser_type. Pass the same session label on every call. A session ends after about 5
   minutes without calls, or if the driver connection drops (the reply then says so): run
   browser_prepare again.
-- launch_app with `urls` opens them through the default handler and returns no pid; don't use
-  the legacy `page` tool.
+- On Ubuntu and Arch, launch_app with `urls` opens them through the default handler and returns no
+  pid. Don't use the legacy `page` tool.
 
 The desktop driver is pinned per image so tools match these docs; don't update it inside a VM
 (reset_vm restores it).

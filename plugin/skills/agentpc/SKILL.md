@@ -243,7 +243,9 @@ pinned driver's schema). Tools that act still go through `use_desktop_tool`.
   the `pid` and its `windows`. `get_window_state` returns numbered elements and a `snapshot_id`,
   used as on Windows.
 - Safari and Google Chrome are installed. To read a page: `launch_app` with
-  `bundle_id: "com.google.Chrome"` and the URL in `additional_arguments`, then `get_window_state`.
+  `bundle_id: "com.google.Chrome"` and the URL in `urls`, then `get_window_state` on the window it
+  returns. Don't use `additional_arguments` for it: an app that already runs never gets those, and
+  the old page stays.
 - `run_command` runs bash 3.2 as `agent`, with passwordless `sudo` and macOS's own (BSD) tools.
   Homebrew and the Xcode tools are not installed. The screen is 1280x800.
 - System Integrity Protection is off in the guest, so don't use it to test what depends on SIP.
@@ -373,7 +375,7 @@ pinned driver's schema). Tools that act still go through `use_desktop_tool`.
   versions: `windows-11-24h2`, `windows-11-23h2`. Pass `version` (e.g. `"11-24h2"`) when the
   Windows release matters; without it you get 25H2, or the newest Windows 11 image installed.
 - macOS images can't be downloaded either. If there is none, ask the user to build one once with
-  `agentpc image build macos` (~30 min, ~18 GB from Apple, ~65 GB free disk); `version` is a major
+  `agentpc image build macos` (~30 min, ~18 GB from Apple, ~70 GB free disk with it); `version` is a major
   release such as `"26"`, no newer than the Mac's own.
 - Don't put real credentials or secrets into a VM. The guest login is `agent` / `agent` (desktop
   and sudo; SSH takes only agentpc's key), and the VMs are reachable from anything on the Mac.

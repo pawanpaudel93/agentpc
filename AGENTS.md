@@ -55,7 +55,8 @@ with `start_vm` before loading new modules. `/tmp` is a tmpfs, cleared at every 
 **macOS** (desktop tools from cua-driver): `launch_app` takes a `bundle_id` (preferred, e.g.
 `com.apple.TextEdit`) or a `name`, and returns the `pid` and its `windows`; elements work as on
 Windows. Safari and Google Chrome are installed: `launch_app` `com.google.Chrome` with the URL in
-`additional_arguments`, then `get_window_state`, reads a page. `run_command` runs bash as
+`urls`, then `get_window_state`, reads a page (not in `additional_arguments`: an app that already
+runs never gets those). `run_command` runs bash as
 `agent`, with passwordless `sudo`; its tools are macOS's own (BSD), and Homebrew and the Xcode
 tools are not installed. System Integrity Protection is off in the guest. At most two macOS VMs
 run at once per Mac (Apple's limit): stop or delete one before starting a third. VMs of one image
@@ -354,7 +355,7 @@ that act, it is marked destructive, and driver updates inside a VM stay blocked.
   `agentpc image build windows` (downloads the ISO; ~12 min), or another version
   (`windows-11-24h2`, `windows-11-23h2`; `agentpc image build --help` lists them).
   So must a macOS image: `agentpc image build macos` (this Mac's own release; downloads ~18 GB
-  from Apple, ~30 min, ~65 GB free disk), or `macos-15`, `macos-26` (no newer than the Mac's).
+  from Apple, ~30 min, ~70 GB free disk with the download), or `macos-15`, `macos-26` (no newer than the Mac's).
   If `list_vms` shows no windows or macos image, ask the user to run that. Don't start a build
   yourself unless asked.
 - Open the host browser only when the user asks to watch: `create_vm` with

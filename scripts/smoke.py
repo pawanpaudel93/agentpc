@@ -2106,16 +2106,19 @@ def macos(m, vm, r):
     res = m.call("take_screenshot", name=vm)
     r.check("macos: take_screenshot", not res.get("isError") and any(c.get("type") == "image" for c in res.get("content", [])), brief(res))
 
-    ok, app = m.desktop(vm, "launch_app", bundle_id="com.google.Chrome", additional_arguments=["https://example.com"])
+    ok, app = m.desktop(vm, "launch_app", bundle_id="com.google.Chrome", urls=["https://example.com"])
     pid = app.get("pid") if isinstance(app, dict) else None
     if r.check("launch_app starts Chrome", ok and pid, str(app)[:200]):
-        def page_window():
+        def page_window(title="Example Domain"):
             _, w = m.desktop(vm, "list_windows", pid=pid)
             wins = w.get("windows", []) if isinstance(w, dict) else []
-            return next((x for x in wins if "Example Domain" in x.get("title", "")), None)
+            return next((x for x in wins if title in x.get("title", "")), None)
         win = poll(page_window)
         if r.check("Chrome shows the page, with no first-run dialog before it", win is not None):
             compact_observation(m, vm, r, pid, win["window_id"])
+        ok, app = m.desktop(vm, "launch_app", bundle_id="com.google.Chrome", urls=["https://www.wikipedia.org"])
+        second = ok and poll(lambda: page_window("Wikipedia"))
+        r.check("a second launch_app opens its page in the running Chrome", bool(second), str(app)[:200])
 
     ok, app = m.desktop(vm, "launch_app", bundle_id="com.apple.TextEdit", additional_arguments=["-NSShowAppCentricOpenPanelInsteadOfUntitledFile", "NO"])
     pid = app.get("pid") if isinstance(app, dict) else None
