@@ -139,6 +139,26 @@ fn alive(pid: &str) -> bool {
         .success()
 }
 
+/// Whether `ps -E` shows the environment of the system's own programs, by which a detached
+/// process is found. Not on a Mac with System Integrity Protection, which macOS guests have off.
+fn shows_environments() -> bool {
+    if !cfg!(target_os = "macos") {
+        return true;
+    }
+    let mut child = Command::new("/bin/sleep")
+        .arg("30")
+        .env("AGENTPC_TEST_MARK", "1")
+        .spawn()
+        .unwrap();
+    let out = Command::new("ps")
+        .args(["-Eww", "-o", "command=", "-p", &child.id().to_string()])
+        .output()
+        .unwrap();
+    let _ = child.kill();
+    let _ = child.wait();
+    stdout(&out).contains("AGENTPC_TEST_MARK=1")
+}
+
 #[test]
 fn every_script_parses() {
     let list = ListRequest::new("vm", Some(5), None).unwrap().query();
@@ -198,7 +218,12 @@ fn a_background_job_runs_on_and_is_stopped_with_all_it_started() {
     assert!(out.status.success(), "{}{}", stdout(&out), stderr(&out));
     assert!(stdout(&out).contains("stopped job 9"), "{}", stdout(&out));
     assert!(!alive(&child), "the child was left running");
-    assert!(!alive(&detached), "the detached child was left running");
+    if shows_environments() {
+        assert!(!alive(&detached), "the detached child was left running");
+    } else {
+        eprintln!("this Mac's `ps -E` hides the job's mark; its detached child isn't checked");
+        let _ = Command::new("kill").arg(detached.trim()).status();
+    }
     assert_eq!(mac.status(9).state, JobState::Stopped);
 }
 
