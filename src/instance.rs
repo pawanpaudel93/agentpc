@@ -1109,8 +1109,12 @@ pub fn free_disk_bytes(path: &Path) -> Option<u64> {
     Some(avail_kb * 1024)
 }
 
-/// Total physical RAM in bytes (`sysctl hw.memsize`). `None` if it can't be read.
+/// Total physical RAM in bytes (`sysctl hw.memsize`, or `/proc/meminfo` on Linux). `None` if it
+/// can't be read.
 pub fn host_mem_bytes() -> Option<u64> {
+    if !crate::host::MACOS {
+        return crate::host::meminfo_total(&std::fs::read_to_string("/proc/meminfo").ok()?);
+    }
     let out = std::process::Command::new("sysctl")
         .args(["-n", "hw.memsize"])
         .output()

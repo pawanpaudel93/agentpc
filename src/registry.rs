@@ -342,6 +342,7 @@ async fn download(image: &Image) -> Result<()> {
     .context("image config")?;
     let mut info: image::ImageInfo =
         serde_json::from_slice(&config_bytes).context("image config is not agentpc image info")?;
+    image::require_host_arch(image, &info.arch)?;
     info.pulled_from = Some(at);
     log!("{} (built {} from {})", info.version, info.built, info.base);
     let layers = manifest["layers"]

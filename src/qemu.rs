@@ -1,4 +1,4 @@
-//! Launching QEMU (HVF) and driving it over QMP.
+//! Launching QEMU (HVF on macOS, KVM on Linux) and driving it over QMP.
 
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
@@ -14,25 +14,21 @@ use crate::instance::{Instance, Os, kill};
 use crate::log;
 
 pub fn qemu_bin() -> Result<PathBuf> {
-    which("qemu-system-aarch64")
+    which(crate::host::Arch::HOST.qemu())
         .with_context(|| format!("qemu not found; {}", crate::setup::QEMU_HINT))
 }
 
-/// EDK2 firmware shipped next to the QEMU binary (<prefix>/share/qemu).
-pub fn edk2() -> Result<PathBuf> {
+/// The EDK2 (UEFI) firmware VMs start with.
+pub fn edk2() -> Result<crate::host::Firmware> {
     let bin = qemu_bin()?;
-    for base in [bin.clone(), std::fs::canonicalize(&bin).unwrap_or(bin)] {
-        if let Some(prefix) = base.parent().and_then(Path::parent) {
-            let fw = prefix.join("share/qemu/edk2-aarch64-code.fd");
-            if fw.is_file() {
-                return Ok(fw);
-            }
-        }
-    }
-    bail!(
-        "edk2-aarch64-code.fd not found next to {}",
-        qemu_bin()?.display()
-    )
+    crate::host::firmware(crate::host::Arch::HOST, &bin).with_context(|| {
+        format!(
+            "no {} UEFI firmware found for {}; {}",
+            crate::host::Arch::HOST.name(),
+            bin.display(),
+            crate::setup::QEMU_HINT
+        )
+    })
 }
 
 pub fn which(cmd: &str) -> Option<PathBuf> {
@@ -43,33 +39,35 @@ pub fn which(cmd: &str) -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
-/// The concrete versioned machine type that `virt` currently aliases (e.g. `virt-11.1`),
-/// from `-machine help`. Saved states record it so they resume on the exact machine they
-/// were made on; a fresh boot uses whatever `virt` means today. Falls back to `virt`.
+/// The concrete versioned machine type that `virt` (`q35` on x86_64) currently aliases (e.g.
+/// `virt-11.1`), from `-machine help`. Saved states record it so they resume on the exact
+/// machine they were made on; a fresh boot uses whatever `virt` means today. Falls back to
+/// `virt`.
 pub fn machine_type() -> String {
     static CACHED: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     CACHED
         .get_or_init(|| {
+            let alias = crate::host::Arch::HOST.machine();
             let Ok(bin) = qemu_bin() else {
-                return "virt".into();
+                return alias.into();
             };
             let Ok(out) = Command::new(bin).args(["-machine", "help"]).output() else {
-                return "virt".into();
+                return alias.into();
             };
             String::from_utf8_lossy(&out.stdout)
                 .lines()
                 .find_map(|l| {
                     let mut it = l.split_whitespace();
-                    (it.next() == Some("virt")).then(|| {
+                    (it.next() == Some(alias)).then(|| {
                         l.split_once("alias of ")
                             .and_then(|(_, r)| {
                                 r.trim().trim_end_matches(')').split_whitespace().next()
                             })
-                            .unwrap_or("virt")
+                            .unwrap_or(alias)
                             .to_string()
                     })
                 })
-                .unwrap_or_else(|| "virt".into())
+                .unwrap_or_else(|| alias.into())
         })
         .clone()
 }
@@ -88,13 +86,17 @@ fn resume_machine(state: &Path) -> String {
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "virt".into())
+        .unwrap_or_else(|| crate::host::Arch::HOST.machine().into())
 }
 
 /// Boot an instance in the background. `extra` adds install media for image builds.
 /// src/hvf_tso.c, built by build.rs: injected into QEMU for x86apps VMs, it turns on the
 /// CPU's TSO mode for every vCPU so FEX needn't emulate x86 memory ordering.
+#[cfg(target_os = "macos")]
 const HVF_TSO: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/hvf-tso.dylib"));
+/// KVM has no switch for TSO, so FEX emulates it on Linux.
+#[cfg(not(target_os = "macos"))]
+const HVF_TSO: &[u8] = &[];
 
 /// Where this build's TSO library lives, named by its hash so an upgrade never rewrites one
 /// a running QEMU has loaded (`clean` removes the other builds' copies).
@@ -309,6 +311,8 @@ fn launch(
     // What this run is on: a checkpoint of it must resume on the same machine, which after a
     // QEMU upgrade isn't the default one.
     std::fs::write(d.join("machine"), &machine)?;
+    crate::image::check_arch(&inst.image)?;
+    crate::host::check_acceleration()?;
     let fwd = format!("hostfwd=tcp:127.0.0.1:{}-:22", inst.ssh_port());
     let (mem, cpus) = inst.size();
     let mut args: Vec<String> = vec![
@@ -369,7 +373,7 @@ fn launch(
         args.extend(["-incoming".into(), format!("file:{}", state.display())]);
     }
     let mut cmd = Command::new(qemu_bin()?);
-    if inst.image.x86_apps() {
+    if crate::host::MACOS && inst.image.x86_apps() {
         match hvf_tso() {
             Ok(lib) => {
                 cmd.env("DYLD_INSERT_LIBRARIES", lib);
@@ -377,23 +381,22 @@ fn launch(
             Err(e) => log!("{}: no hardware TSO ({e:#})", inst.name),
         }
     }
-    cmd.args(["-machine", &format!("{machine},highmem=on")])
-        .args(["-accel", "hvf", "-cpu", "host"])
+    let firmware = edk2()?;
+    let host_args =
+        crate::host::machine_args(crate::host::Arch::HOST, crate::host::MACOS, &machine);
+    cmd.args(host_args)
         .args(&args)
         .arg("-drive")
         .arg(format!(
-            "if=pflash,unit=0,format=raw,readonly=on,file={}",
-            edk2()?.display()
+            "if=pflash,unit=0,format={},readonly=on,file={}",
+            firmware.format,
+            firmware.path.display()
         ))
         .arg("-drive")
         .arg(format!(
             "if=pflash,unit=1,format=raw,file={}",
             inst.vars().display()
         ))
-        .args([
-            "-fw_cfg",
-            "name=opt/org.tianocore/UninstallMemAttrProtocol,string=y",
-        ])
         // Enough root ports: EDK2 makes no boot entry for USB media behind a hub.
         .args([
             "-device",

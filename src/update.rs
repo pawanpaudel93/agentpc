@@ -36,6 +36,13 @@ async fn run(check: bool) -> Result<()> {
         return Ok(());
     }
 
+    if !crate::host::MACOS {
+        bail!(
+            "releases are for macOS only so far; build agentpc {latest} from source: \
+             cargo install --locked --git https://github.com/{REPO} --tag v{latest}"
+        );
+    }
+
     let exe = std::env::current_exe()?
         .canonicalize()
         .context("find this binary")?;

@@ -400,6 +400,8 @@ that act, it is marked destructive, and driver updates inside a VM stay blocked.
   scripts, on a Mac with its own.
 - Ports derive from the instance slot n: SSH 47000+n, noVNC websocket 47200+n,
   VNC 47300+n; the shared browser viewer is on 8100.
+- `src/host.rs` holds what differs between macOS and Linux hosts, and between ARM64 and
+  x86_64: the accelerator, UEFI firmware and QEMU machine. VMs run on the host's processor type.
 - Guest assets in `guests/` are embedded in the binary. A Windows build writes them to a
   FAT `setup.img`: `Autounattend.xml` drives Setup, `SetupComplete.cmd` runs after it, and
   `oem/setup.ps1` runs at first logon; `guests/ubuntu/user-data` is the Ubuntu cloud-init.

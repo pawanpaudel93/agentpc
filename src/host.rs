@@ -1,0 +1,364 @@
+//! What depends on the computer agentpc runs on: macOS (HVF) or Linux (KVM), on an ARM64 or
+//! x86_64 processor.
+//!
+//! VMs run on the host's own processor type, so an image only works on a computer of its
+//! architecture.
+
+use std::path::{Path, PathBuf};
+
+use anyhow::{Result, bail};
+use serde_json::Value;
+
+pub const MACOS: bool = cfg!(target_os = "macos");
+
+/// This computer, in messages.
+pub const NAME: &str = if MACOS { "Mac" } else { "computer" };
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Arch {
+    Arm64,
+    X86_64,
+}
+
+impl Arch {
+    #[cfg(target_arch = "aarch64")]
+    pub const HOST: Arch = Arch::Arm64;
+    #[cfg(target_arch = "x86_64")]
+    pub const HOST: Arch = Arch::X86_64;
+
+    /// An architecture as an image records it (`ImageInfo::arch`): `arm64` (dpkg, Windows),
+    /// `amd64` (the same two) or a kernel's name for it.
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "arm64" | "aarch64" => Some(Arch::Arm64),
+            "amd64" | "x86_64" => Some(Arch::X86_64),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Arch::Arm64 => "ARM64",
+            Arch::X86_64 => "x86_64",
+        }
+    }
+
+    /// QEMU's name for it, also in firmware descriptors.
+    fn qemu_name(self) -> &'static str {
+        match self {
+            Arch::Arm64 => "aarch64",
+            Arch::X86_64 => "x86_64",
+        }
+    }
+
+    pub fn qemu(self) -> &'static str {
+        match self {
+            Arch::Arm64 => "qemu-system-aarch64",
+            Arch::X86_64 => "qemu-system-x86_64",
+        }
+    }
+
+    /// The machine type VMs get; QEMU makes it an alias of its newest versioned one.
+    pub fn machine(self) -> &'static str {
+        match self {
+            Arch::Arm64 => "virt",
+            Arch::X86_64 => "q35",
+        }
+    }
+}
+
+/// The QEMU options that depend on the host: `machine` with its accelerator and CPU, and what
+/// makes the two machine types alike.
+pub fn machine_args(arch: Arch, macos: bool, machine: &str) -> Vec<String> {
+    let (options, accel) = match (arch, macos) {
+        (Arch::Arm64, true) => (",highmem=on", "hvf"),
+        // `max` is the newest interrupt controller the host's KVM offers. QEMU otherwise prefers
+        // version 2, which ends at 8 CPUs.
+        (Arch::Arm64, false) => (",highmem=on,gic-version=max", "kvm"),
+        (Arch::X86_64, true) => ("", "hvf"),
+        (Arch::X86_64, false) => ("", "kvm"),
+    };
+    let mut args = vec![
+        "-machine".to_string(),
+        format!("{machine}{options}"),
+        "-accel".into(),
+        accel.into(),
+        "-cpu".into(),
+        "host".into(),
+    ];
+    match arch {
+        Arch::Arm64 => args.extend(
+            [
+                "-fw_cfg",
+                "name=opt/org.tianocore/UninstallMemAttrProtocol,string=y",
+            ]
+            .map(String::from),
+        ),
+        // A PC comes with a VGA card, which would be the first screen; `virt` has none.
+        Arch::X86_64 => args.extend(["-vga", "none"].map(String::from)),
+    }
+    args
+}
+
+/// Fail, saying what to do, if QEMU couldn't use the host's virtualization.
+pub fn check_acceleration() -> Result<()> {
+    if MACOS {
+        return Ok(());
+    }
+    check_kvm(Path::new("/dev/kvm"))
+}
+
+fn check_kvm(device: &Path) -> Result<()> {
+    use std::io::ErrorKind;
+    let opened = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(device);
+    match opened {
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == ErrorKind::PermissionDenied => bail!(
+            "no permission to use {}; run: sudo usermod -aG kvm $USER, then log out and back in",
+            device.display()
+        ),
+        Err(e) if e.kind() == ErrorKind::NotFound => bail!(
+            "KVM is not available ({} is missing); turn on virtualization in the computer's \
+             firmware settings, or nested virtualization if this is a VM",
+            device.display()
+        ),
+        Err(e) => bail!("KVM is not available ({}: {e})", device.display()),
+    }
+}
+
+/// UEFI firmware code, as a QEMU flash drive.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Firmware {
+    pub path: PathBuf,
+    /// `raw` or `qcow2`.
+    pub format: String,
+}
+
+/// The firmware for `arch`: the build QEMU ships next to its binary `qemu` (Homebrew, or QEMU
+/// built from source), else the one the Linux distribution describes.
+pub fn firmware(arch: Arch, qemu: &Path) -> Option<Firmware> {
+    let resolved = std::fs::canonicalize(qemu).unwrap_or_else(|_| qemu.to_path_buf());
+    for bin in [qemu, &resolved] {
+        if let Some(prefix) = bin.parent().and_then(Path::parent) {
+            let path = prefix.join(format!("share/qemu/edk2-{}-code.fd", arch.qemu_name()));
+            if path.is_file() {
+                return Some(Firmware {
+                    path,
+                    format: "raw".into(),
+                });
+            }
+        }
+    }
+    if MACOS {
+        return None;
+    }
+    described_firmware(
+        arch,
+        &[
+            Path::new("/etc/qemu/firmware"),
+            Path::new("/usr/share/qemu/firmware"),
+        ],
+    )
+}
+
+/// The firmware for `arch` among the descriptors in `dirs`. Distributions keep their builds in
+/// different places, and each installs JSON files naming them in the format of QEMU's
+/// docs/interop/firmware.json. A file in an earlier directory hides its namesakes in later
+/// ones, and names sort by priority.
+fn described_firmware(arch: Arch, dirs: &[&Path]) -> Option<Firmware> {
+    let mut files = std::collections::BTreeMap::new();
+    for dir in dirs {
+        for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            if e.path().extension().is_some_and(|x| x == "json") {
+                files.entry(e.file_name()).or_insert(e.path());
+            }
+        }
+    }
+    let described: Vec<Value> = files
+        .values()
+        .filter_map(|p| serde_json::from_slice(&std::fs::read(p).ok()?).ok())
+        .collect();
+    // Guests here never need Secure Boot, and plain builds boot them all.
+    [false, true].iter().find_map(|&secure_boot| {
+        described
+            .iter()
+            .filter(|d| has(&d["features"], "secure-boot") == secure_boot)
+            .find_map(|d| usable_firmware(arch, d))
+    })
+}
+
+fn has(list: &Value, item: &str) -> bool {
+    list.as_array()
+        .is_some_and(|l| l.iter().any(|v| v.as_str() == Some(item)))
+}
+
+/// The firmware the descriptor `d` names, if VMs of `arch` can boot with it.
+fn usable_firmware(arch: Arch, d: &Value) -> Option<Firmware> {
+    let targets = d["targets"].as_array()?;
+    let ours = targets.iter().any(|t| {
+        t["architecture"] == arch.qemu_name()
+            && t["machines"].as_array().is_some_and(|m| {
+                m.iter()
+                    .filter_map(Value::as_str)
+                    .any(|m| m.contains(arch.machine()))
+            })
+    });
+    // Keys that only let signed systems boot, and a mode agentpc's machines don't have.
+    let unfit = ["enrolled-keys", "requires-smm"]
+        .iter()
+        .any(|f| has(&d["features"], f));
+    let map = &d["mapping"];
+    // Without variables of its own (`stateless`, or no template) a build can't use a VM's.
+    let split = map["device"] == "flash"
+        && matches!(map["mode"].as_str(), None | Some("split"))
+        && map["nvram-template"].is_object();
+    if !ours || unfit || !split {
+        return None;
+    }
+    let format = map["executable"]["format"].as_str()?;
+    let path = PathBuf::from(map["executable"]["filename"].as_str()?);
+    (matches!(format, "raw" | "qcow2") && path.is_file()).then(|| Firmware {
+        path,
+        format: format.into(),
+    })
+}
+
+/// `MemTotal` in `/proc/meminfo`, in bytes.
+pub fn meminfo_total(meminfo: &str) -> Option<u64> {
+    let kb: u64 = meminfo
+        .lines()
+        .find_map(|l| l.strip_prefix("MemTotal:"))?
+        .trim()
+        .strip_suffix("kB")?
+        .trim()
+        .parse()
+        .ok()?;
+    Some(kb * 1024)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn a_mac_keeps_its_machine_options() {
+        assert_eq!(
+            machine_args(Arch::Arm64, true, "virt-11.1"),
+            [
+                "-machine",
+                "virt-11.1,highmem=on",
+                "-accel",
+                "hvf",
+                "-cpu",
+                "host",
+                "-fw_cfg",
+                "name=opt/org.tianocore/UninstallMemAttrProtocol,string=y",
+            ]
+        );
+    }
+
+    #[test]
+    fn linux_hosts_use_kvm() {
+        for arch in [Arch::Arm64, Arch::X86_64] {
+            let args = machine_args(arch, false, arch.machine());
+            assert_eq!(args[2..4], ["-accel", "kvm"], "{arch:?}");
+        }
+    }
+
+    #[test]
+    fn image_architectures_are_recognized() {
+        assert_eq!(Arch::parse("arm64"), Some(Arch::Arm64));
+        assert_eq!(Arch::parse("amd64"), Some(Arch::X86_64));
+        assert_eq!(Arch::parse(""), None);
+    }
+
+    #[test]
+    fn kvm_problems_say_what_to_do() {
+        let missing = std::env::temp_dir().join("agentpc-no-such-kvm");
+        let e = check_kvm(&missing).unwrap_err().to_string();
+        assert!(e.contains("turn on virtualization"), "{e}");
+        assert!(check_kvm(Path::new("/dev/null")).is_ok());
+    }
+
+    #[test]
+    fn total_memory_is_read_from_meminfo() {
+        let text = "MemTotal:       16303428 kB\nMemFree:         8000000 kB\n";
+        assert_eq!(meminfo_total(text), Some(16_303_428 * 1024));
+        assert_eq!(meminfo_total("MemFree: 1 kB\n"), None);
+    }
+
+    #[test]
+    fn firmware_is_found_through_the_distribution_descriptors() {
+        let root = std::env::temp_dir().join(format!("agentpc-firmware-{}", std::process::id()));
+        let (etc, share) = (root.join("etc"), root.join("share"));
+        std::fs::create_dir_all(&etc).unwrap();
+        std::fs::create_dir_all(&share).unwrap();
+        let describe = |dir: &Path, name: &str, arch: &str, format: &str, features: Value| {
+            let code = root.join(name).with_extension("fd");
+            std::fs::write(&code, "").unwrap();
+            let machine = if arch == "aarch64" {
+                "virt-*"
+            } else {
+                "pc-q35-*"
+            };
+            let d = json!({
+                "mapping": {
+                    "device": "flash",
+                    "executable": {"filename": code, "format": format},
+                    "nvram-template": {"filename": code, "format": format},
+                },
+                "targets": [{"architecture": arch, "machines": [machine]}],
+                "features": features,
+            });
+            std::fs::write(dir.join(name), d.to_string()).unwrap();
+            code
+        };
+        let dirs = [etc.as_path(), share.as_path()];
+        let path = |arch| described_firmware(arch, &dirs).map(|f| f.path);
+
+        describe(
+            &share,
+            "10-keys.json",
+            "aarch64",
+            "raw",
+            json!(["secure-boot", "enrolled-keys"]),
+        );
+        describe(
+            &share,
+            "20-smm.json",
+            "x86_64",
+            "raw",
+            json!(["requires-smm"]),
+        );
+        assert_eq!(path(Arch::Arm64), None);
+        assert_eq!(path(Arch::X86_64), None);
+
+        // A Secure Boot build without keys will do, but a plain one is better.
+        let secure = describe(
+            &share,
+            "30-sb.json",
+            "aarch64",
+            "raw",
+            json!(["secure-boot"]),
+        );
+        assert_eq!(path(Arch::Arm64), Some(secure));
+        let plain = describe(&share, "60-plain.json", "aarch64", "qcow2", json!([]));
+        assert_eq!(
+            described_firmware(Arch::Arm64, &dirs),
+            Some(Firmware {
+                path: plain,
+                format: "qcow2".into()
+            })
+        );
+        assert_eq!(path(Arch::X86_64), None);
+
+        // The administrator's file replaces the distribution's of the same name.
+        std::fs::write(etc.join("60-plain.json"), "{}").unwrap();
+        assert_eq!(path(Arch::Arm64), Some(root.join("30-sb.fd")));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
