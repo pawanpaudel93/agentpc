@@ -443,7 +443,14 @@ mod tests {
             .port();
         let _child = Kill(
             Command::new(qemu)
-                .args(["-machine", "virt", "-cpu", "max", "-S", "-nodefaults"])
+                .args([
+                    "-machine",
+                    crate::host::Arch::HOST.machine(),
+                    "-cpu",
+                    "max",
+                    "-S",
+                    "-nodefaults",
+                ])
                 .args([
                     "-device",
                     "ramfb",
