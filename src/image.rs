@@ -186,15 +186,7 @@ pub(crate) fn build_locked(image: &Image, iso: Option<PathBuf>) -> Result<()> {
     }
     crate::instance::secure_home();
     ensure_ssh_key()?;
-    // Peak use: the build disk plus its flattened copy, then the image plus its snapshot.
-    let need_gb = match os {
-        Os::Windows => 35,
-        Os::Macos => 65,
-        Os::Ubuntu | Os::Arch if image.x86_apps() => 16,
-        Os::Ubuntu | Os::Arch => 12,
-    };
-    crate::ops::ensure_free_space(need_gb, &format!("build {image}"))?;
-
+    // An interrupted build's VM goes first: its disk may be the space that is missing.
     let name = format!("_build-{image}");
     if instances_dir().join(&name).is_dir() {
         if let Ok(old) = Instance::load(&name) {
@@ -202,6 +194,16 @@ pub(crate) fn build_locked(image: &Image, iso: Option<PathBuf>) -> Result<()> {
         }
         std::fs::remove_dir_all(instances_dir().join(&name))?;
     }
+    // Peak use: the build disk plus its flattened copy, then the image plus its snapshot.
+    let need_gb = match os {
+        Os::Windows => 35,
+        // Its download, if there is one, is checked with it (see `macos::restore_image`).
+        Os::Macos => crate::macos::BUILD_GB,
+        Os::Ubuntu | Os::Arch if image.x86_apps() => 16,
+        Os::Ubuntu | Os::Arch => 12,
+    };
+    crate::ops::ensure_free_space(need_gb, &format!("build {image}"))?;
+
     if os == Os::Arch {
         return build_arch(image, &name);
     }
@@ -288,7 +290,7 @@ fn bake_base(image: &Image) -> Result<()> {
     qemu::stop(inst)?;
     let (disk, vars) = (image.disk(), image.vars());
     wait_for_space(
-        allocated(&disk) + allocated(&inst.disk()) + (1 << 30),
+        copy_size(image.os, &disk) + copy_size(image.os, &inst.disk()) + (1 << 30),
         &format!("write the {image} image"),
     )?;
     let (disk_tmp, vars_tmp) = (
@@ -380,6 +382,14 @@ pub(crate) fn snapshot_locked(image: &Image) -> Result<()> {
     info.guest_scripts = guest_scripts_id(image);
     write_info(image, &info)?;
     std::thread::sleep(Duration::from_secs(settle));
+    if os == Os::Macos && crate::macos::setup_assistant_runs(inst)? {
+        bail!(
+            "the {image} image opens Setup Assistant over its desktop at login, and so will every \
+             VM of it until someone clicks through it in the viewer, so no snapshot was made. \
+             Please report this with the macOS version ({})",
+            info.version
+        );
+    }
 
     let (disk, vars, state) = (
         image.snapshot_disk(),
@@ -395,7 +405,7 @@ pub(crate) fn snapshot_locked(image: &Image) -> Result<()> {
     let mem = u64::from(inst.size().0) << 30;
     // The flattened convert writes the image's data plus the overlay's in full.
     wait_for_space(
-        allocated(&image.disk()) + allocated(&inst.disk()) + mem + (1 << 30),
+        copy_size(os, &image.disk()) + copy_size(os, &inst.disk()) + mem + (1 << 30),
         &format!("save the {} snapshot", inst.image),
     )?;
     match qemu::save_state(inst, &state_tmp) {
@@ -453,6 +463,7 @@ pub(crate) fn snapshot_locked(image: &Image) -> Result<()> {
 /// Write the stopped (or saved) VM's disk to `to` as a whole of its own.
 fn flatten(inst: &Instance, to: &Path) -> Result<()> {
     if inst.os == Os::Macos {
+        crate::vz::wait_released(inst)?;
         // Already whole; an APFS clone, which needs a new file.
         let _ = std::fs::remove_file(to);
         std::fs::copy(inst.disk(), to).context("copy the disk")?;
@@ -1780,6 +1791,11 @@ fn allocated(p: &Path) -> u64 {
     std::fs::metadata(p).map(|m| m.blocks() * 512).unwrap_or(0)
 }
 
+/// Bytes that `flatten`ing the disk at `p` writes: none for macOS's, which are APFS clones.
+fn copy_size(os: Os, p: &Path) -> u64 {
+    if os == Os::Macos { 0 } else { allocated(p) }
+}
+
 /// Wait up to 30 min for `need` free bytes, so a long build isn't thrown away when the
 /// disk fills up (macOS can reclaim tens of GB for updates mid-build). Errs if it never frees.
 fn wait_for_space(need: u64, what: &str) -> Result<()> {
@@ -1812,7 +1828,7 @@ fn promote_image(inst: &Instance) -> Result<()> {
     let (disk, vars) = (image.disk(), image.vars());
     let tmp = disk.with_extension(format!("{}.tmp", image.os.disk_ext()));
     wait_for_space(
-        allocated(&inst.disk()) + (1 << 30),
+        copy_size(image.os, &inst.disk()) + (1 << 30),
         &format!("write the {image} image"),
     )?;
     // The old image stays usable until the new one is written whole.
@@ -1836,6 +1852,16 @@ fn promote_image(inst: &Instance) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_copies_that_take_space_are_counted() {
+        use super::{Os, allocated, copy_size};
+        let file = std::env::temp_dir().join(format!("agentpc-space-{}", std::process::id()));
+        std::fs::write(&file, vec![1u8; 1 << 20]).unwrap();
+        assert_eq!(copy_size(Os::Macos, &file), 0);
+        assert_eq!(copy_size(Os::Windows, &file), allocated(&file));
+        std::fs::remove_file(&file).unwrap();
+    }
+
     #[test]
     fn a_base_is_baked_only_with_the_same_recorded_guest_setup() {
         use super::{ImageInfo, baked_with};

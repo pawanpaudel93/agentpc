@@ -67,7 +67,7 @@ binary that runs VMs with QEMU on Apple's hypervisor (macOS guests in Apple's Vi
 | OS | A macOS version QEMU supports: the current one and, for up to two years, the previous one (tested on macOS 15) |
 | Runtime | [QEMU](https://www.qemu.org) from Homebrew (the installer handles it, installing Homebrew too if needed) |
 | Memory | 4 GB per running Ubuntu or Arch VM, 8 GB per running Windows or macOS VM |
-| Disk | ~10 GB per Ubuntu or Arch image, ~30 GB per Windows image (each including its snapshot); a macOS build needs ~65 GB free, plus ~18 GB for its download |
+| Disk | ~10 GB per Ubuntu or Arch image, ~30 GB per Windows image (each including its snapshot); a macOS build needs ~70 GB free, ~18 GB of it for the download, which stays in the cache |
 
 ## Installation
 

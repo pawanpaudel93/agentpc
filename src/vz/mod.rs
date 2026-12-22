@@ -149,6 +149,23 @@ impl RestoreImage {
     }
 }
 
+/// Wait until nothing holds a stopped VM's disk and auxiliary storage, before they are mounted
+/// or copied. Before macOS 27 a VM can count as stopped while Apple's service, a process of its
+/// own, still writes them; its lock on them says when it is done.
+pub fn wait_released(inst: &Instance) -> Result<()> {
+    let limit = Duration::from_secs(60);
+    for path in [inst.disk(), inst.vars()] {
+        if path.exists() && !crate::instance::wait_unlocked(&path, limit)? {
+            bail!(
+                "{} is still in use {} s after its VM stopped",
+                path.display(),
+                limit.as_secs()
+            );
+        }
+    }
+    Ok(())
+}
+
 /// The restore image at `ipsw`, or without one the newest this Mac supports (asks Apple).
 pub fn restore_image(ipsw: Option<&Path>) -> Result<RestoreImage> {
     let mut cmd = Command::new(helper()?);

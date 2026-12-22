@@ -833,6 +833,27 @@ pub(crate) fn lock_until(
     }
 }
 
+/// Wait up to `limit` until no other process has a lock on the file at `path`. Whether it came
+/// to that; true too where the file system has no locks.
+pub(crate) fn wait_unlocked(path: &Path, limit: std::time::Duration) -> Result<bool> {
+    use std::os::fd::AsRawFd;
+    const LOCK_EX: i32 = 2;
+    const LOCK_NB: i32 = 4;
+    let f = std::fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
+    let deadline = std::time::Instant::now() + limit;
+    // SAFETY: flock(2) on a descriptor we own; closing it gives the lock back.
+    while unsafe { flock(f.as_raw_fd(), LOCK_EX | LOCK_NB) } != 0 {
+        if std::io::Error::last_os_error().kind() != std::io::ErrorKind::WouldBlock {
+            return Ok(true);
+        }
+        if std::time::Instant::now() > deadline {
+            return Ok(false);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    Ok(true)
+}
+
 /// The lock at `path` if it's free right now, else None. Never blocks.
 pub fn try_lock(path: &Path) -> Option<std::fs::File> {
     use std::os::fd::AsRawFd;
@@ -1098,6 +1119,23 @@ mod tests {
             std::env::temp_dir().join(format!("agentpc-{label}-{}-{unique}", std::process::id()));
         std::fs::create_dir_all(&path).unwrap();
         path
+    }
+
+    #[test]
+    fn waits_for_a_file_that_another_holder_has_locked() {
+        use std::time::Duration;
+        let path = std::env::temp_dir().join(format!("agentpc-held-{}", std::process::id()));
+        let held = super::try_lock(&path).unwrap();
+        assert!(!super::wait_unlocked(&path, Duration::from_millis(150)).unwrap());
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            drop(held);
+        });
+        assert!(super::wait_unlocked(&path, Duration::from_secs(10)).unwrap());
+        release.join().unwrap();
+        // It keeps no lock of its own.
+        assert!(super::try_lock(&path).is_some());
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]

@@ -1403,6 +1403,9 @@ pub fn checkpoint(inst: &Instance, label: &str) -> Result<String> {
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp)?;
     let copy = || -> Result<()> {
+        if inst.os == Os::Macos && !inst.running() {
+            crate::vz::wait_released(inst)?;
+        }
         std::fs::copy(inst.disk(), tmp.join(inst.os.disk_name()))?;
         std::fs::copy(inst.vars(), tmp.join("vars.fd"))?;
         Ok(())

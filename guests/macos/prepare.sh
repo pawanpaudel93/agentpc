@@ -23,8 +23,12 @@ done
 defaults write /Library/Preferences/com.apple.commerce AutoUpdate -bool false
 
 # Setup Assistant asks about new features after a login unless it saw this very release.
-for key in DidSeeCloudSetup DidSeePrivacy DidSeeSiriSetup DidSeeTouchIDSetup \
-    DidSeeTrueToneSetup DidSeeAppearanceSetup DidSeeScreenTime DidSeeIntelligence; do
+for key in DidSeeAccessibility DidSeeActivationLock DidSeeAppStore DidSeeAppearance \
+    DidSeeAppearanceSetup DidSeeApplePaySetup DidSeeAutoUpdatePrompt DidSeeCloudSetup \
+    DidSeeExpressSettings DidSeeIntelligence DidSeeLockdownMode DidSeePrivacy DidSeeScreenTime \
+    DidSeeSiriSetup DidSeeSoftwareUpdateSetup DidSeeSyncSetup DidSeeSyncSetup2 \
+    DidSeeTermsOfAddress DidSeeTouchIDSetup DidSeeTrueToneSetup \
+    DidSeeiCloudLoginForStorageServices SkipExpressSettingsUpdating SkipFirstLoginOptimization; do
     agent_defaults write com.apple.SetupAssistant "$key" -bool true
 done
 agent_defaults write com.apple.SetupAssistant LastSeenCloudProductVersion "$(sw_vers -productVersion)"
@@ -70,6 +74,17 @@ for key in DefaultBrowserSettingEnabled MetricsReportingEnabled PromotionalTabsE
     PasswordManagerEnabled; do
     defaults write /Library/Preferences/com.google.Chrome "$key" -bool false
 done
+
+# loginwindow opens Setup Assistant at every login as long as this key is there, whatever its
+# value. While Setup Assistant runs, the user's preferences daemon would write it back from
+# memory, so the file is changed itself and the daemon ended (it comes back when needed).
+login="$home/Library/Preferences/com.apple.loginwindow.plist"
+if /usr/libexec/PlistBuddy -c 'Print :MiniBuddyLaunch' "$login" >/dev/null 2>&1; then
+    agent_defaults delete com.apple.loginwindow MiniBuddyLaunch >/dev/null 2>&1 || true
+    sudo -u agent -H /usr/libexec/PlistBuddy -c 'Delete :MiniBuddyLaunch' "$login" >/dev/null 2>&1 || true
+    killall -u agent cfprefsd >/dev/null 2>&1 || true
+fi
+rm -f "$home/Library/Preferences/ByHost/com.apple.loginwindow."*.plist
 
 # SSH takes agentpc's key only. Every VM's SSH port is reachable from the other VMs (at
 # 10.0.2.2) and from other users of this Mac, and the shared agent/agent login would open it

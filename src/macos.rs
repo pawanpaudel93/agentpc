@@ -20,6 +20,13 @@ pub const SETUP: &str = include_str!("../guests/macos/setup.sh");
 
 const DISK_GB: u64 = 80;
 
+/// Free space a build needs besides the restore image: the installed system, its snapshot's
+/// memory and room to spare. The image, the snapshot's disk and the build's own are APFS clones
+/// of one another, so they count once.
+pub const BUILD_GB: u64 = 50;
+/// What a restore image takes in the cache.
+const RESTORE_IMAGE_GB: u64 = 18;
+
 /// The first macOS that can create a guest's user by itself (as host and guest).
 const PROVISIONS: u32 = 27;
 
@@ -102,6 +109,11 @@ fn download(url: &str) -> Result<PathBuf> {
     }
     let part = dest.with_extension("ipsw.part");
     std::fs::create_dir_all(cache_dir())?;
+    let have = std::fs::metadata(&part).map_or(0, |m| m.len() >> 30);
+    crate::ops::ensure_free_space(
+        BUILD_GB + RESTORE_IMAGE_GB.saturating_sub(have),
+        &format!("download {name} and build from it"),
+    )?;
     log!("downloading {name} from Apple (~18 GB, resumable)");
     let st = Command::new("curl")
         .args(["-fL", "--retry", "3", "-C", "-", "--connect-timeout", "30"])
@@ -126,7 +138,7 @@ pub fn build(inst: &Instance, ipsw: &Path, release: &vz::RestoreImage) -> Result
     log!("creating the agent user");
     if offline {
         first_boot(inst)?;
-        write_user(&inst.disk())?;
+        write_user(inst, release)?;
         vz::start(inst, Boot::Normal)?;
     } else {
         vz::start(inst, Boot::Provision)?;
@@ -182,8 +194,10 @@ fn guest_talks(usernet: &str) -> bool {
         .any(|l| l.contains("10.0.2.15") && !l.contains("HOST_FORWARD"))
 }
 
-/// Run `f` with the Data volume of `disk` mounted on this Mac.
-fn write_user(disk: &Path) -> Result<()> {
+/// Create the user on the stopped VM's disk, with its Data volume mounted on this Mac.
+fn write_user(inst: &Instance, release: &vz::RestoreImage) -> Result<()> {
+    vz::wait_released(inst)?;
+    let disk = inst.disk();
     let out = tool(
         "hdiutil",
         &["attach", "-readwrite", "-nomount", &disk.to_string_lossy()],
@@ -207,7 +221,7 @@ fn write_user(disk: &Path) -> Result<()> {
             .filter(|m| !m.is_empty())
             .context("the new disk's Data volume did not mount")?
             .to_string();
-        create_user(Path::new(&mount), &Hash::new()?)
+        create_user(Path::new(&mount), &Hash::new()?, release)
     })();
     let _ = tool("diskutil", &["unmountDisk", "force", &whole]);
     let gone = tool("hdiutil", &["detach", &whole])
@@ -333,13 +347,88 @@ fn kcpassword(password: &str) -> Vec<u8> {
         .collect()
 }
 
+/// Setup Assistant's notes of what a user has seen; one that is missing brings its page back.
+/// `prepare.sh` writes them too.
+const SEEN: [&str; 23] = [
+    "DidSeeAccessibility",
+    "DidSeeActivationLock",
+    "DidSeeAppStore",
+    "DidSeeAppearance",
+    "DidSeeAppearanceSetup",
+    "DidSeeApplePaySetup",
+    "DidSeeAutoUpdatePrompt",
+    "DidSeeCloudSetup",
+    "DidSeeExpressSettings",
+    "DidSeeIntelligence",
+    "DidSeeLockdownMode",
+    "DidSeePrivacy",
+    "DidSeeScreenTime",
+    "DidSeeSiriSetup",
+    "DidSeeSoftwareUpdateSetup",
+    "DidSeeSyncSetup",
+    "DidSeeSyncSetup2",
+    "DidSeeTermsOfAddress",
+    "DidSeeTouchIDSetup",
+    "DidSeeTrueToneSetup",
+    "DidSeeiCloudLoginForStorageServices",
+    "SkipExpressSettingsUpdating",
+    "SkipFirstLoginOptimization",
+];
+
+/// loginwindow's note of the release a user last logged in to. Without one it takes the user for
+/// a new account and opens Setup Assistant, whatever `SEEN` says. None for a version or build of
+/// a form whose numbers aren't known.
+fn login_stamp(release: &vz::RestoreImage) -> Option<Dictionary> {
+    let mut version = release.version.split('.').map(str::parse::<u8>);
+    let mut part = |needed: bool| match version.next() {
+        Some(n) => n.ok(),
+        None => (!needed).then_some(0),
+    };
+    let (major, minor, patch) = (part(true)?, part(false)?, part(false)?);
+    let system = u64::from(major) << 24 | u64::from(minor) << 16 | u64::from(patch) << 8;
+    let build = &release.build;
+    let at = build.find(|c: char| c.is_ascii_uppercase())?;
+    let train = u64::from(build.as_bytes()[at] - b'A');
+    let (darwin, daily) = (
+        build[..at].parse::<u16>().ok()?,
+        build[at + 1..].parse::<u16>().ok()?,
+    );
+    if daily >= 2048 {
+        return None;
+    }
+    let number = u64::from(darwin) << 21 | train << 16 | u64::from(daily) << 5;
+    Some(Dictionary::from_iter([
+        ("BuildVersionStampAsNumber", Value::from(number)),
+        ("BuildVersionStampAsString", Value::from(build.as_str())),
+        ("SystemVersionStampAsNumber", Value::from(system)),
+        (
+            "SystemVersionStampAsString",
+            Value::from(release.version.as_str()),
+        ),
+    ]))
+}
+
+/// Whether Setup Assistant is on the guest's screen, in front of everything.
+pub fn setup_assistant_runs(inst: &Instance) -> Result<bool> {
+    // The brackets keep pgrep from finding the shell that runs it.
+    let out = crate::ops::ssh(inst, "pgrep -f '[S]etup Assistant.app/Contents/MacOS/'")?;
+    match out.status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => bail!(
+            "could not check for Setup Assistant: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ),
+    }
+}
+
 fn strings(v: &[&str]) -> Value {
     Value::Array(v.iter().map(|s| Value::from(*s)).collect())
 }
 
 /// Write the user `agent` (an administrator who logs in at boot, with SSH on) into the Data
 /// volume mounted at `root`, as Setup Assistant would have.
-fn create_user(root: &Path, hash: &Hash) -> Result<()> {
+fn create_user(root: &Path, hash: &Hash, release: &vz::RestoreImage) -> Result<()> {
     let node = root.join("private/var/db/dslocal/nodes/Default");
     // Closed to others, and on a volume without owners to this user too.
     for dir in [node.clone(), node.join("users"), node.join("groups")] {
@@ -426,16 +515,23 @@ fn create_user(root: &Path, hash: &Hash) -> Result<()> {
         std::fs::create_dir_all(home.join(dir))?;
     }
     std::fs::write(home.join(".CFUserTextEncoding"), "0x1F5:0x0:0x0\n")?;
-    let seen: Dictionary = [
-        "DidSeeCloudSetup",
-        "DidSeePrivacy",
-        "DidSeeSiriSetup",
-        "DidSeeTouchIDSetup",
-        "DidSeeTrueToneSetup",
-    ]
-    .into_iter()
-    .map(|k| (k.to_string(), Value::from(true)))
-    .collect();
+    let mut seen: Dictionary = SEEN
+        .into_iter()
+        .map(|k| (k.to_string(), Value::from(true)))
+        .collect();
+    for (key, value) in [
+        ("LastSeenBuddyBuildVersion", &release.build),
+        ("LastSeenCloudProductVersion", &release.version),
+    ] {
+        seen.insert(key.into(), Value::from(value.as_str()));
+    }
+    seen.insert(
+        "MiniBuddyShouldLaunchToResumeSetup".into(),
+        Value::from(false),
+    );
+    if let Some(stamp) = login_stamp(release) {
+        update(&home.join("Library/Preferences/loginwindow.plist"), stamp)?;
+    }
     for path in [
         home.join("Library/Preferences/com.apple.SetupAssistant.plist"),
         root.join("Library/Preferences/com.apple.SetupAssistant.plist"),
@@ -632,23 +728,30 @@ enum Step {
     Line(&'static str, u64),
 }
 
-/// Turn off SIP in Recovery's Terminal. `ask_user` is for releases whose csrutil asks for a
-/// user name before the password. Recovery opens on a row of icons with Options, two to the
-/// right of the disk, or on a language list, where the same keys choose the first language.
-fn sip_steps(ask_user: bool) -> Vec<Step> {
-    let mut steps = vec![
-        Step::Keys(&[key::RIGHT], 1),
-        Step::Keys(&[key::RIGHT], 1),
-        Step::Keys(&[key::RETURN], 15),
+/// Turn off SIP in Recovery's Terminal. The Mac starts on a row of icons with Options, two to
+/// the right of the disk. `language` is for a Recovery that then lists languages, the one it
+/// would use chosen.
+fn sip_steps(language: bool) -> Vec<Step> {
+    let mut steps = vec![Step::Keys(&[key::RIGHT], 1), Step::Keys(&[key::RIGHT], 1)];
+    if language {
+        steps.extend([
+            Step::Keys(&[key::RETURN], 30),
+            Step::Keys(&[key::RETURN], 45),
+        ]);
+    } else {
+        steps.push(Step::Keys(&[key::RETURN], 15));
+    }
+    steps.extend([
         // Shift-Command-T opens Terminal.
         Step::Keys(&[key::SHIFT, key::COMMAND, 't' as u32], 10),
         Step::Line("csrutil disable", 10),
         Step::Line("y", 10),
-    ];
-    if ask_user {
-        steps.push(Step::Line("agent", 10));
-    }
-    steps.extend([Step::Line("agent", 20), Step::Line("halt", 0)]);
+        // The user's name, then its password. A csrutil that asks for the password only has it
+        // with the first, and the shell answers the second with an error.
+        Step::Line("agent", 10),
+        Step::Line("agent", 20),
+        Step::Line("halt", 0),
+    ]);
     steps
 }
 
@@ -657,13 +760,22 @@ fn disable_sip(inst: &Instance) -> Result<()> {
         return Ok(());
     }
     log!("turning off System Integrity Protection in Recovery");
-    // Which prompts there are depends on the release, and a slow Mac can miss a key.
-    for (attempt, ask_user) in [false, true, false, true].into_iter().enumerate() {
+    // Whether there is a language list varies, and a slow Mac can miss a key.
+    for (attempt, language) in [false, true, false, true].into_iter().enumerate() {
+        // Without this Recovery may ask for a language, or take this Mac's with its keyboard,
+        // which types other letters. Set each time: a failed attempt can have chosen another.
+        let set = crate::ops::ssh(inst, "sudo -n nvram prev-lang:kbd=en-US:0")?;
+        if !set.status.success() {
+            log!(
+                "could not set Recovery's language: {}",
+                String::from_utf8_lossy(&set.stderr).trim()
+            );
+        }
         qemu::stop(inst)?;
         vz::start(inst, Boot::Recovery)?;
         std::thread::sleep(Duration::from_secs(60 + 30 * (attempt as u64 / 2)));
         let shot = cache_dir().join("macos-recovery.png");
-        let typed = type_steps(inst, &sip_steps(ask_user), &shot);
+        let typed = type_steps(inst, &sip_steps(language), &shot);
         // `halt` ends the VM; if the keys went elsewhere it is still up.
         let deadline = Instant::now() + Duration::from_secs(60);
         while inst.running() && Instant::now() < deadline {
@@ -813,7 +925,20 @@ mod tests {
         .unwrap();
 
         let hash = Hash::new().unwrap();
-        create_user(&root, &hash).unwrap();
+        create_user(&root, &hash, &release("26.6.2", "25G83")).unwrap();
+        let prefs = root.join("Users/agent/Library/Preferences");
+        let stamp = read(&prefs.join("loginwindow.plist")).unwrap();
+        let text = |d: &Dictionary, k: &str| d.get(k).unwrap().as_string().unwrap().to_string();
+        assert_eq!(text(&stamp, "BuildVersionStampAsString"), "25G83");
+        for path in [
+            prefs.join("com.apple.SetupAssistant.plist"),
+            root.join("Library/Preferences/com.apple.SetupAssistant.plist"),
+        ] {
+            let seen = read(&path).unwrap();
+            assert_eq!(text(&seen, "LastSeenBuddyBuildVersion"), "25G83");
+            assert_eq!(text(&seen, "LastSeenCloudProductVersion"), "26.6.2");
+            assert_eq!(seen.get("DidSeePrivacy"), Some(&Value::from(true)));
+        }
         let user = read(&node.join("users/agent.plist")).unwrap();
         assert_eq!(user.get("uid"), Some(&strings(&["501"])));
         assert_eq!(user.get("generateduid"), Some(&strings(&[&hash.uuid])));
@@ -841,8 +966,49 @@ mod tests {
         );
         assert!(root.join("private/var/db/.AppleSetupDone").exists());
         // uid 501 is taken now: a second run must not make a second user of it.
-        assert!(create_user(&root, &hash).is_err());
+        assert!(create_user(&root, &hash, &release("26.6.2", "25G83")).is_err());
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    fn release(version: &str, build: &str) -> vz::RestoreImage {
+        vz::RestoreImage {
+            url: String::new(),
+            version: version.into(),
+            build: build.into(),
+            supported: true,
+        }
+    }
+
+    #[test]
+    fn stamps_the_last_login_as_loginwindow_does() {
+        // Both numbers as a macOS 27.0 guest has them (from trycua's lume, PR 4027).
+        let stamp = login_stamp(&release("27.0", "26A428")).unwrap();
+        let number = |k: &str| stamp.get(k).unwrap().as_unsigned_integer();
+        assert_eq!(number("BuildVersionStampAsNumber"), Some(54_539_648));
+        assert_eq!(number("SystemVersionStampAsNumber"), Some(452_984_832));
+        // Builds of a form nobody has checked, and no versions at all.
+        for (version, build) in [
+            ("27.0", "26A5288h"),
+            ("27.0", "26"),
+            ("27.0", "A1"),
+            ("27.0", ""),
+            ("27.x", "26A428"),
+            ("", "26A428"),
+        ] {
+            assert!(
+                login_stamp(&release(version, build)).is_none(),
+                "{version} {build}"
+            );
+        }
+    }
+
+    #[test]
+    fn prepare_writes_the_same_notes_for_setup_assistant() {
+        let prepare = include_str!("../guests/macos/prepare.sh");
+        let words: Vec<&str> = prepare.split(|c: char| !c.is_alphanumeric()).collect();
+        for key in SEEN {
+            assert!(words.contains(&key), "prepare.sh lacks {key}");
+        }
     }
 
     #[test]
@@ -869,20 +1035,21 @@ mod tests {
 
     #[test]
     fn recovery_steps_type_the_password_last_but_one() {
-        for ask in [false, true] {
-            let lines: Vec<&str> = sip_steps(ask)
+        for language in [false, true] {
+            let steps = sip_steps(language);
+            let returns = steps
+                .iter()
+                .filter(|s| matches!(s, Step::Keys(k, _) if *k == [key::RETURN]))
+                .count();
+            assert_eq!(returns, if language { 2 } else { 1 });
+            let lines: Vec<&str> = steps
                 .iter()
                 .filter_map(|s| match s {
                     Step::Line(t, _) => Some(*t),
                     Step::Keys(..) => None,
                 })
                 .collect();
-            let expected: &[&str] = if ask {
-                &["csrutil disable", "y", "agent", "agent", "halt"]
-            } else {
-                &["csrutil disable", "y", "agent", "halt"]
-            };
-            assert_eq!(lines, expected);
+            assert_eq!(lines, ["csrutil disable", "y", "agent", "agent", "halt"]);
         }
     }
 
