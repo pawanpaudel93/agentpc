@@ -8,6 +8,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
+use crate::host::Arch;
 use crate::instance::{Image, Instance, Os, cache_dir, home, images_dir, instances_dir, ssh_key};
 use crate::ops::{run, ssh, wait_ready};
 use crate::{log, qemu};
@@ -166,6 +167,7 @@ impl Drop for BuildGuard {
 
 /// `build`, for a caller already holding the image lock.
 pub(crate) fn build_locked(image: &Image, iso: Option<PathBuf>) -> Result<()> {
+    check_buildable(image)?;
     let os = image.os;
     if !image.instances()?.is_empty() {
         bail!("VMs of {image} depend on it; rm them first");
@@ -935,6 +937,40 @@ pub fn outdated(image: &Image) -> Option<String> {
          current one (a few minutes; delete its VMs first)",
         crate::setup::cmd_name()
     ))
+}
+
+/// Fail if `image` is for another processor type than this computer's: it could only be
+/// emulated, which is far too slow to use. One that doesn't record its type is taken to fit.
+pub fn check_arch(image: &Image) -> Result<()> {
+    match read_info(image) {
+        Some(info) => require_host_arch(image, &info.arch),
+        None => Ok(()),
+    }
+}
+
+/// `check_arch`, for an image recording the architecture `arch`.
+pub fn require_host_arch(image: &Image, arch: &str) -> Result<()> {
+    match Arch::parse(arch) {
+        Some(a) if a != Arch::HOST => bail!(
+            "the {image} image is for {} processors and this {} has an {} one",
+            a.name(),
+            crate::host::NAME,
+            Arch::HOST.name()
+        ),
+        _ => Ok(()),
+    }
+}
+
+/// Fail where `image` can't be built: the setup disks of Ubuntu and Windows are made with
+/// macOS's tools, and every build installs an ARM64 system.
+pub(crate) fn check_buildable(image: &Image) -> Result<()> {
+    if Arch::HOST != Arch::Arm64 {
+        bail!("agentpc can't build {} images yet", Arch::HOST.name());
+    }
+    if !crate::host::MACOS && image.os != Os::Arch {
+        bail!("agentpc can't build {} images on Linux yet", image.os);
+    }
+    Ok(())
 }
 
 pub fn read_info(image: &Image) -> Option<ImageInfo> {

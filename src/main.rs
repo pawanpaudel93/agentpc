@@ -2,6 +2,7 @@
 
 mod execution;
 mod guest;
+mod host;
 mod image;
 mod instance;
 mod jobs;

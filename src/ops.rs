@@ -259,7 +259,8 @@ pub fn forward(
     // Something else on that port would answer the readiness check below in the tunnel's place.
     if std::net::TcpListener::bind(("127.0.0.1", host_port)).is_err() {
         bail!(
-            "127.0.0.1:{host_port} is in use on this Mac; pick another host port (or leave it out)"
+            "127.0.0.1:{host_port} is in use on this {}; pick another host port (or leave it out)",
+            crate::host::NAME
         );
     }
     let log_path = dir.join(format!("{host_port}.log"));
@@ -662,7 +663,10 @@ fn check_memory(want_gb: u32) -> Result<()> {
         return Ok(());
     };
     if u64::from(want_gb) > total_gb {
-        bail!("requested {want_gb} GB RAM but the Mac has only {total_gb} GB");
+        bail!(
+            "requested {want_gb} GB RAM but the {} has only {total_gb} GB",
+            crate::host::NAME
+        );
     }
     let running: u64 = Instance::list()
         .unwrap_or_default()
@@ -672,8 +676,9 @@ fn check_memory(want_gb: u32) -> Result<()> {
         .sum();
     if running + u64::from(want_gb) > total_gb {
         log!(
-            "warning: running VMs would use {} GB RAM, over the Mac's {total_gb} GB",
-            running + u64::from(want_gb)
+            "warning: running VMs would use {} GB RAM, over the {}'s {total_gb} GB",
+            running + u64::from(want_gb),
+            crate::host::NAME
         );
     }
     Ok(())
@@ -1065,6 +1070,9 @@ fn clone_image_disk(inst: &Instance) -> Result<()> {
 /// First `create` from an image: fetch it (Ubuntu, Arch), or say how to build it (Windows,
 /// macOS).
 fn provision_image(image: &Image) -> Result<()> {
+    if image.os == Os::Windows {
+        crate::image::check_buildable(image)?;
+    }
     match image.os {
         Os::Ubuntu | Os::Arch => {
             let _lock = crate::instance::image_lock(image)?;
@@ -1106,6 +1114,9 @@ pub(crate) fn fetch_image_locked(image: &Image) -> Result<()> {
         // A dated build exists only in the registry; building here would make today's.
         if image.pinned() {
             return Err(e.context(format!("downloading the pinned build {image} failed")));
+        }
+        if crate::image::check_buildable(image).is_err() {
+            return Err(e.context(format!("getting the {image} image failed")));
         }
         // A failed snapshot leaves a downloaded but unusable image; rebuild it too.
         let what = if image.exists() {

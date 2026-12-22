@@ -4,7 +4,7 @@
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use hmac::{Hmac, KeyInit, Mac};
@@ -46,18 +46,41 @@ pub fn open_created(result: Result<String>, requested: bool) -> Result<String> {
             bail!("the local viewer is unavailable");
         }
         // noVNC's URL can contain a VNC credential; never echo it or opener diagnostics.
-        let status = Command::new("open")
+        let opener = if crate::host::MACOS {
+            "open"
+        } else {
+            "xdg-open"
+        };
+        let child = Command::new(opener)
             .arg(at)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .status()
+            .spawn()
             .context("launch default browser")?;
-        if !status.success() {
-            bail!("default browser launcher failed");
-        }
-        Ok(())
+        browser_opened(child, OPENER_TIMEOUT)
     })
+}
+
+/// How long the browser launcher may take to report a failure.
+const OPENER_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Whether the launcher worked. On some Linux desktops `xdg-open` becomes the browser itself and
+/// ends with it, so one still running after `limit` has opened the page.
+fn browser_opened(mut child: std::process::Child, limit: Duration) -> Result<()> {
+    let deadline = Instant::now() + limit;
+    while Instant::now() < deadline {
+        if let Some(status) = child.try_wait()? {
+            if !status.success() {
+                bail!("default browser launcher failed");
+            }
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // Reap it when it ends, for a long-lived parent (the MCP server).
+    std::thread::spawn(move || child.wait());
+    Ok(())
 }
 
 fn after_create(
@@ -72,7 +95,10 @@ fn after_create(
             .next()
             .context("created VM has no name")?;
         if open(name).is_err() {
-            info.push_str("\n  warning: VM is ready, but its viewer could not be opened in the Mac's default browser");
+            info.push_str(&format!(
+                "\n  warning: VM is ready, but its viewer could not be opened in the {}'s default browser",
+                crate::host::NAME
+            ));
         }
     }
     Ok(info)

@@ -95,6 +95,17 @@ installer works too. Installer options:
 
 To build from source instead, see [Development](#development).
 
+### Linux hosts (in progress)
+
+agentpc builds on ARM64 and x86_64 Linux and starts VMs with KVM there, but isn't ready for use yet:
+
+- There is no Linux release or installer: build it from source, and install QEMU, its UEFI
+  firmware and `qemu-img` from your distribution (`agentpc doctor` names the packages and checks
+  `/dev/kvm`).
+- VMs run on the computer's own processor type. The published Ubuntu and Arch images are ARM64,
+  so an x86_64 computer has no images to start yet.
+- Windows and Ubuntu images can't be built on Linux yet.
+
 ## Quick start
 
 **Ubuntu:**
