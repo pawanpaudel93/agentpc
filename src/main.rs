@@ -1,4 +1,4 @@
-//! agentpc: instant, resettable Windows, macOS, Ubuntu and Arch Linux ARM desktop VMs for AI agents on Apple Silicon Macs.
+//! agentpc: instant, resettable Windows, macOS, Ubuntu and Arch Linux ARM desktop VMs for AI agents on Apple Silicon Macs and Linux computers.
 
 mod execution;
 mod guest;
@@ -68,10 +68,10 @@ enum Cmd {
         /// CPUs (default 4); a non-default count cold-boots
         #[arg(long)]
         cpus: Option<u32>,
-        /// No internet or access to this Mac (SSH, the viewer and forwarded ports still work)
+        /// No internet or access to this computer (SSH, the viewer and forwarded ports still work)
         #[arg(long)]
         offline: bool,
-        /// Open the ready VM's desktop viewer in this Mac's default browser
+        /// Open the ready VM's desktop viewer in this computer's default browser
         #[arg(long, visible_alias = "open-in-browser")]
         open: bool,
     },
@@ -144,11 +144,11 @@ enum Cmd {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         command: Vec<String>,
     },
-    /// Copy files between this Mac and a VM: `agentpc cp ./app.msi windows-1:Downloads/`
+    /// Copy files between this computer and a VM: `agentpc cp ./app.msi windows-1:Downloads/`
     Cp {
-        /// Source: a path on this Mac, or <vm>:<path>
+        /// Source: a path on this computer, or <vm>:<path>
         src: String,
-        /// Destination: a path on this Mac, or <vm>:<path>
+        /// Destination: a path on this computer, or <vm>:<path>
         dst: String,
     },
     /// Forward 127.0.0.1:<host_port> to a port inside a running VM (free port if omitted).
@@ -158,7 +158,7 @@ enum Cmd {
         name: String,
         /// Port a server listens on inside the VM (omit with --list/--rm)
         guest_port: Option<u16>,
-        /// Port on this Mac (default: a free one)
+        /// Port on this computer (default: a free one)
         host_port: Option<u16>,
         /// List this VM's active forwards instead of adding one
         #[arg(long)]
@@ -222,7 +222,7 @@ enum Cmd {
         #[arg(long)]
         check: bool,
     },
-    /// Check prerequisites: Apple Silicon, macOS and QEMU versions, free disk, images
+    /// Check prerequisites: processor and system, virtualization, QEMU version, free disk, images
     Doctor,
     /// Print a shell completion script: agentpc completions zsh > ~/.zfunc/_agentpc
     Completions {
@@ -263,7 +263,7 @@ Images are <os>-<version>; a bare os means the default version.
   windows-11-25h2             Windows 11 25H2 Home/Pro (default: windows, windows-11)
   windows-11-24h2             Windows 11 24H2 Home/Pro (archive mirror)
   windows-11-23h2             Windows 11 23H2 Home/Pro (archive mirror)
-  macos-<major>               macOS 14 or newer, no newer than this Mac's (default: this Mac's release)
+  macos-<major>               macOS 14 or newer, no newer than this Mac's (default: this Mac's release; on Linux 15 or 26, default 15)
   arch-rolling                Arch Linux ARM (default: arch), installed from an Ubuntu helper VM
   arch-rolling-x86apps        Arch that also runs x86_64/i386 Linux programs, through FEX (arch-x86apps)
 Dated builds (ubuntu-24.04-YYYYMMDD, arch-rolling-x86apps-YYYYMMDD, ...) can only be pulled.
@@ -541,7 +541,7 @@ fn ensure_path() {
     unsafe { std::env::set_var("PATH", dirs.join(":")) };
 }
 
-/// `agentpc cp` endpoints: `<vm>:<path>` inside a VM, anything else on this Mac.
+/// `agentpc cp` endpoints: `<vm>:<path>` inside a VM, anything else on this computer.
 fn copy(src: &str, dst: &str) -> Result<String> {
     let guest = |arg: &str| {
         arg.split_once(':')
