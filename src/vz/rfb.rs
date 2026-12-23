@@ -69,6 +69,8 @@ pub mod key {
     pub const SHIFT: u32 = 0xffe1;
     /// Command: Apple's server takes Alt for it.
     pub const COMMAND: u32 = 0xffe9;
+    /// The same key on QEMU's server: its keyboard's Windows key.
+    pub const SUPER: u32 = 0xffeb;
 }
 
 /// How long the server may take to answer.
@@ -266,7 +268,7 @@ impl Client {
                     for row in 0..rows {
                         let line = self.read_vec(usize::from(w) * 4)?;
                         let y = usize::from(y) + usize::from(row);
-                        for (i, px) in line.chunks_exact(4).enumerate() {
+                        for (i, px) in line.as_chunks::<4>().0.iter().enumerate() {
                             let x = usize::from(x) + i;
                             if x < size.0.into() && y < size.1.into() {
                                 let at = (y * usize::from(size.0) + x) * 3;
@@ -331,7 +333,7 @@ fn respond(mut challenge: [u8; 16], password: &str) -> [u8; 16] {
         *k = b.reverse_bits();
     }
     let des = des::Des::new(&key.into());
-    for half in challenge.chunks_exact_mut(8) {
+    for half in challenge.as_chunks_mut::<8>().0 {
         let mut block = Block::<des::Des>::default();
         block.copy_from_slice(half);
         des.encrypt_block(&mut block);
@@ -498,7 +500,14 @@ mod tests {
             .port();
         let _child = Kill(
             Command::new(qemu)
-                .args(["-machine", "virt", "-cpu", "max", "-S", "-nodefaults"])
+                .args([
+                    "-machine",
+                    crate::host::Arch::HOST.machine(),
+                    "-cpu",
+                    "max",
+                    "-S",
+                    "-nodefaults",
+                ])
                 .args([
                     "-device",
                     "ramfb",

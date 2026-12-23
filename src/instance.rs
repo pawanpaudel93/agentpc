@@ -53,7 +53,8 @@ pub enum Os {
     /// Arch Linux ARM: an XFCE desktop set up like the Ubuntu guest, but with pacman and
     /// Chromium.
     Arch,
-    /// macOS, in Apple's Virtualization framework instead of QEMU (see `vz`).
+    /// macOS: on a Mac in Apple's Virtualization framework (see `vz`), on x86_64 Linux in QEMU
+    /// (see `macos_x86`).
     Macos,
 }
 
@@ -62,8 +63,9 @@ pub const ARCH_VERSION: &str = "rolling";
 
 /// The oldest macOS release agentpc makes VMs of: also the oldest host that can run them.
 pub const MACOS_MIN: u32 = 14;
-/// What a bare `macos` means where the host's own release can't be read (not a Mac).
-const MACOS_FALLBACK: u32 = 26;
+/// What a bare `macos` means on Linux, or where a Mac's own release can't be read. In QEMU
+/// macOS 26 is reported to be much slower than 15.
+const MACOS_FALLBACK: u32 = if crate::host::MACOS { 26 } else { 15 };
 
 /// The major release of the macOS this runs on (`26` for 26.5.1), if it is a Mac.
 pub fn host_macos_major() -> Option<u32> {
@@ -105,13 +107,16 @@ impl Os {
         }
     }
 
+    /// Whether VMs of this OS run in Apple's Virtualization framework (`vz`): macOS on a Mac.
+    /// All others run in QEMU.
+    pub fn in_vz(self) -> bool {
+        self == Os::Macos && crate::host::MACOS
+    }
+
     /// The extension of this OS's disks. QEMU guests have qcow2 overlays; Apple's framework
     /// only takes raw images, which are sparse files copied as APFS clones.
     pub fn disk_ext(self) -> &'static str {
-        match self {
-            Os::Macos => "img",
-            Os::Windows | Os::Ubuntu | Os::Arch => "qcow2",
-        }
+        if self.in_vz() { "img" } else { "qcow2" }
     }
 
     /// The name of the disk in an instance's directory and in its checkpoints'.
@@ -432,13 +437,20 @@ impl FromStr for Os {
     }
 }
 
-/// Per-slot host ports. Kept in an uncommon 47xxx range so they don't collide with the
-/// dev servers people run on 22/8000/5900. Slot n (1..=50) gets `<base>+n` in each band.
-/// (47100+n was Windows-MCP's, for images built by agentpc 0.1.0; left unused so the other
+/// Per-slot host ports. Kept in an uncommon range so they don't collide with the dev servers
+/// people run on 22/8000/5900, and below the range the system gives outgoing connections
+/// (from 49152 on macOS, 32768 on Linux), where any local connection could hold a VM's port
+/// when it starts. Slot n (1..=50) gets `<base>+n` in each band.
+/// (BASE+100+n was Windows-MCP's, for images built by agentpc 0.1.0; left unused so the other
 /// bands keep their numbers.)
-const SSH_BASE: u16 = 47000;
-const WS_BASE: u16 = 47200;
-const VNC_BASE: u16 = 47300;
+const PORT_BASE: u16 = if cfg!(target_os = "macos") {
+    47000
+} else {
+    23000
+};
+const SSH_BASE: u16 = PORT_BASE;
+const WS_BASE: u16 = PORT_BASE + 200;
+const VNC_BASE: u16 = PORT_BASE + 300;
 
 /// The host ports a slot occupies, for slot-selection bind tests.
 fn slot_host_ports(slot: u16) -> [u16; 3] {
@@ -658,8 +670,8 @@ impl Instance {
 
     /// Our QEMU's pid, or `None` if the pid file is missing or stale. A stale file (the
     /// process is gone, or the pid was recycled by something that isn't our QEMU) is
-    /// removed, so an old pid can't make `running()` report a VM that isn't there. When `ps`
-    /// can't run, the answer is None but the file stays: the VM may well be ours.
+    /// removed, so an old pid can't make `running()` report a VM that isn't there. When that
+    /// can't be told, the answer is None but the file stays: the VM may well be ours.
     pub fn pid(&self) -> Option<i32> {
         let pid: i32 = read_trimmed(&self.pid_file()).ok()?.parse().ok()?;
         // SAFETY: signal 0 only checks that the process exists.
@@ -674,14 +686,11 @@ impl Instance {
     }
 
     /// Whether `pid` is a QEMU process (or, for macOS, the helper `vz` runs or installs a VM
-    /// in) launched for this instance, guarding signals against a recycled pid. None when `ps`
-    /// can't run.
+    /// in) launched for this instance, guarding signals against a recycled pid. None when
+    /// that can't be told.
     fn pid_is_our_qemu(&self, pid: i32) -> Option<bool> {
-        let out = std::process::Command::new("ps")
-            .args(["-ww", "-o", "command=", "-p", &pid.to_string()])
-            .output()
-            .ok()?;
-        Some(self.is_our_command(&String::from_utf8_lossy(&out.stdout)))
+        let cmd = crate::host::command_line(pid).ok()?;
+        Some(self.is_our_command(&cmd))
     }
 
     /// Whether the command line `cmd` is such a process's: its argv names this instance's dir.
@@ -1109,8 +1118,12 @@ pub fn free_disk_bytes(path: &Path) -> Option<u64> {
     Some(avail_kb * 1024)
 }
 
-/// Total physical RAM in bytes (`sysctl hw.memsize`). `None` if it can't be read.
+/// Total physical RAM in bytes (`sysctl hw.memsize`, or `/proc/meminfo` on Linux). `None` if it
+/// can't be read.
 pub fn host_mem_bytes() -> Option<u64> {
+    if !crate::host::MACOS {
+        return crate::host::meminfo_total(&std::fs::read_to_string("/proc/meminfo").ok()?);
+    }
     let out = std::process::Command::new("sysctl")
         .args(["-n", "hw.memsize"])
         .output()
@@ -1148,7 +1161,15 @@ mod tests {
             assert!(e.contains(&format!("port {port} is in use")), "{e}");
             assert!(!super::port_free(port));
             drop(l);
-            super::require_port_free(port).unwrap();
+            // A process another test is just starting can still hold a copy of the socket.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !super::port_free(port) {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "port {port} stays taken"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
         }
     }
 
@@ -1286,6 +1307,16 @@ mod tests {
         for s in 1..=50 {
             for p in slot_host_ports(s) {
                 assert!(seen.insert(p), "port {p} reused");
+                // Where the system starts picking ports for outgoing connections.
+                let outgoing = if cfg!(target_os = "macos") {
+                    49152
+                } else {
+                    32768
+                };
+                assert!(
+                    p < outgoing,
+                    "port {p} can be taken by any local connection"
+                );
             }
         }
     }
@@ -1347,13 +1378,14 @@ mod tests {
     }
 
     #[test]
-    fn macos_disks_are_raw_images() {
+    fn macos_disks_are_raw_images_on_a_mac_only() {
         let name = |p: std::path::PathBuf| p.file_name().unwrap().to_string_lossy().into_owned();
+        let ext = if crate::host::MACOS { "img" } else { "qcow2" };
         let i: Image = "macos-26".parse().unwrap();
-        assert_eq!(name(i.disk()), "macos-26.img");
-        assert_eq!(name(i.snapshot_disk()), "macos-26.snapshot.img");
+        assert_eq!(name(i.disk()), format!("macos-26.{ext}"));
+        assert_eq!(name(i.snapshot_disk()), format!("macos-26.snapshot.{ext}"));
         assert_eq!(name(i.identity()), "macos-26.identity");
-        assert_eq!(Os::Macos.disk_name(), "disk.img");
+        assert_eq!(Os::Macos.disk_name(), format!("disk.{ext}"));
         assert_eq!(Os::Ubuntu.disk_name(), "disk.qcow2");
     }
 

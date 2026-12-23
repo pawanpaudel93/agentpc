@@ -3,7 +3,7 @@ name = "agentpc"
 version = "0.1.12"
 edition = "2024"
 rust-version = "1.88"
-description = "Instant, resettable Windows, macOS, Ubuntu and Arch Linux ARM desktop VMs for AI agents on Apple Silicon Macs (CLI + MCP server)"
+description = "Instant, resettable Windows, macOS, Ubuntu and Arch Linux ARM desktop VMs for AI agents on Apple Silicon Macs and Linux (CLI + MCP server)"
 license = "MIT"
 repository = "https://github.com/pawanpaudel93/agentpc"
 homepage = "https://github.com/pawanpaudel93/agentpc"
@@ -17,6 +17,7 @@ base64 = "0.23.1"
 clap = { version = "4.6.7", features = ["derive"] }
 clap_complete = "4"
 des = "0.9"
+fatfs = { version = "0.3.6", default-features = false, features = ["std", "alloc"] }
 futures = "0.3.34"
 hmac = "0.13.0"
 plist = "1.11"
@@ -31,6 +32,7 @@ tiny_http = "0.12.0"
 tokio = { version = "1.53.1", features = ["full"] }
 tokio-tungstenite = "0.30"
 toml_edit = "0.25.15"
+zip = { version = "9.7.3", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 # macOS VMs run in Apple's Virtualization framework (src/vz/host.rs).
 [target.'cfg(target_os = "macos")'.dependencies]

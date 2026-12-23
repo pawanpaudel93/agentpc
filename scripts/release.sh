@@ -1,7 +1,7 @@
 #!/bin/sh
 # Cut an agentpc release from this Mac: scripts/release.sh X.Y.Z [--dry-run] [-y]
 #
-# Bumps the version, runs the CI checks, builds dist/ (binary tarball, MCP bundle,
+# Bumps the version, runs the CI checks, builds dist/ (macOS and Linux tarballs, MCP bundle,
 # .sha256 files, filled-in server.json), then commits, tags, pushes main and the tag,
 # and creates the GitHub Release with those assets. Uses your existing `gh` login.
 #
@@ -13,6 +13,8 @@ set -eu
 
 REPO="pawanpaudel93/agentpc"
 TARGET="aarch64-apple-darwin"
+# Static, so they run on any Linux distribution. zig compiles and links them on the Mac.
+LINUX_TARGETS="aarch64-unknown-linux-musl x86_64-unknown-linux-musl"
 # Files that record the version (manifest.json's is filled at pack time instead).
 VERSION_FILES="Cargo.toml Cargo.lock server.json plugin/.claude-plugin/plugin.json .claude-plugin/marketplace.json
 site/index.html site/cli.html site/guide.html site/mcp.html"
@@ -56,8 +58,12 @@ DIST="$ROOT/dist"
 # --- preconditions ---------------------------------------------------------
 [ "$(uname -s)" = "Darwin" ] && [ "$(uname -m)" = "arm64" ] ||
   die "releases are built on an Apple Silicon Mac (native arm64 shell)."
-for tool in git cargo jq node npx shasum tar codesign gh; do
+for tool in git cargo jq node npx shasum tar file codesign gh; do
   has "$tool" || die "$tool is required."
+done
+{ has cargo-zigbuild && has zig; } || die "the Linux builds need zig: brew install zig cargo-zigbuild"
+for t in $LINUX_TARGETS; do
+  [ -d "$(rustc --print sysroot)/lib/rustlib/$t" ] || die "run: rustup target add $LINUX_TARGETS"
 done
 gh auth status >/dev/null 2>&1 || die "gh is not logged in; run: gh auth login"
 
@@ -156,19 +162,30 @@ codesign --verify "$BIN" || die "codesign verification failed for $BIN"
 GOT=$("$BIN" --version)
 [ "$GOT" = "agentpc $VERSION" ] || die "built binary reports '$GOT', expected 'agentpc $VERSION'."
 
+for t in $LINUX_TARGETS; do
+  say "Building $t"
+  cargo zigbuild --release --locked --target "$t"
+  file "target/$t/release/agentpc" | grep -q 'ELF.*static' || die "the $t binary is not a static Linux one."
+done
+
 # --- dist/ -----------------------------------------------------------------
 rm -rf "$DIST"
 mkdir -p "$DIST"
 # No AppleDouble (._*) files in the archives.
 export COPYFILE_DISABLE=1
 
-NAME="agentpc-$VERSION-$TARGET"
-say "Packaging $NAME.tar.gz"
-mkdir -p "$DIST/$NAME"
-cp "$BIN" LICENSE README.md "$DIST/$NAME/"
-tar -C "$DIST" -czf "$DIST/$NAME.tar.gz" "$NAME"
-rm -rf "${DIST:?}/$NAME"
-(cd "$DIST" && shasum -a 256 "$NAME.tar.gz" >"$NAME.tar.gz.sha256")
+ASSETS=""
+for t in $TARGET $LINUX_TARGETS; do
+  NAME="agentpc-$VERSION-$t"
+  say "Packaging $NAME.tar.gz"
+  mkdir -p "$DIST/$NAME"
+  cp "target/$t/release/agentpc" LICENSE README.md "$DIST/$NAME/"
+  # Linux's tar warns about each of the Mac's extended attributes.
+  tar --no-xattrs -C "$DIST" -czf "$DIST/$NAME.tar.gz" "$NAME"
+  rm -rf "${DIST:?}/$NAME"
+  (cd "$DIST" && shasum -a 256 "$NAME.tar.gz" >"$NAME.tar.gz.sha256")
+  ASSETS="$ASSETS dist/$NAME.tar.gz dist/$NAME.tar.gz.sha256"
+done
 
 MCPB="agentpc-$VERSION.mcpb"
 say "Packaging $MCPB"
@@ -186,7 +203,7 @@ jq --arg v "$VERSION" --arg url "https://github.com/$REPO/releases/download/$TAG
   '.version = $v | .packages[0].identifier = $url | .packages[0].fileSha256 = $sha' \
   server.json >"$DIST/server.json"
 
-ASSETS="dist/$NAME.tar.gz dist/$NAME.tar.gz.sha256 dist/$MCPB dist/$MCPB.sha256 dist/server.json"
+ASSETS="${ASSETS# } dist/$MCPB dist/$MCPB.sha256 dist/server.json"
 
 # --- release notes ----------------------------------------------------------
 # gh's --generate-notes lists merged PRs, and this repo commits straight to main, so build

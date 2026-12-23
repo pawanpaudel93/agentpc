@@ -307,21 +307,29 @@ struct Hash {
 impl Hash {
     fn new() -> Result<Self> {
         use std::io::Read;
-        let mut r = [0u8; 48];
+        let mut r = [0u8; 32];
         std::fs::File::open("/dev/urandom")?.read_exact(&mut r)?;
-        let hex: String = r[32..].iter().map(|b| format!("{b:02X}")).collect();
         Ok(Self {
-            salt: r[..32].try_into()?,
-            uuid: format!(
-                "{}-{}-4{}-A{}-{}",
-                &hex[..8],
-                &hex[8..12],
-                &hex[13..16],
-                &hex[17..20],
-                &hex[20..32]
-            ),
+            salt: r,
+            uuid: random_uuid()?,
         })
     }
+}
+
+/// A version 4 UUID.
+pub(crate) fn random_uuid() -> Result<String> {
+    use std::io::Read;
+    let mut r = [0u8; 16];
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut r)?;
+    let hex: String = r.iter().map(|b| format!("{b:02X}")).collect();
+    Ok(format!(
+        "{}-{}-4{}-A{}-{}",
+        &hex[..8],
+        &hex[8..12],
+        &hex[13..16],
+        &hex[17..20],
+        &hex[20..32]
+    ))
 }
 
 const ROUNDS: u32 = 50_000;
@@ -863,7 +871,7 @@ fn type_steps(inst: &Instance, steps: &[Step], shot: &Path) -> Result<()> {
     Ok(())
 }
 
-fn wait_key_login(inst: &Instance, limit: Duration) -> Result<()> {
+pub(crate) fn wait_key_login(inst: &Instance, limit: Duration) -> Result<()> {
     let deadline = Instant::now() + limit;
     while !crate::ops::ssh(inst, "true")?.status.success() {
         if !inst.running() {

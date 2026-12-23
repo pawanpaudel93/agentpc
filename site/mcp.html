@@ -6,12 +6,12 @@
     <title>Desktop MCP Server Setup and Tools | agentpc</title>
     <meta
       name="description"
-      content="Connect Claude Code, Codex, Cursor and other MCP clients to agentpc. Create, control, screenshot and reset Windows, macOS and Linux desktop VMs on Apple Silicon."
+      content="Connect Claude Code, Codex, Cursor and other MCP clients to agentpc. Create, control, screenshot and reset Windows, macOS and Linux desktop VMs on a Mac or Linux."
     />
     <meta property="og:title" content="Desktop MCP Server Setup and Tools | agentpc" />
     <meta
       property="og:description"
-      content="Connect Claude Code, Codex, Cursor and other MCP clients to agentpc. Create, control, screenshot and reset Windows, macOS and Linux desktop VMs on Apple Silicon."
+      content="Connect Claude Code, Codex, Cursor and other MCP clients to agentpc. Create, control, screenshot and reset Windows, macOS and Linux desktop VMs on a Mac or Linux."
     />
     <meta property="og:type" content="website" />
     <meta property="og:image" content="https://agentpc.pawanpaudel.com.np/og.png" />
@@ -19,7 +19,7 @@
     <meta property="og:url" content="https://agentpc.pawanpaudel.com.np/mcp" />
     <link rel="canonical" href="https://agentpc.pawanpaudel.com.np/mcp" />
     <meta name="twitter:title" content="Desktop MCP Server Setup and Tools | agentpc" />
-    <meta name="twitter:description" content="Connect Claude Code, Codex, Cursor and other MCP clients to agentpc. Create, control, screenshot and reset Windows, macOS and Linux desktop VMs on Apple Silicon." />
+    <meta name="twitter:description" content="Connect Claude Code, Codex, Cursor and other MCP clients to agentpc. Create, control, screenshot and reset Windows, macOS and Linux desktop VMs on a Mac or Linux." />
     <meta name="twitter:image" content="https://agentpc.pawanpaudel.com.np/og.png" />
     <meta property="og:image:alt" content="agentpc — desktop VMs for AI agents" />
     <meta name="theme-color" content="#1b1f4b" />
@@ -436,7 +436,8 @@ tool_timeout_sec = 900</code></pre>
             </p>
             <h3>Guest tips</h3>
             <p>
-              All guests are ARM64. On Windows, x64/x86 apps run through Prism (~2–4× slower; no x64 drivers).
+              On an x86_64 Linux computer guests are x86_64 too and run x86 programs directly, so the rest of
+              this paragraph doesn't apply there. On a Mac or ARM64 Linux, guests are ARM64. On Windows, x64/x86 apps run through Prism (~2–4× slower; no x64 drivers).
               For x86_64 and i386 Linux programs, create <code translate="no">ubuntu</code> or <code translate="no">arch</code>
               with <code translate="no">version: "x86apps"</code>: they run through FEX, about 2× slower (Node 6–7×).
               Go programs work; amd64 containers run with <code translate="no">docker run --platform linux/amd64</code>
@@ -627,7 +628,7 @@ get_job_status  { "name": "ubuntu-1", "id": 1, "cursor": "&lt;next_cursor&gt;", 
             </table>
             <p>
               That approves every agentpc tool, including <code translate="no">upload_file</code> and
-              <code translate="no">download_file</code>, which read and write files on your Mac. The VMs
+              <code translate="no">download_file</code>, which read and write files on your computer. The VMs
               themselves are throwaway: <code translate="no">reset_vm</code> undoes anything done inside one.
             </p>
             <p>
@@ -638,7 +639,7 @@ get_job_status  { "name": "ubuntu-1", "id": 1, "cursor": "&lt;next_cursor&gt;", 
               <code translate="no">wait_for_service</code>,
               <code translate="no">list_forwards</code> and <code translate="no">read_vm_log</code> are read-only.
               Tools that discard or overwrite state are marked destructive, including
-              <code translate="no">download_file</code>, which writes to your Mac.
+              <code translate="no">download_file</code>, which writes to your computer.
               <code translate="no">start_vm</code>, <code translate="no">stop_vm</code> and <code translate="no">stop_job</code> are idempotent.
             </p>
           </section>

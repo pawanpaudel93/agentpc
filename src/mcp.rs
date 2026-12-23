@@ -29,11 +29,38 @@ use serde_json::json;
 use crate::execution::{self, Cancel, Captured, Mode, Probe, RecoveryAction, Reply, drain_ends};
 #[cfg(test)]
 use crate::execution::{CAPTURE_KEEP, clip};
+use crate::host::Arch;
 use crate::instance::{Image, Instance, Os};
 use crate::{jobs, ops, qemu, readiness};
 
+/// What `INSTRUCTIONS` says about programs for other processors, from its first words to its last.
+/// It holds on ARM64 only.
+const ARM64_GUESTS: (&str, &str) = (
+    "All guests are ARM64.",
+    "hardware (fast; needs macOS 15+) or emulated.\n",
+);
+const X86_64_GUESTS: &str = "\
+Guests are x86_64, like this computer, so x86_64 programs and containers run directly at full
+speed: ignore the x86apps version, which is for ARM64 computers. i386 programs on Ubuntu need
+sudo dpkg --add-architecture i386 && sudo apt update, then their libraries (libc6:i386).
+";
+
+/// `INSTRUCTIONS`, for a computer of type `arch`.
+fn instructions(arch: Arch) -> String {
+    let (first, last) = ARM64_GUESTS;
+    match (INSTRUCTIONS.find(first), INSTRUCTIONS.find(last)) {
+        (Some(start), Some(end)) if arch == Arch::X86_64 => format!(
+            "{}{X86_64_GUESTS}{}",
+            &INSTRUCTIONS[..start],
+            &INSTRUCTIONS[end + last.len()..]
+        )
+        .replace("Arch Linux ARM", "Arch Linux"),
+        _ => INSTRUCTIONS.into(),
+    }
+}
+
 const INSTRUCTIONS: &str = "\
-Controls instant, resettable Windows, macOS, Ubuntu and Arch Linux ARM desktop VMs on this Mac. Treat
+Controls instant, resettable Windows, macOS, Ubuntu and Arch Linux ARM desktop VMs on this computer. Treat
 VMs as throwaway sandboxes. If list_vms shows an OS or image that create_vm's options don't
 list, your tool definitions predate an agentpc update: reconnect the agentpc MCP server.
 
@@ -76,7 +103,7 @@ A macOS guest (os \"macos\") has bash with passwordless sudo, Safari and Google 
 {\"bundle_id\": \"com.google.Chrome\", \"urls\": [\"<url>\"]}; prefer bundle_id to name). Homebrew
 and the Xcode tools are not installed. System Integrity Protection is off. Apple allows two
 running macOS VMs per Mac: stop or delete one before starting a third. Only the user can build
-the image (agentpc image build macos).
+the image (agentpc image build macos, which on Linux first says what it needs).
 
 Desktop tools come from cua-driver on every OS: launch_app returns a pid and window_ids;
 get_window_state(pid, window_id) returns numbered elements and a snapshot_id to pass with
@@ -175,17 +202,17 @@ Rules:
   does not prove which process serves the port, and there is no ownership check. Waiting never stops, restarts
   or signals the service or the job, and cancelling it only stops probing, but each probe makes
   short-lived connections (and one GET), so it can consume a one-shot listener.
-- Reach a server in the VM from the Mac with forward_port (works even for servers bound to the
+- Reach a server in the VM from this computer with forward_port (works even for servers bound to the
   guest's own 127.0.0.1, or on macOS ::1); it returns a 127.0.0.1:<port> address and lasts until the VM stops.
   For a UDP server pass protocol: \"udp\"; it must listen on 0.0.0.0 (on Windows, also allow
   the port in its firewall: New-NetFirewallRule -Direction Inbound -Protocol UDP -LocalPort <port>
   -Action Allow). list_forwards /
-  delete_forward manage them. From inside the guest, 10.0.2.2 reaches this Mac.
+  delete_forward manage them. From inside the guest, 10.0.2.2 reaches this computer.
 - Don't start a Windows image build yourself -- if no Windows image exists, ask the user to
   build one (~12 min).
 - Output from run_command is trimmed to the first and last 10,000 characters per stream
   (output_truncated says so); write big output to a file in the VM and download_file it.
-- Don't put real credentials or secrets into a VM; VMs are reachable from anything on this Mac.
+- Don't put real credentials or secrets into a VM; VMs are reachable from anything on this computer.
 ";
 
 pub async fn serve() -> Result<()> {
@@ -477,13 +504,13 @@ struct CreateArgs {
     /// ubuntu, windows, macos or arch. Optional with from_checkpoint; if given there, it (and version)
     /// must name the source VM's image.
     os: Option<OsArg>,
-    /// Default: ubuntu 24.04, windows 11, macos this Mac's release, arch rolling. Ubuntu: any release, e.g. "22.04", "26.04";
-    /// "x86apps" (or "22.04-x86apps"; x86apps is for 22.04 and 24.04 only) is Ubuntu that also runs
+    /// Default: ubuntu 24.04, windows 11, macos this Mac's own release (15 on Linux), arch rolling. Ubuntu: any release, e.g. "22.04", "26.04";
+    /// "x86apps" (ARM64 computers only; or "22.04-x86apps"; x86apps is for 22.04 and 24.04 only) is Ubuntu that also runs
     /// x86_64 and i386 Linux programs; "24.04-YYYYMMDD" pins a published build (download-only).
     /// Windows: "11-25h2", "11-24h2" or "11-23h2". Omitted, Windows uses 25H2, or the newest
     /// installed Windows 11 image if 25H2 isn't built. Arch: the default, "rolling"; "x86apps"
     /// (Arch that also runs x86 Linux programs); or a pinned download, "rolling-YYYYMMDD" /
-    /// "rolling-x86apps-YYYYMMDD". macOS: a major release, e.g. "26"; omitted, it is this Mac's,
+    /// "rolling-x86apps-YYYYMMDD". macOS: a major release, e.g. "26"; omitted, it is this Mac's (15 on Linux),
     /// or the newest installed macOS image if that isn't built.
     version: Option<String>,
     /// VM name: up to 64 letters, digits, ".", "-" or "_" (default "<os>-<n>"). With a name,
@@ -496,11 +523,11 @@ struct CreateArgs {
     /// CPUs (default 4; macOS needs 2). A non-default count boots cold, like memory_gb.
     #[schemars(range(min = 1, max = 16))]
     cpus: Option<u32>,
-    /// Cut the VM off from the internet and this Mac; run_command, files, the desktop tools
+    /// Cut the VM off from the internet and this computer; run_command, files, the desktop tools
     /// and forward_port (TCP only) still work. For testing offline behaviour or untrusted software.
     #[serde(default)]
     offline: bool,
-    /// Open the ready VM's desktop viewer in the Mac's default browser (not inside the guest).
+    /// Open the ready VM's desktop viewer in this computer's default browser (not inside the guest).
     /// Default false. Per-call only; a launch failure warns without failing VM creation.
     #[serde(default)]
     open_in_browser: bool,
@@ -585,7 +612,7 @@ fn default_timeout() -> u64 {
 #[derive(Deserialize, JsonSchema)]
 struct UploadArgs {
     name: String,
-    /// File or directory on this Mac (absolute, or relative to the server's working directory).
+    /// File or directory on this computer (absolute, or relative to the server's working directory).
     host_path: String,
     /// Destination in the VM; relative paths are under the agent user's home (e.g. "Downloads/");
     /// on Arch, /tmp is cleared at every boot.
@@ -597,7 +624,7 @@ struct DownloadArgs {
     name: String,
     /// File or directory in the VM; relative paths are under the agent user's home.
     guest_path: String,
-    /// Destination on this Mac (absolute, or relative to the server's working directory).
+    /// Destination on this computer (absolute, or relative to the server's working directory).
     host_path: String,
 }
 
@@ -623,7 +650,7 @@ struct ForwardArgs {
     name: String,
     /// Port a server listens on inside the VM.
     guest_port: u16,
-    /// Port on 127.0.0.1 of this Mac; a free one is picked if omitted.
+    /// Port on 127.0.0.1 of this computer; a free one is picked if omitted.
     host_port: Option<u16>,
     /// "tcp" (default) or "udp". A UDP forward reaches a server listening on the guest's
     /// 0.0.0.0 (its 10.0.2.15 address), not on its 127.0.0.1; not available on offline VMs.
@@ -646,7 +673,7 @@ struct DesktopArgs {
 #[derive(Deserialize, JsonSchema)]
 struct ScreenshotArgs {
     name: String,
-    /// Also write the PNG to this new file on this Mac (absolute, or relative to the server's
+    /// Also write the PNG to this new file on this computer (absolute, or relative to the server's
     /// working directory); an existing file is not overwritten.
     save_to: Option<String>,
 }
@@ -986,7 +1013,8 @@ impl Gateway {
         description = "Save the instance's disk and memory under a label (replacing an older one of that\n\
                           name). A running VM's guest first writes its pending data to disk (at most about\n\
                           10 s; if that fails the reply says \"not flushed\" and the checkpoint is still saved),\n\
-                          then pauses for a few seconds and carries on. Use before a risky step; restore_vm\n\
+                          then pauses for a few seconds (longer on Linux with ext4, which copies the whole disk)\n\
+                          and carries on. Use before a risky step; restore_vm\n\
                           returns to it in seconds, and create_vm(from_checkpoint) starts new VMs from it.",
         annotations(
             read_only_hint = false,
@@ -1050,7 +1078,7 @@ impl Gateway {
                 let png = qemu::screenshot(&inst, &inst.dir.join("screen.png"))?;
                 if let Some(dst) = save_to {
                     // A new file only (create_new also refuses a symlink there): this tool is
-                    // read-only, and save_to must not be a way to overwrite files on this Mac.
+                    // read-only, and save_to must not be a way to overwrite files on this computer.
                     use std::io::Write;
                     std::fs::OpenOptions::new()
                         .write(true)
@@ -1153,7 +1181,7 @@ impl Gateway {
 
     #[tool(
         title = "Upload file",
-        description = "Copy a file or directory from this Mac into a VM. Symbolic links in a directory are kept\n\
+        description = "Copy a file or directory from this computer into a VM. Symbolic links in a directory are kept\n\
                           for macOS VMs (so an app keeps its signature) and followed for the others.",
         annotations(
             read_only_hint = false,
@@ -1174,7 +1202,7 @@ impl Gateway {
 
     #[tool(
         title = "Download file",
-        description = "Copy a file or directory from a VM to this Mac. Symbolic links in a directory are kept\n\
+        description = "Copy a file or directory from a VM to this computer. Symbolic links in a directory are kept\n\
                           for macOS VMs (so an app keeps its signature), except that those leading out of the directory are left out and\n\
                           named; for the others they are followed.",
         annotations(
@@ -1196,7 +1224,7 @@ impl Gateway {
 
     #[tool(
         title = "Forward port",
-        description = "Make a server running inside a VM reachable from this Mac: forwards a port on\n\
+        description = "Make a server running inside a VM reachable from this computer: forwards a port on\n\
                           127.0.0.1 to the guest port until the VM stops. Returns the host address. TCP (default)\n\
                           reaches servers on the guest's own 127.0.0.1 (on macOS also ::1). protocol \"udp\" (game, DNS, QUIC, relay\n\
                           servers) needs the guest server listening on 0.0.0.0 (a Windows guest also needs an\n\
@@ -1530,7 +1558,7 @@ impl ServerHandler for Gateway {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("agentpc", env!("CARGO_PKG_VERSION")))
-            .with_instructions(INSTRUCTIONS)
+            .with_instructions(instructions(Arch::HOST))
     }
 }
 
@@ -2235,7 +2263,8 @@ $ps = "$d\{id}.ps1"; $log = "$d\{id}.log"; $exit = "$d\{id}.exit"; $task = 'agen
 # A BOM, or Windows PowerShell 5.1 reads the script as ANSI.
 [IO.File]::WriteAllText($ps, [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{b64}')), (New-Object Text.UTF8Encoding $true))
 $inner = "& '$ps' *>&1 | Out-File -Encoding utf8 '$log'; `$c = `$LASTEXITCODE; if (`$null -eq `$c) {{ `$c = 0 }}; Set-Content -Encoding utf8 '$exit' `$c"
-$a = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -ExecutionPolicy Bypass -Command `"$inner`""
+# Headless, or the job's console is a window on the desktop for as long as it runs.
+$a = New-ScheduledTaskAction -Execute 'conhost.exe' -Argument "--headless powershell.exe -NoProfile -ExecutionPolicy Bypass -Command `"$inner`""
 $p = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Highest
 $s = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
 Register-ScheduledTask -TaskName $task -Action $a -Principal $p -Settings $s -Force | Out-Null
@@ -2835,6 +2864,18 @@ fn reply(r: Result<Vec<ContentBlock>>) -> CallToolResult {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn instructions_describe_guests_of_this_computers_processor() {
+        use crate::host::Arch;
+        assert_eq!(super::instructions(Arch::Arm64), super::INSTRUCTIONS);
+        let x86 = super::instructions(Arch::X86_64);
+        assert!(x86.contains("Guests are x86_64"));
+        for arm in ["All guests are ARM64", "FEX", "Prism"] {
+            assert!(!x86.contains(arm), "{arm}");
+        }
+        assert!(x86.contains("An Arch Linux guest"), "cut too much");
+    }
+
     #[test]
     fn create_plans_come_from_os_version_or_a_checkpoint() {
         use super::{CreatePlan, OsArg, create_plan};

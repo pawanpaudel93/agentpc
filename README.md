@@ -3,17 +3,17 @@
 # agentpc
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-![Platform: macOS on Apple Silicon](https://img.shields.io/badge/platform-macOS%20%7C%20Apple%20Silicon-lightgrey)
+![Platform: macOS on Apple Silicon, Linux](https://img.shields.io/badge/platform-Apple%20Silicon%20%7C%20Linux-lightgrey)
 ![MCP server](https://img.shields.io/badge/MCP-server-8A2BE2)
 
-**Instant, resettable Windows, macOS, Ubuntu and Arch Linux ARM desktops for AI agents, on your Mac.**
+**Instant, resettable Windows, macOS, Ubuntu and Arch Linux ARM desktops for AI agents, on your Mac or Linux computer.**
 
 Website: <https://agentpc.pawanpaudel.com.np>
 
 agentpc gives AI agents (Claude Code, Claude Desktop, Codex, Cursor, Gemini CLI, VS Code, or
 any MCP client) real desktop computers to work in: create a VM in seconds, let the agent click,
 type, take screenshots and run commands, then reset it to a clean state. It is a single Rust
-binary that runs VMs with QEMU on Apple's hypervisor (macOS guests in Apple's Virtualization framework) and serves them to agents over MCP.
+binary that runs VMs with QEMU on Apple's hypervisor or Linux's KVM (on a Mac, macOS guests in Apple's Virtualization framework) and serves them to agents over MCP.
 
 ## Contents
 
@@ -61,6 +61,9 @@ binary that runs VMs with QEMU on Apple's hypervisor (macOS guests in Apple's Vi
 
 ## Requirements
 
+This is for a Mac; for Linux, see [Linux hosts](#linux-hosts). Elsewhere in these docs, "the Mac" is the
+computer agentpc runs on, whichever it is.
+
 | Requirement | Details |
 | --- | --- |
 | Hardware | Apple Silicon Mac (M1 or later; tested on M4) |
@@ -79,8 +82,8 @@ The installer:
 
 1. downloads the latest release and verifies its checksum,
 2. installs `agentpc` to `~/.local/bin` (no `sudo`) and adds it to your `PATH`,
-3. installs QEMU with Homebrew if it's missing (installing Homebrew first if needed, which
-   asks for your password once),
+3. installs QEMU if it's missing: with Homebrew on a Mac (installing Homebrew first if needed,
+   which asks for your password once), with `sudo` and the distribution's package manager on Linux,
 4. registers the MCP server with the agents it finds (`agentpc mcp-install`),
 5. checks everything with `agentpc doctor`.
 
@@ -94,6 +97,31 @@ installer works too. Installer options:
 | `AGENTPC_NO_MCP=1` | Skip registering the MCP server |
 
 To build from source instead, see [Development](#development).
+
+### Linux hosts
+
+The same installer works on x86_64 and ARM64 Linux, and `agentpc update` too. The binary is static, so it
+doesn't depend on the distribution.
+
+- **KVM.** VMs need `/dev/kvm`: virtualization turned on in the computer's firmware settings, or nested
+  virtualization in a VM. If you may not use it, `agentpc doctor` says how to join the `kvm` group.
+- **QEMU 8.2 or newer** (Ubuntu 24.04, Debian 13). The installer gets it, with its UEFI firmware, `qemu-img`, the
+  OpenSSH client and `xz`, from `apt`, `dnf` (Fedora; RHEL and its rebuilds don't package this QEMU), `pacman` or `zypper`. It prints the command before
+  running it; without one of these or `sudo` it says what to install.
+- **Claude Desktop** and VS Code are registered in `~/.config` (or `$XDG_CONFIG_HOME`).
+- Tested on x86_64 only so far, on an AMD processor; ARM64 Linux is built but untried.
+- VMs run on the computer's own processor type. The published Ubuntu and Arch images are ARM64;
+  on an x86_64 computer, the first `agentpc create ubuntu` or `agentpc create arch` builds an
+  x86_64 image instead (Arch is then Arch Linux itself, not Arch Linux ARM). Those run x86
+  programs directly, so they have no `x86apps` variants. On ARM64 those need an ARMv8.4 processor,
+  which a Raspberry Pi or an Ampere Altra isn't.
+- **Disk.** Checkpoints, restores and VMs made from a checkpoint copy the VM's disk. On Btrfs and XFS
+  that is instant and free; on ext4 it takes the disk's size, and a running VM is paused meanwhile.
+- Windows images are built from the ISO for the computer's processor type: `agentpc image build
+  windows` downloads Microsoft's x64 or ARM64 one. On x86_64 only 25H2 has a download; other
+  releases need `--iso <path>`. Unpacking the drivers needs `xz`.
+- macOS VMs are written for x86_64 computers only, and **not yet tried on a real one**. See
+  [macOS on Linux](#macos-on-linux).
 
 ## Quick start
 
@@ -359,7 +387,7 @@ doing anything, and carry on past a failure (exit status 1 if any failed). Every
 | Command | Description |
 | --- | --- |
 | `agentpc image pull <image>` | Download a published image, e.g. `ubuntu`, `ubuntu-22.04`, `ubuntu-x86apps`, `arch`, `arch-x86apps` or a pinned `ubuntu-24.04-YYYYMMDD` / `arch-rolling-YYYYMMDD`. Pulling again after a failure resumes, reusing the parts already verified |
-| `agentpc image build <image> [--iso <path>]` | Build an image locally (Ubuntu ~3 min, Arch ~6 min, `ubuntu-x86apps` ~8 min, `arch-x86apps` ~10 min, Windows ~12 min + ISO download, macOS ~30 min + ~18 GB download; for macOS `--iso` takes a restore image, `.ipsw`) |
+| `agentpc image build <image> [--iso <path>]` | Build an image locally (Ubuntu ~3 min, Arch ~6 min, `ubuntu-x86apps` ~8 min, `arch-x86apps` ~10 min, Windows ~12 min + ISO download, macOS ~30 min + ~18 GB download; for macOS `--iso` takes a restore image, `.ipsw`). macOS on x86_64 Linux needs `--accept-apple-license`, and its `--iso` is a `BaseSystem.dmg` |
 | `agentpc image ls` (`list`) | List local images with their OS versions |
 | `agentpc image info <image>` | Version, source, build date and desktop server of an image |
 | `agentpc image rm <image>…` (`delete`) | Delete local images (refused while VMs, or a build, pull or snapshot, use one) |
@@ -374,7 +402,7 @@ doing anything, and carry on past a failure (exit status 1 if any failed). Every
 | `agentpc mcp-install [clients…]` | Register the MCP server with agents (skips Claude Code when the plugin is installed; raises Codex's MCP timeouts so slow builds and boots don't trip it) |
 | `agentpc mcp-uninstall [clients…]` | Remove it from agents again |
 | `agentpc update [--check]` | Update to the latest release (checksum-verified; images and VMs are kept; `agentpc list` then marks images whose guest setup is older, and `agentpc image snapshot <image>` refreshes one). Alias: `upgrade`. If the binary's directory isn't writable, it suggests `sudo agentpc update` or reinstalling with `AGENTPC_INSTALL_DIR` |
-| `agentpc doctor` | Check prerequisites, with the macOS and QEMU versions (warns below macOS 15, where x86apps VMs get emulated TSO, and below QEMU 9.0) |
+| `agentpc doctor` | Check prerequisites, with the macOS and QEMU versions (warns below macOS 15, where x86apps VMs get emulated TSO, and below QEMU 9.0; on Linux QEMU below 8.2 is a failure) |
 | `agentpc clean [-n]` | Free disk space: downloads fetched again when needed (ISOs, cloud images, macOS restore images, the ~830 MB Arch Linux ARM tarball), leftovers of interrupted builds, pulls or checkpoints, and other versions' TSO libraries. Never touches images or VMs, and keeps what a running build, pull or push uses ("kept …"); lists images no VM uses |
 | `agentpc uninstall [--keep-data] [-y]` | Remove agentpc (see [Uninstalling](#uninstalling)) |
 | `agentpc completions <shell>` | Print tab completion for bash, zsh or fish, e.g. `agentpc completions zsh > ~/.zfunc/_agentpc` |
@@ -400,7 +428,7 @@ full name when the release matters, e.g. in test harnesses.
 | `arch` = `arch-rolling` | [Arch Linux ARM](https://archlinuxarm.org) (a community port of Arch), installed from its aarch64 tarball in an Ubuntu helper VM | `image pull` (automatic on first `create`; built locally, ~6 min, if the download fails) or `image build arch` (needs the Ubuntu image, fetched if missing) |
 | `arch-x86apps` = `arch-rolling-x86apps` | Arch Linux ARM that also runs x86_64 and i386 Linux programs (see [x86_64 Linux programs](#x86_64-linux-programs)) | `image pull` (automatic on first `create`; built locally, ~10 min, if the download fails) or `image build arch-x86apps` |
 | `windows-11-25h2` (`windows`) | Windows 11 25H2 (Home/Pro), 7.3 GB ISO from Microsoft | `image build windows` |
-| `windows-11-24h2`, `windows-11-23h2` | Earlier Windows 11 releases (Home/Pro) | `image build windows-11-23h2` |
+| `windows-11-24h2`, `windows-11-23h2` | Earlier Windows 11 releases (Home/Pro) | `image build windows-11-23h2` (on x86_64 Linux with `--iso <path>`) |
 | `windows-<name>` | Your own Windows 11 ARM64 Home/Pro ISO | `image build windows-<name> --iso <path>` |
 | `macos` = `macos-<your Mac's release>` | Apple's newest restore image of that release (~18 GB) | `image build macos` |
 | `macos-15`, `macos-26`, … | An older release (14 or newer, no newer than your Mac's) | `image build macos-15`; `--iso <file>.ipsw` for one agentpc knows no download for |
@@ -472,19 +500,20 @@ registry-side immutable tags, a tag check and creation are not atomic.
 
 | Variable | Default | Description |
 | --- | --- | --- |
-| `AGENTPC_HOME` | `~/.agentpc` | Where images, VMs, keys and caches live. macOS VMs need it on an APFS volume |
+| `AGENTPC_HOME` | `~/.agentpc` | Where images, VMs, keys and caches live. On a Mac, macOS VMs need it on an APFS volume |
+| `AGENTPC_APPLE_SMC_KEY` | what the file `~/.agentpc/apple-smc-key` holds | macOS on Linux only: the key itself, from your own Apple computer (see [macOS on Linux](#macos-on-linux)) |
 | `AGENTPC_IMAGE_REPO` | `ghcr.io/pawanpaudel93/agentpc` | Package for `image pull`/`push` (tagged by image name) |
 | `WIN_ISO` | an earlier download, a matching ISO in `~/Downloads`, else a download | Windows ISO used by `image build windows-…` without `--iso` |
 
 Each VM gets its own ports on `127.0.0.1`, derived from its slot number `n` (an existing VM
 moves to its new ports the next time it starts):
 
-| Port | Use |
-| --- | --- |
-| `47000 + n` | SSH |
-| `47200 + n` | noVNC WebSocket (for the viewer) |
-| `47300 + n` | VNC |
-| `8100` | Browser viewer, shared by all VMs |
+| On a Mac | On Linux | Use |
+| --- | --- | --- |
+| `47000 + n` | `23000 + n` | SSH |
+| `47200 + n` | `23200 + n` | noVNC WebSocket (for the viewer) |
+| `47300 + n` | `23300 + n` | VNC |
+| `8100` | `8100` | Browser viewer, shared by all VMs |
 
 The guest login is `agent` / `agent` for the desktop and `sudo`; SSH takes only agentpc's key
 (password logins are off). Each VM also has its own VNC password (see
@@ -503,8 +532,8 @@ The guest login is `agent` / `agent` for the desktop and `sudo`; SSH takes only 
   resume from that saved state instead of booting (~1 s / ~4 s instead of ~15 s / ~25 s). A
   `start` after `stop` is a normal boot; `reset` resumes a fresh copy again.
 - **Checkpoints.** A checkpoint pauses the VM for a few seconds, writes its memory to a file
-  and clones its disk (an APFS copy-on-write clone, so it costs nothing until the VM writes
-  more). Restoring resumes from them like a new VM does. Each checkpoint of a running VM
+  and clones its disk (a copy-on-write clone on APFS, Btrfs and XFS, so it costs nothing until the
+  VM writes more; on ext4 a full copy, during which the VM is paused). Restoring resumes from them like a new VM does. Each checkpoint of a running VM
   takes disk space about equal to the memory in use (3–4 GB for Windows); `agentpc checkpoint
   <name> <label> --delete` removes one, and deleting the VM removes all of them.
 - **VMs from a checkpoint.** `create --from <vm>/<label>` (MCP `from_checkpoint`) clones the
@@ -645,7 +674,7 @@ already running — then rerun the command. If its reply was `connection_lost` w
   Defender may quarantine a freshly built or unsigned test binary. Exclude your work directory
   with `Add-MpPreference -ExclusionPath C:\work`, or turn real-time monitoring off with
   `Set-MpPreference -DisableRealtimeMonitoring $true` (Tamper Protection may block the latter).
-- **x64 apps run through emulation.** The guest is Windows 11 ARM64. x64 and x86 programs
+- **x64 apps run through emulation** (not on x86_64 Linux). The guest is Windows 11 ARM64. x64 and x86 programs
   (installers, desktop apps, CLIs) run through Windows' built-in Prism emulation, roughly 2–4×
   slower than native; x64 drivers, kernel-mode software and anti-cheat don't run. Prefer an
   ARM64 build when a download offers one.
@@ -671,6 +700,37 @@ already running — then rerun the command. If its reply was `connection_lost` w
 - **Images stay on your Mac.** Apple's license doesn't allow redistributing them, so `image pull` and
   `image push` refuse macOS.
 
+### macOS on Linux
+
+Experimental: the build has only been run with a stand-in for macOS, not with macOS itself.
+
+**Apple's license allows macOS only on Apple-branded computers**, and in VMs only on ones already
+running macOS. agentpc includes no Apple software; whether you may do this on your computer is for
+you to know, and the build doesn't start without `--accept-apple-license`.
+
+An x86_64 computer needs:
+
+- a processor with AVX2 (Intel from 2013 on, AMD Ryzen), KVM, and 90 GB of free disk;
+- KVM set to ignore unknown processor registers: `echo 'options kvm ignore_msrs=1' | sudo tee
+  /etc/modprobe.d/agentpc-kvm.conf`, then restart;
+- the 64-character key from your Apple computer's SMC chip, in `~/.agentpc/apple-smc-key` or
+  `$AGENTPC_APPLE_SMC_KEY`. agentpc doesn't include it.
+
+```sh
+agentpc image build macos --accept-apple-license   # macOS 15; macos-26 is the only other release
+agentpc create macos
+```
+
+The build gets Recovery from Apple's server and checks Apple's signature (or takes your own
+`BaseSystem.dmg` with `--iso`), and Recovery downloads and installs macOS. If unpacking it fails,
+install `dmg2img`. VMs start through [OpenCore](https://github.com/acidanthera/OpenCorePkg), which
+agentpc downloads and checks.
+
+If saved memory doesn't bring macOS back on your computer, the build notices: VMs then boot instead
+of resuming, and checkpoints keep the disk only. The two-VM limit and the tips above
+about the guest itself apply too; the APFS, login and release ones are for Macs.
+macOS on ARM64 Linux isn't supported.
+
 ### Arch guest tips
 
 - **Packages:** `sudo pacman -Syu --noconfirm <pkg>` (Arch doesn't support partial upgrades).
@@ -680,7 +740,9 @@ already running — then rerun the command. If its reply was `connection_lost` w
 
 ### x86_64 Linux programs
 
-The Ubuntu and Arch guests are arm64. For x86_64 (and i386) Linux programs, create a VM from
+On an x86_64 Linux computer the guests run these directly, so this section doesn't apply.
+
+On other computers the Ubuntu and Arch guests are arm64. For x86_64 (and i386) Linux programs, create a VM from
 the `ubuntu-x86apps` or `arch-x86apps` image (`agentpc create ubuntu-x86apps`, or `create_vm`
 with `version: "x86apps"`). It adds [FEX](https://fex-emu.com), which translates each x86 program
 to arm64 as it runs; the kernel and desktop stay native. Run the program directly (`./tool`).
@@ -796,7 +858,7 @@ MCP server remains responsive. It then races named creates, starts, stops and de
 and checks killed-session orphan recovery and graceful session shutdown. It uses only
 uniquely named task-owned VMs, deletes them afterward, and refuses to start when
 unrelated running orphan VMs could be reaped. Logs omit raw MCP responses and
-viewer credentials. CI checks its syntax; VM tests run locally on Apple Silicon.
+viewer credentials. CI checks its syntax; run it locally, on a Mac or Linux.
 
 Run the smoke test after changing guest scripts, the desktop driver or the MCP gateway (rebuild
 the affected images first). It checks that guests open apps without first-run dialogs, that the
@@ -809,8 +871,9 @@ describes the code layout for contributors and coding agents.
 <summary>Releasing (maintainers)</summary>
 
 1. On an up-to-date, clean `main`, run `scripts/release.sh X.Y.Z` (needs `gh` logged in,
-   Node for `npx`, and `jq`). It sets the version everywhere (skipped when `Cargo.toml` is
-   already at X.Y.Z), runs the CI checks, builds `dist/` (binary tarball, MCP bundle
+   Node for `npx`, `jq`, and for the Linux builds `brew install zig cargo-zigbuild` and
+   `rustup target add aarch64-unknown-linux-musl x86_64-unknown-linux-musl`). It sets the version everywhere (skipped when `Cargo.toml` is
+   already at X.Y.Z), runs the CI checks, builds `dist/` (a tarball each for macOS, ARM64 Linux and x86_64 Linux, MCP bundle
    `agentpc-X.Y.Z.mcpb`, their `.sha256` files, a filled-in `server.json` and `NOTES.md`,
    the release notes grouped from the Conventional Commit subjects since the last tag), then
    asks before it commits `chore: release vX.Y.Z`, tags `vX.Y.Z`, pushes `main` and the tag,

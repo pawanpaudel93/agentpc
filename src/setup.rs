@@ -6,6 +6,7 @@ use std::process::{Command, Stdio};
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 
+use crate::host::{Arch, MACOS, app_config_dir};
 use crate::image::find_windows_iso;
 use crate::instance::{Image, Os, home};
 use crate::log;
@@ -13,7 +14,13 @@ use crate::qemu::{edk2, which};
 
 const SERVER: &str = "agentpc";
 /// How the docs tell people to get QEMU; reused in hints so they match install.sh.
+#[cfg(target_os = "macos")]
 pub const QEMU_HINT: &str = "install: curl -fsSL https://agentpc.pawanpaudel.com.np/install.sh | sh   (or: brew install qemu)";
+/// On Linux, QEMU, its UEFI firmware and `qemu-img` are separate packages.
+#[cfg(all(not(target_os = "macos"), target_arch = "aarch64"))]
+pub const QEMU_HINT: &str = "install: sudo apt install qemu-system-arm qemu-efi-aarch64 qemu-utils   (Fedora: sudo dnf install qemu-system-aarch64 edk2-aarch64 qemu-img; Arch: sudo pacman -S qemu-full edk2-aarch64)";
+#[cfg(all(not(target_os = "macos"), not(target_arch = "aarch64")))]
+pub const QEMU_HINT: &str = "install: sudo apt install qemu-system-x86 ovmf qemu-utils   (Fedora: sudo dnf install qemu-system-x86 edk2-ovmf qemu-img; Arch: sudo pacman -S qemu-full edk2-ovmf)";
 const DEFAULT_CLIENTS: [&str; 6] = [
     "claude",
     "claude-desktop",
@@ -31,7 +38,7 @@ fn user_home() -> PathBuf {
 /// executable, otherwise the full path to the running binary. MCPB-bundle and one-off
 /// downloads aren't on PATH, so a bare `agentpc` in a hint would fail for them.
 pub fn cmd_name() -> String {
-    let exe = std::env::current_exe().ok();
+    let exe = crate::host::current_exe().ok();
     let same = |a: &Path, b: &Path| std::fs::canonicalize(a).ok() == std::fs::canonicalize(b).ok();
     match (exe, which("agentpc")) {
         (Some(exe), Some(on_path)) if same(&exe, &on_path) => "agentpc".into(),
@@ -268,7 +275,7 @@ pub fn mcp_install(clients: &[String]) -> Result<()> {
     if let Some(c) = clients.iter().find(|c| !DEFAULT_CLIENTS.contains(c)) {
         bail!("unknown client '{c}' ({})", DEFAULT_CLIENTS.join("|"));
     }
-    let exe = std::env::current_exe().context("locate agentpc binary")?;
+    let exe = crate::host::current_exe().context("locate agentpc binary")?;
     let bin = std::fs::canonicalize(&exe)
         .unwrap_or(exe)
         .to_string_lossy()
@@ -294,7 +301,7 @@ pub fn mcp_install(clients: &[String]) -> Result<()> {
                 )?;
             }
             "claude-desktop" => {
-                let dir = home.join("Library/Application Support/Claude");
+                let dir = app_config_dir(&home).join("Claude");
                 if !dir.is_dir() {
                     log!("skip claude-desktop (not installed)");
                     continue;
@@ -313,7 +320,7 @@ pub fn mcp_install(clients: &[String]) -> Result<()> {
                     register_cmd("codex", &["mcp", "add", SERVER, "--", &bin, "mcp"], false)?;
                 }
                 codex_set_timeouts()?;
-                // Approving every tool is the user's call (download_file writes to this Mac),
+                // Approving every tool is the user's call (download_file writes to this computer),
                 // so say how rather than set it.
                 log!(
                     "codex asks before each desktop action; to approve {SERVER}'s tools up front, \
@@ -358,14 +365,7 @@ pub fn mcp_install(clients: &[String]) -> Result<()> {
 /// Free GB on the volume holding `p` (or its nearest existing ancestor).
 fn free_gb(p: &Path) -> Option<u64> {
     let dir = p.ancestors().find(|a| a.exists())?;
-    let out = Command::new("df").arg("-g").arg(dir).output().ok()?;
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .nth(1)?
-        .split_whitespace()
-        .nth(3)?
-        .parse()
-        .ok()
+    Some(crate::instance::free_disk_bytes(dir)? >> 30)
 }
 
 pub fn doctor() -> Result<bool> {
@@ -387,42 +387,65 @@ pub fn doctor() -> Result<bool> {
     };
 
     println!("host:");
-    check("Apple Silicon", std::env::consts::ARCH == "aarch64", "");
     let macos = macos_version();
-    check(
-        &match &macos {
-            Some(v) => format!("macOS {v}"),
-            None => "macOS".into(),
-        },
-        std::env::consts::OS == "macos",
-        "",
-    );
+    if MACOS {
+        check("Apple Silicon", Arch::HOST == Arch::Arm64, "");
+        check(
+            &match &macos {
+                Some(v) => format!("macOS {v}"),
+                None => "macOS".into(),
+            },
+            true,
+            "",
+        );
+    } else {
+        check(&format!("Linux {}", Arch::HOST.name()), true, "");
+        // macOS comes with it; a small Linux installation may not.
+        check(
+            "ssh",
+            which("ssh").is_some() && which("ssh-keygen").is_some(),
+            "install the OpenSSH client (openssh-client, openssh-clients or openssh)",
+        );
+        let kvm = crate::host::check_acceleration();
+        let problem = kvm.as_ref().err().map(|e| e.to_string());
+        check("KVM", kvm.is_ok(), &problem.unwrap_or_default());
+    }
     // hvf_tso.c needs macOS 15's Hypervisor API; older hosts fall back to FEX's emulation.
     if let Some(v) = &macos
         && version_below(v, (15, 0))
     {
         println!("  warn x86apps VMs use emulated TSO (hardware TSO needs macOS 15+)");
     }
-    let qemu_ok = edk2().is_ok();
+    let qemu_ok = edk2().is_ok() && (MACOS || which("qemu-img").is_some());
     let qemu_version = qemu_ok.then(qemu_version).flatten();
+    let too_old = qemu_version
+        .as_deref()
+        .filter(|v| version_below(v, QEMU_MIN));
     check(
         &match &qemu_version {
             Some(v) => format!("qemu {v}"),
             None => "qemu".into(),
         },
-        qemu_ok,
-        QEMU_HINT,
+        qemu_ok && (MACOS || too_old.is_none()),
+        &too_old.map_or(QEMU_HINT.into(), qemu_too_old),
     );
-    if let Some(v) = &qemu_version
-        && version_below(v, QEMU_MIN)
-    {
+    if !MACOS && qemu_ok {
+        check(
+            &format!("qemu display device ({})", crate::qemu::DISPLAY_DEVICE),
+            crate::qemu::has_display_device(),
+            "install your distribution's package for it (qemu-hw-display-virtio-gpu-pci on Arch \
+             and openSUSE, qemu-device-display-virtio-gpu-pci on Fedora)",
+        );
+    }
+    if MACOS && let Some(v) = too_old {
         println!(
-            "  warn qemu {v} is older than {}.{}; saving and resuming VMs may fail — upgrade with: brew upgrade qemu",
+            "  warn qemu {v} is older than {}.{}; saving and resuming VMs may fail — upgrade \
+             with: brew upgrade qemu",
             QEMU_MIN.0, QEMU_MIN.1
         );
     }
     // An x86_64 QEMU (e.g. from a Rosetta brew) can't use HVF here; warn but don't fail.
-    if qemu_ok && !qemu_is_arm64() {
+    if MACOS && qemu_ok && !qemu_is_arm64() {
         println!(
             "  warn qemu is not an arm64 build — VMs will be slow or fail; reinstall with: brew install qemu"
         );
@@ -439,7 +462,8 @@ pub fn doctor() -> Result<bool> {
     match find_windows_iso(Os::Windows.default_version(), None).filter(|p| p.is_file()) {
         Some(p) => println!("  ok   Windows ISO: {}", p.display()),
         None => println!(
-            "  ok   Windows ISO: none yet; image build downloads it from Microsoft (7.3 GB)"
+            "  ok   Windows ISO: none yet; image build downloads it from Microsoft ({:.1} GB)",
+            crate::image::windows_isos(Arch::HOST)[0].size as f64 / 1e9
         ),
     }
 
@@ -458,8 +482,15 @@ pub fn doctor() -> Result<bool> {
             }
         } else {
             let hint = match os {
+                _ if !crate::image::can_build(os) => {
+                    println!("  info {os}: not available on this computer yet");
+                    continue;
+                }
                 Os::Windows => format!("{cmd} image build windows"),
+                // Only ARM64 images are published.
+                Os::Ubuntu if Arch::HOST != Arch::Arm64 => format!("{cmd} image build ubuntu"),
                 Os::Ubuntu => format!("{cmd} image pull ubuntu (or {cmd} image build ubuntu)"),
+                Os::Arch if Arch::HOST != Arch::Arm64 => format!("{cmd} image build arch"),
                 Os::Arch => format!("{cmd} image pull arch (or {cmd} image build arch)"),
                 Os::Macos => format!("{cmd} image build macos"),
             };
@@ -469,11 +500,31 @@ pub fn doctor() -> Result<bool> {
     Ok(all_ok)
 }
 
-/// The oldest QEMU `doctor` doesn't warn about. VMs are saved and resumed through `file:`
-/// migration URIs (`migrate`, `-incoming file:`, QEMU 8.1+) and screenshots use
-/// `screendump` PNG output (7.1+); 9.0 is the conservative floor over both, and what
-/// has been tested with HVF.
-const QEMU_MIN: (u32, u32) = (9, 0);
+/// The oldest QEMU `doctor` doesn't complain about. VMs are saved and resumed through `file:`
+/// migration URIs (`migrate`, `-incoming file:`, QEMU 8.2+) and screenshots use
+/// `screendump` PNG output (7.1+); on a Mac 9.0 is the conservative floor over
+/// both, and what has been tested with HVF. Linux distributions still ship 8.2 (Ubuntu 24.04).
+const QEMU_MIN: (u32, u32) = if MACOS { (9, 0) } else { (8, 2) };
+
+/// Fail where QEMU is too old to save a VM's memory, before the work that would end in it. On a
+/// Mac `doctor` only warns.
+pub(crate) fn check_qemu_version() -> Result<()> {
+    if let Some(v) = qemu_version()
+        && !MACOS
+        && version_below(&v, QEMU_MIN)
+    {
+        bail!("{}", qemu_too_old(&v));
+    }
+    Ok(())
+}
+
+fn qemu_too_old(v: &str) -> String {
+    format!(
+        "QEMU {v} can't save and resume VMs; agentpc needs {}.{} or newer (Ubuntu 24.04 and \
+         Debian 13 have it)",
+        QEMU_MIN.0, QEMU_MIN.1
+    )
+}
 
 /// The host's macOS version, e.g. "15.7.1".
 fn macos_version() -> Option<String> {
@@ -485,7 +536,7 @@ fn macos_version() -> Option<String> {
     (out.status.success() && !v.is_empty()).then_some(v)
 }
 
-/// QEMU's version, from the first line of `qemu-system-aarch64 --version`.
+/// QEMU's version, from the first line of its `--version`.
 fn qemu_version() -> Option<String> {
     let bin = crate::qemu::qemu_bin().ok()?;
     let out = Command::new(bin).arg("--version").output().ok()?;
@@ -578,15 +629,14 @@ pub fn mcp_uninstall(clients: &[String]) -> Result<()> {
                         })
             }
             "claude-desktop" => json_unregister(
-                &home.join("Library/Application Support/Claude/claude_desktop_config.json"),
+                &app_config_dir(&home).join("Claude/claude_desktop_config.json"),
                 "mcpServers",
             )?,
             "cursor" => json_unregister(&home.join(".cursor/mcp.json"), "mcpServers")?,
             "gemini" => json_unregister(&home.join(".gemini/settings.json"), "mcpServers")?,
-            "vscode" => json_unregister(
-                &home.join("Library/Application Support/Code/User/mcp.json"),
-                "servers",
-            )?,
+            "vscode" => {
+                json_unregister(&app_config_dir(&home).join("Code/User/mcp.json"), "servers")?
+            }
             _ => unreachable!(),
         };
         if removed {
@@ -991,12 +1041,12 @@ pub fn clean(dry_run: bool) -> Result<String> {
     Ok(out)
 }
 
-/// Remove agentpc from this Mac: VMs stopped, agent registrations undone, data (unless
+/// Remove agentpc from this computer: VMs stopped, agent registrations undone, data (unless
 /// `keep_data`) and the binary deleted. Shared tools (QEMU, Homebrew, the PATH line) stay.
 pub fn uninstall(keep_data: bool, yes: bool) -> Result<()> {
     use std::io::{IsTerminal, Write};
     let data = home();
-    let exe = std::env::current_exe().context("locate agentpc binary")?;
+    let exe = crate::host::current_exe().context("locate agentpc binary")?;
     println!("This removes:");
     println!(
         "  - the agentpc MCP server from Claude Code, Claude Desktop, Codex, Cursor, Gemini, VS Code"
@@ -1072,8 +1122,9 @@ pub fn uninstall(keep_data: bool, yes: bool) -> Result<()> {
             println!("  - the PATH line for {dir} in {}", p.display());
         }
     }
-    if which("qemu-system-aarch64").is_some() {
-        println!("  - QEMU (brew uninstall qemu, if nothing else needs it)");
+    if which(Arch::HOST.qemu()).is_some() {
+        let how = if MACOS { "brew uninstall qemu, " } else { "" };
+        println!("  - QEMU ({how}if nothing else needs it)");
     }
     println!("  - the Claude plugin, if you added it: /plugin uninstall agentpc@agentpc");
     Ok(())
@@ -1441,7 +1492,8 @@ mod tests {
             Some("9.2.0")
         );
         assert_eq!(parse_qemu_version("garbage"), None);
-        assert!(version_below("8.2.1", QEMU_MIN));
+        assert!(version_below("8.1.5", QEMU_MIN));
+        assert_eq!(version_below("8.2.1", QEMU_MIN), MACOS);
         assert!(!version_below("9.0.0", QEMU_MIN));
         assert!(!version_below("11.1.1", QEMU_MIN));
         assert!(version_below("14.6.1", (15, 0)));

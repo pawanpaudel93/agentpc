@@ -1,6 +1,6 @@
 # agentpc — instructions for coding agents
 
-This repo runs instant, resettable Windows, macOS, Ubuntu and Arch Linux ARM desktop VMs on an Apple Silicon Mac and
+This repo runs instant, resettable Windows, macOS, Ubuntu and Arch Linux ARM desktop VMs on an Apple Silicon Mac or a Linux computer and
 exposes them to you through one MCP server, `agentpc` (`agentpc mcp`). It is
 preconfigured for Claude Code (`.mcp.json`), Codex (`.codex/config.toml`), Gemini CLI
 (`.gemini/settings.json`), Cursor (`.cursor/mcp.json`) and VS Code (`.vscode/mcp.json`),
@@ -8,6 +8,13 @@ all launching the installed `agentpc` binary. If the `agentpc` tools are missing
 can run `agentpc mcp-install` (or install first: see README.md).
 
 ## Using the VMs
+
+"The Mac" below is the computer agentpc runs on, which can also be a Linux one. On an x86_64 Linux
+computer guests are x86_64 too: x64 Windows and x86 Linux programs run directly, so ignore what is
+said about `x86apps`, FEX and Prism, and Ubuntu and Arch images are built on first use, not downloaded.
+i386 programs on Ubuntu first need `sudo dpkg --add-architecture i386 && sudo apt update`, then their
+libraries (`libc6:i386`). On ext4 a checkpoint or restore copies the VM's whole disk, so it takes longer
+and that much space, and a running VM is paused meanwhile by `checkpoint_vm`.
 
 | Tool | Use |
 | --- | --- |
@@ -358,9 +365,11 @@ that act, it is marked destructive, and driver updates inside a VM stay blocked.
   A dated version (`24.04-YYYYMMDD`, `rolling-YYYYMMDD`, …) is download-only, never built.
   A Windows image must be built by the user once:
   `agentpc image build windows` (downloads the ISO; ~12 min), or another version
-  (`windows-11-24h2`, `windows-11-23h2`; `agentpc image build --help` lists them).
+  (`windows-11-24h2`, `windows-11-23h2`; `agentpc image build --help` lists them; on x86_64 Linux those need `--iso <path>`).
   So must a macOS image: `agentpc image build macos` (this Mac's own release; downloads ~18 GB
   from Apple, ~30 min, ~70 GB free disk with the download), or `macos-15`, `macos-26` (no newer than the Mac's).
+  On an x86_64 Linux host it is `agentpc image build macos --accept-apple-license` (macOS 15, or
+  `macos-26`; experimental): only the user can accept that license, so never add the flag yourself.
   If `list_vms` shows no windows or macos image, ask the user to run that. Don't start a build
   yourself unless asked.
 - Open the host browser only when the user asks to watch: `create_vm` with
@@ -398,8 +407,21 @@ that act, it is marked destructive, and driver updates inside a VM stay blocked.
   typing over VNC and runs `guests/macos/setup.sh`; the images are never pushed or pulled. The
   guest's bash is 3.2 and its tools are BSD's; `tests/macos_guest.rs` runs the job and probe
   scripts, on a Mac with its own.
+- On an x86_64 Linux host macOS runs in QEMU instead (`Os::in_vz()` tells which), through OpenCore
+  (version and sha256 pinned in `src/macos_x86.rs`, which holds the build and QEMU options). The
+  build starts Apple's Recovery twice with a FAT setup disk and types the command for
+  `guests/macos/recovery.sh` over VNC: once to install macOS, once to add `firstboot.sh` and OpenCore
+  to its disk. Never add Apple's SMC key or any Apple file to the repo. After changing OpenCore's
+  pin or settings, run its own checker: `AGENTPC_HOME=$(mktemp -d) cargo test opencore_accepts --
+  --ignored`. No macOS has been installed this way yet: it needs a real Linux computer.
 - Ports derive from the instance slot n: SSH 47000+n, noVNC websocket 47200+n,
-  VNC 47300+n; the shared browser viewer is on 8100.
+  VNC 47300+n (on Linux 23000+n, 23200+n, 23300+n); the shared browser viewer is on 8100.
+- `src/host.rs` holds what differs between macOS and Linux hosts, and between ARM64 and
+  x86_64: the accelerator, UEFI firmware and QEMU machine. VMs run on the host's processor type.
+- `guests/ubuntu/`, `guests/arch/` and `guests/windows/` are written for ARM64; the `*_X86_64*`
+  tables in `image.rs` list what an x86_64 guest gets instead (bump cua-driver's checksums there
+  too). x86_64 images have their own registry
+  tags (`amd64-ubuntu-24.04`), so a push never replaces an ARM64 image.
 - Guest assets in `guests/` are embedded in the binary. A Windows build writes them to a
   FAT `setup.img`: `Autounattend.xml` drives Setup, `SetupComplete.cmd` runs after it, and
   `oem/setup.ps1` runs at first logon; `guests/ubuntu/user-data` is the Ubuntu cloud-init.
@@ -425,6 +447,9 @@ that act, it is marked destructive, and driver updates inside a VM stay blocked.
   in `image.rs` plus the version and sha256s in each guest's setup (a unit test checks the
   versions); builds and snapshots refuse a guest running another version.
 - Images are `<os>-<version>` (`Image` in `instance.rs`); a bare OS means its default version.
+- Linux releases are static musl binaries, which `release.sh` cross-compiles on the Mac with
+  cargo-zigbuild. `install.sh` and `update.rs` pick a release by its target name, so keep the three
+  in step. After changing `install.sh`, run `sh scripts/test-install.sh` (stubs, installs nothing).
 - State (images, keys, instances) lives in `~/.agentpc` (`AGENTPC_HOME` overrides).
 - `plugin/` is the Claude plugin (MCP server + `skills/agentpc/SKILL.md`), listed by
   `.claude-plugin/marketplace.json`. Keep the skill's tool guidance in sync with the

@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 
+use crate::host::Arch;
 use crate::instance::{Image, Instance, Os, ssh_key};
 use crate::{log, qemu, viewer};
 
@@ -416,7 +417,8 @@ pub fn forward(
     // Something else on that port would answer the readiness check below in the tunnel's place.
     if std::net::TcpListener::bind(("127.0.0.1", host_port)).is_err() {
         bail!(
-            "127.0.0.1:{host_port} is in use on this Mac; pick another host port (or leave it out)"
+            "127.0.0.1:{host_port} is in use on this {}; pick another host port (or leave it out)",
+            crate::host::NAME
         );
     }
     let log_path = dir.join(format!("{host_port}.log"));
@@ -680,7 +682,7 @@ else {{ 'missing' }}"#
 }
 
 /// `ssh` that gives up after `limit`: a wedged guest command would otherwise block forever.
-fn ssh_within(inst: &Instance, remote: &str, limit: Duration) -> Option<Output> {
+pub(crate) fn ssh_within(inst: &Instance, remote: &str, limit: Duration) -> Option<Output> {
     let mut child = Command::new("ssh")
         .args(ssh_args(inst, remote))
         .stdin(Stdio::null())
@@ -773,7 +775,7 @@ pub fn clone_disk(inst: &Instance) -> Result<()> {
     let _ = std::fs::remove_file(inst.disk());
     let _ = std::fs::remove_file(inst.dir.join("tz"));
     forget_checkpoint_origin(inst);
-    if inst.os == Os::Macos {
+    if inst.os.in_vz() {
         // Apple's framework takes only whole disks; `fs::copy` onto a new file is an APFS
         // clone, which is as quick and takes no space either.
         std::fs::copy(&base, inst.disk())?;
@@ -840,13 +842,34 @@ pub(crate) fn ensure_free_space(need_gb: u64, action: &str) -> Result<()> {
     Ok(())
 }
 
+/// `ensure_free_space` for `need_gb` and a copy of the file `source`, which takes its whole size
+/// where the volume can't share blocks between files.
+fn ensure_space_to_copy(source: &Path, need_gb: u64, action: &str) -> Result<()> {
+    let size = std::fs::metadata(source).map_or(0, |m| m.len());
+    let copy_gb = if crate::host::copies_are_free(&crate::instance::home()) {
+        0
+    } else {
+        size.div_ceil(1 << 30)
+    };
+    ensure_free_space(need_gb + copy_gb, action)
+}
+
+/// Bytes in GB, rounded up: Linux leaves out the memory its kernel keeps, so an 8 GB computer
+/// reports 7.7.
+fn whole_gb(bytes: u64) -> u64 {
+    bytes.div_ceil(1 << 30)
+}
+
 /// Refuse a VM whose RAM exceeds the Mac's, and warn if running VMs would oversubscribe it.
 fn check_memory(want_gb: u32) -> Result<()> {
-    let Some(total_gb) = crate::instance::host_mem_bytes().map(|b| b >> 30) else {
+    let Some(total_gb) = crate::instance::host_mem_bytes().map(whole_gb) else {
         return Ok(());
     };
     if u64::from(want_gb) > total_gb {
-        bail!("requested {want_gb} GB RAM but the Mac has only {total_gb} GB");
+        bail!(
+            "requested {want_gb} GB RAM but the {} has only {total_gb} GB",
+            crate::host::NAME
+        );
     }
     let running: u64 = Instance::list()
         .unwrap_or_default()
@@ -856,8 +879,9 @@ fn check_memory(want_gb: u32) -> Result<()> {
         .sum();
     if running + u64::from(want_gb) > total_gb {
         log!(
-            "warning: running VMs would use {} GB RAM, over the Mac's {total_gb} GB",
-            running + u64::from(want_gb)
+            "warning: running VMs would use {} GB RAM, over the {}'s {total_gb} GB",
+            running + u64::from(want_gb),
+            crate::host::NAME
         );
     }
     Ok(())
@@ -973,7 +997,9 @@ fn precheck(os: Os, name: Option<&str>, memory: Option<u32>, cpus: Option<u32>) 
         if memory.unwrap_or(default.0) < min_mem || cpus.unwrap_or(default.1) < min_cpus {
             bail!("a macOS VM needs at least {min_mem} GB of memory and {min_cpus} CPUs");
         }
-        crate::vz::require_clones()?;
+        if os.in_vz() {
+            crate::vz::require_clones()?;
+        }
     }
     check_memory(memory.unwrap_or(default.0))?;
     ensure_free_space(4, "create a VM")
@@ -1068,6 +1094,7 @@ pub fn create_from_checkpoint(
     })?;
     let cp = validate_source(&source, &from.label, want_image)?;
     precheck(source.os, name, memory, cpus)?;
+    ensure_space_to_copy(&cp.join(source.os.disk_name()), 4, "create a VM")?;
     let (inst, _instance_lock) = reserve(&source.image, name, memory, cpus, offline)?;
     fill_or_discard(&inst, || {
         copy_checkpoint_locked(
@@ -1249,6 +1276,9 @@ fn clone_image_disk(inst: &Instance) -> Result<()> {
 /// First `create` from an image: fetch it (Ubuntu, Arch), or say how to build it (Windows,
 /// macOS).
 fn provision_image(image: &Image) -> Result<()> {
+    if matches!(image.os, Os::Windows | Os::Macos) {
+        crate::image::check_buildable(image)?;
+    }
     match image.os {
         Os::Ubuntu | Os::Arch => {
             let _lock = crate::instance::image_lock(image)?;
@@ -1256,10 +1286,11 @@ fn provision_image(image: &Image) -> Result<()> {
         }
         Os::Windows if crate::image::windows_iso_entry(&image.version).is_none() => bail!(
             "no {image} image, and no known download for windows-{}; build one from your own \
-             ARM64 ISO ({} image build {image} --iso <path>) or use one of: {}",
+             {} ISO ({} image build {image} --iso <path>) or use one of: {}",
             image.version,
+            crate::image::windows_arch(Arch::HOST),
             crate::setup::cmd_name(),
-            crate::image::WINDOWS_ISOS
+            crate::image::windows_isos(Arch::HOST)
                 .iter()
                 .map(|w| format!("windows-{}", w.version))
                 .collect::<Vec<_>>()
@@ -1268,6 +1299,11 @@ fn provision_image(image: &Image) -> Result<()> {
         Os::Windows => bail!(
             "no {image} image yet; build it once (~12 min, downloads the ISO from Microsoft): \
              {} image build {image}",
+            crate::setup::cmd_name()
+        ),
+        Os::Macos if !crate::host::MACOS => bail!(
+            "no {image} image yet; build it once (an hour or more, downloads macOS from Apple; \
+             the command first says what it needs): {} image build {image}",
             crate::setup::cmd_name()
         ),
         Os::Macos => bail!(
@@ -1285,11 +1321,16 @@ pub(crate) fn fetch_image_locked(image: &Image) -> Result<()> {
     if image.exists() {
         return Ok(());
     }
+    crate::image::check_variant(image, Arch::HOST)?;
+    crate::setup::check_qemu_version()?;
     log!("no {image} image yet; downloading it");
     if let Err(e) = crate::registry::pull_locked(image) {
         // A dated build exists only in the registry; building here would make today's.
         if image.pinned() {
             return Err(e.context(format!("downloading the pinned build {image} failed")));
+        }
+        if crate::image::check_buildable(image).is_err() {
+            return Err(e.context(format!("getting the {image} image failed")));
         }
         // A failed snapshot leaves a downloaded but unusable image; rebuild it too.
         let what = if image.exists() {
@@ -1324,10 +1365,19 @@ fn boot_locked(inst: &Instance) -> Result<String> {
     // saved RAM, so later starts are cold boots.
     let mut state = None;
     if !inst.running() && inst.resume_marker().exists() {
+        check_may_run(inst)?;
         let _ = std::fs::remove_file(inst.resume_marker());
         state = Some(inst.image.snapshot_state()).filter(|p| p.is_file());
     }
     boot_from(inst, state.as_deref())
+}
+
+/// Fail if this VM can't start now because of others that run, before anything is changed for it.
+fn check_may_run(inst: &Instance) -> Result<()> {
+    if inst.os == Os::Macos && !inst.os.in_vz() {
+        crate::macos_x86::claim_run(inst)?;
+    }
+    Ok(())
 }
 
 /// Start an instance (resuming `state` if given) and wait until it's usable. Assumes the
@@ -1338,6 +1388,8 @@ fn boot_from(inst: &Instance, state: Option<&Path>) -> Result<String> {
         // Already up: a checkpoint interrupted mid-save can leave it paused. Nudge it on.
         qemu::resume_if_paused(inst);
     } else {
+        // Booting instead of resuming would not help against this one.
+        check_may_run(inst)?;
         match state {
             Some(state) => match qemu::start_resumed(inst, state) {
                 Ok(()) => {}
@@ -1397,11 +1449,21 @@ fn macos_notes(inst: &Instance) -> String {
         .filter(|o| same_machine(inst, o))
         .map(|o| o.name)
         .collect();
-    macos_notes_text(&same, crate::vz::open_to_network(inst.vnc_port()), inst)
+    // QEMU keeps its ports on 127.0.0.1.
+    let open = inst
+        .os
+        .in_vz()
+        .then(|| crate::vz::open_to_network(inst.vnc_port()))
+        .flatten();
+    macos_notes_text(&same, open, inst)
 }
 
 /// Whether two macOS VMs have the same machine identifier.
 fn same_machine(a: &Instance, b: &Instance) -> bool {
+    if !a.os.in_vz() {
+        // In QEMU it is in the boot loader's settings, on the image's disk.
+        return a.image == b.image;
+    }
     let id = |i: &Instance| crate::vz::Identity::read(&i.identity()).map(|i| i.machine_id);
     matches!((id(a), id(b)), (Ok(a), Ok(b)) if a == b)
 }
@@ -1559,7 +1621,7 @@ fn clone_checkpoint_files(cp: &Path, inst: &Instance) -> Result<()> {
     set_writable(&inst.disk())?;
     std::fs::copy(&vars, inst.vars()).context("copy the checkpoint's firmware vars")?;
     set_writable(&inst.vars())?;
-    if inst.os == Os::Macos {
+    if inst.os.in_vz() {
         copy_identity(&inst.image.identity(), inst)?;
     }
     std::fs::write(inst.dir.join("base"), "checkpoint")?;
@@ -1674,8 +1736,9 @@ fn checkpoint_saved_text(label: &str, name: &str, memory: bool, flush: &Flush) -
         (false, Flush::Stopped) => format!("checkpoint {label} of {name} saved (disk)"),
         // Only a macOS VM (qemu::checkpoint).
         (false, _) => format!(
-            "checkpoint {label} of {name} saved (disk only: this Mac can't save a macOS VM's \
-             memory, so restore_vm boots it and what was running is not restored)"
+            "checkpoint {label} of {name} saved (disk only: this {} can't save a macOS VM's \
+             memory, so restore_vm boots it and what was running is not restored)",
+            crate::host::NAME
         ),
     };
     match flush {
@@ -1693,15 +1756,23 @@ fn checkpoint_saved_text(label: &str, name: &str, memory: bool, flush: &Flush) -
 
 /// Save the instance's disk and, if it's running, its RAM under `label` (replacing an
 /// older checkpoint of that name). A running VM first writes its pending data to disk (bounded
-/// by FLUSH_LIMIT; a failure is reported, not fatal), then pauses for a few seconds and carries
-/// on. Disk copies are APFS clones, so they take no space until the VM writes more. Where this
-/// Mac can't save a macOS VM's memory, the checkpoint has only its disk, and the reply says so.
+/// by FLUSH_LIMIT; a failure is reported, not fatal), then pauses while its memory and
+/// disk are saved (seconds), and carries on. Disk copies are clones on APFS, Btrfs and XFS, so they
+/// take no space until the VM writes more; on other file systems they are whole, and the pause
+/// lasts as long as they take. Where this Mac can't save a macOS VM's memory, the checkpoint has only its disk, and the reply says so.
 pub fn checkpoint(inst: &Instance, label: &str) -> Result<String> {
     let _lock = inst.lock()?;
     let dir = checkpoint_dir(inst, label)?;
+    // Sibling that can't be a valid label (labels never start with a dot), so `v1` and
+    // `v1.2` get distinct temps — `with_extension("partial")` would collide them.
+    let tmp = inst
+        .dir
+        .join("checkpoints")
+        .join(format!(".partial-{label}"));
+    let _ = std::fs::remove_dir_all(&tmp); // before the space check: it can be large
     // A checkpoint clones the disk and, for a running VM, writes a RAM-sized state file.
     let (mem_gb, _) = inst.size();
-    ensure_free_space(u64::from(mem_gb) + 2, "checkpoint")?;
+    ensure_space_to_copy(&inst.disk(), u64::from(mem_gb) + 2, "checkpoint")?;
     // Before the pause: a VM made from this checkpoint (create_vm from_checkpoint) boots cold
     // from its disk, which then has to hold what the guest still kept in its page cache.
     let flush = flush_step(inst.running(), || flush_guest(inst));
@@ -1711,16 +1782,9 @@ pub fn checkpoint(inst: &Instance, label: &str) -> Result<String> {
             inst.name
         );
     }
-    // Sibling that can't be a valid label (labels never start with a dot), so `v1` and
-    // `v1.2` get distinct temps — `with_extension("partial")` would collide them.
-    let tmp = inst
-        .dir
-        .join("checkpoints")
-        .join(format!(".partial-{label}"));
-    let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp)?;
     let copy = || -> Result<()> {
-        if inst.os == Os::Macos && !inst.running() {
+        if inst.os.in_vz() && !inst.running() {
             crate::vz::wait_released(inst)?;
         }
         std::fs::copy(inst.disk(), tmp.join(inst.os.disk_name()))?;
@@ -1730,18 +1794,35 @@ pub fn checkpoint(inst: &Instance, label: &str) -> Result<String> {
     let saved = if inst.running() {
         qemu::checkpoint(inst, &tmp.join("state"), copy)
     } else {
-        copy()
+        copy().map(|()| Duration::ZERO)
     };
-    if let Err(e) = saved {
-        let _ = std::fs::remove_dir_all(&tmp);
-        return Err(if inst.os == Os::Macos {
-            e.context("no checkpoint was made (one of the stopped VM needs no saved memory)")
-        } else {
-            e
-        });
-    }
+    let paused = match saved {
+        Ok(paused) => paused,
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&tmp);
+            return Err(if inst.os == Os::Macos {
+                e.context("no checkpoint was made (one of the stopped VM needs no saved memory)")
+            } else {
+                e
+            });
+        }
+    };
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::rename(&tmp, &dir)?;
+    // The guest's clock stood still during the pause, which lasts as long as a full copy of the
+    // disk takes where the file system can't share it. It is moved on by that much rather than
+    // set, as the guest may have been given another date on purpose. Best-effort, and only for a
+    // guest that answered the flush.
+    if flush == Flush::Flushed
+        && paused >= Duration::from_secs(1)
+        && let Some(command) = clock_advance_command(inst.os, paused)
+        && !ssh_within(inst, &command, FLUSH_LIMIT).is_some_and(|o| o.status.success())
+    {
+        log!(
+            "{}: could not move the guest's clock on after the pause",
+            inst.name
+        );
+    }
     let memory = dir.join("state").is_file();
     Ok(checkpoint_saved_text(label, &inst.name, memory, &flush))
 }
@@ -1764,20 +1845,34 @@ pub fn restore(inst: &Instance, label: &str) -> Result<String> {
             }
         );
     }
-    stop_forwards(inst);
-    qemu::quit(inst);
-    // Clone (APFS) into a temp in the same dir, then rename over the live files, so an
-    // interrupted restore can't leave a half-written disk. fs::copy is a clonefile here.
+    if !inst.running() {
+        check_may_run(inst)?;
+    }
+    // What an interrupted restore left goes first: it can hold the space this one needs.
     let disk_tmp = inst.dir.join(".disk.restore");
     let vars_tmp = inst.dir.join(".vars.restore.fd");
     let _ = std::fs::remove_file(&disk_tmp);
     // An interrupted restore of agentpc 0.1.12 and older left this one.
     let _ = std::fs::remove_file(inst.dir.join(".disk.restore.qcow2"));
     let _ = std::fs::remove_file(&vars_tmp);
-    std::fs::copy(dir.join(inst.os.disk_name()), &disk_tmp)?;
-    std::fs::copy(dir.join("vars.fd"), &vars_tmp)?;
-    set_writable(&disk_tmp)?;
-    set_writable(&vars_tmp)?;
+    // No more than the copy: going back to a checkpoint is also a way to free space.
+    ensure_space_to_copy(&dir.join(inst.os.disk_name()), 0, "restore")?;
+    // Copy into a temp in the same dir (a clone on APFS), then rename over the live files, so an
+    // interrupted restore can't leave a half-written disk. The VM runs on until the copies are
+    // whole: one that fails must not cost the user what was running.
+    let copied = (|| -> Result<()> {
+        std::fs::copy(dir.join(inst.os.disk_name()), &disk_tmp)?;
+        std::fs::copy(dir.join("vars.fd"), &vars_tmp)?;
+        set_writable(&disk_tmp)?;
+        set_writable(&vars_tmp)
+    })();
+    if let Err(e) = copied {
+        let _ = std::fs::remove_file(&disk_tmp);
+        let _ = std::fs::remove_file(&vars_tmp);
+        return Err(e.context(format!("restore {label}; {} is as it was", inst.name)));
+    }
+    stop_forwards(inst);
+    qemu::quit(inst);
     std::fs::rename(&disk_tmp, inst.disk())?;
     std::fs::rename(&vars_tmp, inst.vars())?;
     let _ = std::fs::remove_file(inst.resume_marker());
@@ -1797,20 +1892,9 @@ pub fn delete_checkpoint(inst: &Instance, label: &str) -> Result<String> {
 
 /// A resumed guest keeps the clock it had when the snapshot was taken, so HTTPS fails
 /// ("certificate is not yet valid") until its own time sync catches up, ~20 s later on
-/// Ubuntu. Set it from the Mac's clock straight away.
+/// Ubuntu. Set it from the host's clock straight away.
 fn sync_clock(inst: &Instance) {
-    let ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis();
-    let cmd = match inst.os {
-        Os::Windows => format!(
-            "Set-Date -Date ([DateTimeOffset]::FromUnixTimeMilliseconds({ms}).LocalDateTime) | Out-Null"
-        ),
-        Os::Ubuntu | Os::Arch => format!("sudo date -s @{}.{:03} >/dev/null", ms / 1000, ms % 1000),
-        Os::Macos => format!("sudo date -f %s {} >/dev/null", ms / 1000),
-    };
-    if let Err(e) = ssh(inst, &cmd).and_then(|o| {
+    if let Err(e) = ssh(inst, &clock_command(inst.os)).and_then(|o| {
         o.status
             .success()
             .then_some(())
@@ -1821,7 +1905,40 @@ fn sync_clock(inst: &Instance) {
     sync_timezone(inst);
 }
 
-/// Set the guest's time zone to the Mac's (from `/etc/localtime`). Best-effort: unknown
+/// The command that sets a guest's clock to the host's time now.
+fn clock_command(os: Os) -> String {
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    match os {
+        Os::Windows => format!(
+            "Set-Date -Date ([DateTimeOffset]::FromUnixTimeMilliseconds({ms}).LocalDateTime) | Out-Null"
+        ),
+        Os::Ubuntu | Os::Arch => format!("sudo date -s @{}.{:03} >/dev/null", ms / 1000, ms % 1000),
+        Os::Macos => format!("sudo date -f %s {} >/dev/null", ms / 1000),
+    }
+}
+
+/// The command that moves a guest's clock on by `by`, for one whose clock stands still while the
+/// VM is paused. An x86_64 macOS counts the processor's own clock, which doesn't, and whether an
+/// ARM64 one's stops is not known.
+fn clock_advance_command(os: Os, by: Duration) -> Option<String> {
+    let ms = by.as_millis();
+    Some(match os {
+        Os::Windows => {
+            format!("Set-Date -Adjust ([TimeSpan]::FromMilliseconds({ms})) | Out-Null")
+        }
+        Os::Ubuntu | Os::Arch => format!(
+            "sudo date -s '+{}.{:03} seconds' >/dev/null",
+            ms / 1000,
+            ms % 1000
+        ),
+        Os::Macos => return None,
+    })
+}
+
+/// Set the guest's time zone to the host's (from `/etc/localtime`). Best-effort: unknown
 /// zones or an offline guest are ignored. The zone last applied is recorded in the instance
 /// dir so a resume skips it (the Windows lookup compiles a helper and costs ~1.5 s); a fresh
 /// disk clears the record.
@@ -1916,6 +2033,9 @@ pub fn stop(inst: &Instance) -> Result<String> {
 // reset and delete discard the disk, so a clean guest shutdown would be wasted time.
 pub fn reset(inst: &Instance) -> Result<String> {
     let _lock = inst.lock()?;
+    if !inst.running() {
+        check_may_run(inst)?;
+    }
     stop_forwards(inst);
     qemu::quit(inst);
     clone_image_disk(inst)?;
@@ -2027,7 +2147,7 @@ pub fn list_table() -> Result<String> {
 pub fn set_owner(inst: &Instance, owner: &str) -> Result<()> {
     std::fs::write(inst.dir.join("owner"), owner)?;
     let pid = std::process::id();
-    let start = process_start(pid).unwrap_or_default();
+    let start = crate::host::process_start(pid).unwrap_or_default();
     let keep = if keep_running() { "\nkeep" } else { "" };
     std::fs::write(
         inst.dir.join("owner.pid"),
@@ -2081,17 +2201,6 @@ pub fn keep_running() -> bool {
     std::env::var_os("AGENTPC_KEEP_RUNNING").is_some_and(|v| v == "1")
 }
 
-/// A process's start time as `ps` prints it, which tells it apart from a later process that
-/// was given the same pid.
-fn process_start(pid: u32) -> Option<String> {
-    let out = Command::new("ps")
-        .args(["-o", "lstart=", "-p", &pid.to_string()])
-        .output()
-        .ok()?;
-    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    (out.status.success() && !s.is_empty()).then_some(s)
-}
-
 /// Whether the MCP server that owns a VM is still running. None when that isn't recorded: a
 /// CLI-made VM, or one owned before agentpc recorded it.
 pub fn owner_alive(inst: &Instance) -> Option<bool> {
@@ -2099,7 +2208,7 @@ pub fn owner_alive(inst: &Instance) -> Option<bool> {
     let mut lines = s.lines();
     let pid: u32 = lines.next()?.trim().parse().ok()?;
     let start = lines.next()?.trim();
-    Some(!start.is_empty() && process_start(pid).as_deref() == Some(start))
+    Some(!start.is_empty() && crate::host::process_start(pid).as_deref() == Some(start))
 }
 
 /// Whether a VM's owner asked for its VMs to outlive it (AGENTPC_KEEP_RUNNING=1).
@@ -2166,13 +2275,9 @@ fn tunnel_alive(pid: i32, host_port: u16) -> bool {
     if !pid_alive(pid) {
         return false;
     }
-    let Ok(out) = Command::new("ps")
-        .args(["-ww", "-o", "command=", "-p", &pid.to_string()])
-        .output()
-    else {
+    let Ok(cmd) = crate::host::command_line(pid) else {
         return false;
     };
-    let cmd = String::from_utf8_lossy(&out.stdout);
     cmd.split_whitespace()
         .next()
         .is_some_and(|c| c.ends_with("ssh"))
@@ -2516,6 +2621,12 @@ mod tests {
     }
 
     #[test]
+    fn memory_short_of_a_whole_gb_counts_as_it() {
+        assert_eq!(whole_gb(8 << 30), 8);
+        assert_eq!(whole_gb(8_160_000 * 1024), 8);
+    }
+
+    #[test]
     fn checkpoint_flushes_only_a_running_guest_and_never_fails_on_it() {
         let mut called = false;
         assert_eq!(
@@ -2576,7 +2687,8 @@ mod tests {
         let t = macos_notes_text(&["a".into()], None, &inst);
         assert!(t.contains("note: a runs with the same machine"), "{t}");
         let t = macos_notes_text(&[], Some("192.168.1.5".parse().unwrap()), &inst);
-        assert!(t.contains("192.168.1.5:47301"), "{t}");
+        let open = format!("192.168.1.5:{}", inst.vnc_port());
+        assert!(t.contains(&open), "{t}");
     }
 
     #[test]
@@ -2598,6 +2710,12 @@ mod tests {
             .spawn()
             .unwrap();
         let pid = vm.id();
+        // Linux shows a process that has just started without its command line for a moment.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !crate::host::command_line(pid as i32).is_ok_and(|c| c.contains("__vz-run")) {
+            assert!(Instant::now() < deadline, "the stand-in did not start");
+            std::thread::sleep(Duration::from_millis(5));
+        }
         std::fs::write(inst.pid_file(), pid.to_string()).unwrap();
         let forwards = dir.join("forwards");
         std::fs::create_dir_all(&forwards).unwrap();
@@ -2646,6 +2764,14 @@ mod tests {
             "{t}"
         );
         assert!(!t.contains("image snapshot"), "{t}");
+    }
+
+    #[test]
+    fn a_pause_moves_the_guests_own_clock_on() {
+        let by = |os| clock_advance_command(os, Duration::from_millis(62_050)).unwrap_or_default();
+        assert_eq!(by(Os::Ubuntu), "sudo date -s '+62.050 seconds' >/dev/null");
+        assert!(by(Os::Windows).contains("-Adjust ([TimeSpan]::FromMilliseconds(62050))"));
+        assert_eq!(by(Os::Macos), "");
     }
 
     #[test]

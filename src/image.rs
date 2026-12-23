@@ -8,6 +8,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
+use crate::host::Arch;
 use crate::instance::{Image, Instance, Os, cache_dir, home, images_dir, instances_dir, ssh_key};
 use crate::ops::{run, ssh, wait_ready};
 use crate::{log, qemu};
@@ -15,8 +16,145 @@ use crate::{log, qemu};
 // Guest assets ship inside the binary: an installed agentpc has no repo next to it.
 const UBUNTU_USER_DATA: &str = include_str!("../guests/ubuntu/user-data");
 
-/// A Windows ARM64 ISO with the checksum and size dockur/windows-arm records for it. The
-/// checksum is what makes a third-party mirror safe to use: a tampered file is rejected.
+/// What an x86_64 Ubuntu guest has instead of what the ARM64 one does, in the first-boot setup
+/// (the cua-driver build and the checksums of its two programs) and in `prepare.sh`. The files
+/// themselves stay ARM64's, so a change for x86_64 doesn't make every ARM64 image out of date.
+const UBUNTU_X86_64: &[(&str, &str)] = &[
+    ("aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu"),
+    (
+        "b9d31159bc1358c7069173cea0e025e8b3b3febad50cfce8059548a943e87187",
+        "af20e087a4aa538de4165b40924882a1134f28f10aaa1e7106e45ce3ca73145d",
+    ),
+    (
+        "f9f9e0db8cb12ce631bb6b74deec0ece7823bb4e3ff31d48b493e9c4b590c2b9",
+        "ed8933760b3bb9e5554e2509bda0ffb9296eba19c5403cbe244a3dc2d5ea45d2",
+    ),
+];
+const UBUNTU_X86_64_PREPARE: &[(&str, &str)] = &[("[arch=arm64 ", "[arch=amd64 ")];
+
+/// The same for the Arch build, which installs Arch Linux itself instead of Arch Linux ARM. Its
+/// root filesystem is a bare one, in a folder of the tarball: no kernel, no mirror chosen and no
+/// network set up.
+const ARCH_X86_64_BUILD: &[(&str, &str)] = &[
+    ("Arch Linux ARM", "Arch Linux"),
+    // Pierre Schmitz, who signs Arch's releases (archlinux.org/download).
+    (
+        "68B3537F39A313B3E574D06777193F152BDBE6A6",
+        "3E80CA1A8B89F69CBA57D98A76A5EF9054449A5C",
+    ),
+    (ARM64_ARCH_TARBALL, X86_64_ARCH_TARBALL),
+    (
+        "http://os.archlinuxarm.org/os/",
+        "https://geo.mirror.pkgbuild.com/iso/latest/",
+    ),
+    (
+        r#"bsdtar -xpf "$tarball" -C "$root""#,
+        r#"bsdtar -xpf "$tarball" -C "$root" --strip-components 1"#,
+    ),
+    (
+        "pacman-key --populate archlinuxarm\n",
+        r#"pacman-key --populate archlinux
+printf 'Server = https://%s.mirror.pkgbuild.com/$repo/os/$arch\n' geo fastly > /etc/pacman.d/mirrorlist
+printf '[Match]\nName=en*\n\n[Network]\nDHCP=yes\n' > /etc/systemd/network/20-wired.network
+# Without an id, the first boot stops to ask for settings.
+systemd-machine-id-setup
+"#,
+    ),
+    (
+        "--needed xorg-server ",
+        "--needed base linux mkinitcpio xorg-server ",
+    ),
+    ("/Image", "/vmlinuz-linux"),
+    ("ttyAMA0", "ttyS0"),
+    // arch-chroot holds the file while it runs.
+    (
+        r#"rm "$root/root/setup.sh""#,
+        r#"rm "$root/root/setup.sh"
+ln -sf /run/systemd/resolve/stub-resolv.conf "$root/etc/resolv.conf""#,
+    ),
+];
+
+/// `text` with each pair's first string replaced by its second, on x86_64.
+fn for_arch(arch: Arch, text: &str, x86_64: &[(&str, &str)]) -> String {
+    match arch {
+        Arch::Arm64 => text.into(),
+        Arch::X86_64 => x86_64
+            .iter()
+            .fold(text.into(), |t: String, (from, to)| t.replace(from, to)),
+    }
+}
+
+fn ubuntu_user_data(arch: Arch) -> String {
+    for_arch(arch, UBUNTU_USER_DATA, UBUNTU_X86_64)
+}
+
+fn arch_build(arch: Arch) -> String {
+    // Both install the same cua-driver.
+    let text = for_arch(arch, ARCH_BUILD, UBUNTU_X86_64);
+    for_arch(arch, &text, ARCH_X86_64_BUILD)
+}
+
+fn ubuntu_prepare(arch: Arch) -> String {
+    for_arch(arch, UBUNTU_PREPARE, UBUNTU_X86_64_PREPARE)
+}
+
+/// What an x86_64 Windows guest has instead: the answer file names the processor type of each
+/// component it configures.
+const WINDOWS_X86_64: &[(&str, &str)] = &[(
+    "processorArchitecture=\"arm64\"",
+    "processorArchitecture=\"amd64\"",
+)];
+/// The same for `setup.ps1`, the first-logon script: cua-driver's x86_64 build.
+const WINDOWS_X86_64_SETUP: &[(&str, &str)] = &[
+    ("windows-arm64.zip", "windows-x86_64.zip"),
+    (
+        "11b5e28784400d9dc67089ad9ba9ed7a3469aa11718d1f987444d2be4e8dce51",
+        "daf0feed1fa4e9ecca501b7094c9df04f8c1c061febf4834823a07403b19ec91",
+    ),
+    (
+        "d3a0f61c0f72df5e6747b9e6d7c7552bb4f69694556fa6a8f9c6ed3e14c26745",
+        "8ad5ab11f46ae98314b0f456fb15039c74c5b4ca4a48637bd777a190a8ab7f11",
+    ),
+    (
+        "6052af93212ce0bff88bf3fa882a1dcdc232b9c45e5afec3e92199dc43c74fe0",
+        "0632f838f3b51e828f15b310599326ba62b730c19c0f89c2f27b1c4fc4022fb8",
+    ),
+];
+
+/// What a macOS guest on an x86_64 computer has instead in `setup.sh`: QEMU's name for it, SIP
+/// turned off by the boot loader, which csrutil can call a custom configuration, and cua-driver's
+/// x86_64 build.
+const MACOS_X86_64: &[(&str, &str)] = &[
+    ("sysctl -n hw.model", "sysctl -n kern.hv_vmm_present"),
+    ("VirtualMac*)", "1)"),
+    (
+        r#"*"status: disabled"*)"#,
+        r#"*"status: disabled"* | *"Filesystem Protections: disabled"*)"#,
+    ),
+    ("darwin-arm64", "darwin-x86_64"),
+    (
+        "48bb0dc46477455691a75ecea442ea2b9fb6b65151c93b8aad7ce194b64a8818",
+        "ba2cd2959b79e38bc929cbfffb5858abc5dac0e621abc43f7bdfbe329fba2c93",
+    ),
+];
+
+pub(crate) fn macos_setup(arch: Arch) -> String {
+    for_arch(arch, crate::macos::SETUP, MACOS_X86_64)
+}
+
+fn windows_answers(arch: Arch) -> String {
+    for_arch(arch, WIN_AUTOUNATTEND, WINDOWS_X86_64)
+}
+
+/// The files that go to C:\OEM and run at the first logon.
+fn windows_oem(arch: Arch) -> [(&'static str, String); 2] {
+    [
+        ("install.bat", WIN_INSTALL.into()),
+        ("setup.ps1", for_arch(arch, WIN_SETUP, WINDOWS_X86_64_SETUP)),
+    ]
+}
+
+/// A Windows ISO with the checksum and size dockur/windows(-arm) records for it. The checksum is what makes a third-party mirror safe to use: a tampered file is rejected.
 pub(crate) struct WinIso {
     pub version: &'static str,
     pub what: &'static str,
@@ -26,12 +164,12 @@ pub(crate) struct WinIso {
     pub size: u64,
 }
 
-/// The Windows versions `image build` can download (en-us; others need --iso). Microsoft
+/// The Windows versions `image build` can download for ARM64 (en-us; others need --iso). Microsoft
 /// only serves its current ARM64 ISOs, so older releases come from archive mirrors. Left out:
 /// Microsoft's evaluation ISOs (they install already expired and shut down every hour),
 /// Windows 10 (its ARM64 build hangs at boot on Apple Silicon) and LTSC (the answer file's
 /// generic Pro key doesn't install it).
-pub(crate) const WINDOWS_ISOS: [WinIso; 3] = [
+const ARM64_WINDOWS_ISOS: &[WinIso] = &[
     WinIso {
         version: "11-25h2",
         what: "Windows 11 25H2 (Home/Pro)",
@@ -58,6 +196,33 @@ pub(crate) const WINDOWS_ISOS: [WinIso; 3] = [
         size: 6_755_211_264,
     },
 ];
+
+/// The same for x86_64: only what Microsoft serves itself.
+const X86_64_WINDOWS_ISOS: &[WinIso] = &[WinIso {
+    version: "11-25h2",
+    what: "Windows 11 25H2 (Home/Pro)",
+    urls: &[
+        "https://software-static.download.prss.microsoft.com/dbazure/888969d5-f34g-4e03-ac9d-1f9786c66749/26200.6584.250915-1905.25h2_ge_release_svc_refresh_CLIENT_CONSUMER_x64fre_en-us.iso",
+    ],
+    sha256: "d141f6030fed50f75e2b03e1eb2e53646c4b21e5386047cb860af5223f102a32",
+    size: 7_736_125_440,
+}];
+
+/// The Windows versions `image build` can download for processors of type `arch`.
+pub(crate) fn windows_isos(arch: Arch) -> &'static [WinIso] {
+    match arch {
+        Arch::Arm64 => ARM64_WINDOWS_ISOS,
+        Arch::X86_64 => X86_64_WINDOWS_ISOS,
+    }
+}
+
+/// What Microsoft calls the processor type `arch`.
+pub(crate) fn windows_arch(arch: Arch) -> &'static str {
+    match arch {
+        Arch::Arm64 => "ARM64",
+        Arch::X86_64 => "x64",
+    }
+}
 
 const UBUNTU_PREPARE: &str = include_str!("../guests/ubuntu/prepare.sh");
 const ARCH_PREPARE: &str = include_str!("../guests/arch/prepare.sh");
@@ -90,17 +255,9 @@ const LINUX_HELPERS: &[(&str, &str)] = &[
 ];
 const MACOS_PREPARE: &str = include_str!("../guests/macos/prepare.sh");
 const WIN_AUTOUNATTEND: &str = include_str!("../guests/windows/Autounattend.xml");
-const WIN_SETUP_COMPLETE: &[u8] = include_bytes!("../guests/windows/SetupComplete.cmd");
-const WIN_OEM: [(&str, &[u8]); 2] = [
-    (
-        "install.bat",
-        include_bytes!("../guests/windows/oem/install.bat"),
-    ),
-    (
-        "setup.ps1",
-        include_bytes!("../guests/windows/oem/setup.ps1"),
-    ),
-];
+const WIN_SETUP_COMPLETE: &str = include_str!("../guests/windows/SetupComplete.cmd");
+const WIN_INSTALL: &str = include_str!("../guests/windows/oem/install.bat");
+const WIN_SETUP: &str = include_str!("../guests/windows/oem/setup.ps1");
 
 pub fn build(image: &Image, iso: Option<PathBuf>) -> Result<()> {
     let _lock = crate::instance::image_lock(image)?;
@@ -158,6 +315,14 @@ impl Drop for BuildGuard {
         if !self.armed {
             return;
         }
+        // The VM's logs go with it, and nothing else says why a guest didn't come up.
+        for which in ["qemu", "serial"] {
+            if let Ok(tail) = crate::ops::read_log(&self.inst, which, 15)
+                && !tail.trim().is_empty()
+            {
+                log!("{}: end of its {which} log:\n{tail}", self.inst.name);
+            }
+        }
         qemu::quit(&self.inst);
         let _ = std::fs::remove_dir_all(&self.inst.dir);
         remove_image_tmp(&self.image);
@@ -166,6 +331,8 @@ impl Drop for BuildGuard {
 
 /// `build`, for a caller already holding the image lock.
 pub(crate) fn build_locked(image: &Image, iso: Option<PathBuf>) -> Result<()> {
+    check_buildable(image)?;
+    crate::setup::check_qemu_version()?;
     let os = image.os;
     if !image.instances()?.is_empty() {
         bail!("VMs of {image} depend on it; rm them first");
@@ -185,8 +352,12 @@ pub(crate) fn build_locked(image: &Image, iso: Option<PathBuf>) -> Result<()> {
         std::fs::create_dir_all(&d).with_context(|| format!("create {}", d.display()))?;
     }
     crate::instance::secure_home();
-    if os == Os::Macos {
+    if os.in_vz() {
         crate::vz::require_clones()?;
+    } else if os == Os::Macos {
+        // Known before the downloads.
+        crate::macos_x86::smc_key()?;
+        crate::macos_x86::check_host()?;
     }
     ensure_ssh_key()?;
     // An interrupted build's VM goes first: its disk may be the space that is missing.
@@ -201,7 +372,8 @@ pub(crate) fn build_locked(image: &Image, iso: Option<PathBuf>) -> Result<()> {
     let need_gb = match os {
         Os::Windows => 35,
         // Its download, if there is one, is checked with it (see `macos::restore_image`).
-        Os::Macos => crate::macos::BUILD_GB,
+        Os::Macos if os.in_vz() => crate::macos::BUILD_GB,
+        Os::Macos => crate::macos_x86::BUILD_GB,
         Os::Ubuntu | Os::Arch if image.x86_apps() => 16,
         Os::Ubuntu | Os::Arch => 12,
     };
@@ -211,12 +383,16 @@ pub(crate) fn build_locked(image: &Image, iso: Option<PathBuf>) -> Result<()> {
         return build_arch(image, &name);
     }
     let restore = match os {
-        Os::Macos => {
+        Os::Macos if os.in_vz() => {
             // Made first, so a Mac that can't run macOS VMs says so before the download.
             crate::vz::helper()?;
             Some(crate::macos::restore_image(image, iso.clone())?)
         }
-        Os::Windows | Os::Ubuntu | Os::Arch => None,
+        Os::Windows | Os::Ubuntu | Os::Arch | Os::Macos => None,
+    };
+    let recovery = match os {
+        Os::Macos if !os.in_vz() => Some(crate::macos_x86::recovery_disk(image, iso.clone())?),
+        _ => None,
     };
     let iso_path = match os {
         Os::Windows => {
@@ -227,10 +403,11 @@ pub(crate) fn build_locked(image: &Image, iso: Option<PathBuf>) -> Result<()> {
         Os::Ubuntu | Os::Arch | Os::Macos => None,
     };
     let guard = BuildGuard::new(Instance::create_scratch(&name, image)?);
-    match (&iso_path, &restore) {
-        (Some(iso), _) => build_windows(&guard.inst, iso)?,
-        (None, Some((ipsw, release))) => crate::macos::build(&guard.inst, ipsw, release)?,
-        (None, None) => build_ubuntu(&guard.inst)?,
+    match (&iso_path, &restore, &recovery) {
+        (Some(iso), ..) => build_windows(&guard.inst, iso)?,
+        (_, Some((ipsw, release)), _) => crate::macos::build(&guard.inst, ipsw, release)?,
+        (.., Some(recovery)) => crate::macos_x86::build(&guard.inst, recovery)?,
+        (None, None, None) => build_ubuntu(&guard.inst)?,
     }
     // Bake the defaults into the image too, so the prepare step at snapshot time (after a
     // pull, say) finds them in place instead of redoing slow work like installing Chrome.
@@ -245,6 +422,9 @@ pub(crate) fn build_locked(image: &Image, iso: Option<PathBuf>) -> Result<()> {
             "macOS {} ({}) restore image",
             release.version, release.build
         );
+    }
+    if recovery.is_some() {
+        info.base = "Apple's macOS installer, from Recovery".into();
     }
     info.built = crate::instance::local_date();
     info.base_setup = base_setup_id(image);
@@ -267,6 +447,7 @@ pub(crate) fn pinned_build_error(image: &Image) -> String {
 /// settle, then save RAM and flatten the disk as it was at that instant. Clones of it
 /// resume in seconds instead of booting.
 pub fn snapshot(image: &Image) -> Result<()> {
+    crate::setup::check_qemu_version()?;
     let _lock = crate::instance::image_lock(image)?;
     snapshot_locked(image)
 }
@@ -401,7 +582,7 @@ pub(crate) fn snapshot_locked(image: &Image) -> Result<()> {
     );
     // On macOS the old one goes only once the new memory is saved: its disk is an APFS clone, so
     // keeping both takes little space.
-    if os != Os::Macos {
+    if !os.in_vz() {
         image.remove_snapshot();
     }
     let state_tmp = state.with_extension("state.tmp");
@@ -414,8 +595,12 @@ pub(crate) fn snapshot_locked(image: &Image) -> Result<()> {
     match qemu::save_state(inst, &state_tmp) {
         // Apple's framework refuses to save some Macs' VMs (nor could it restore an older
         // snapshot). The image works without: its VMs boot, which takes half a minute longer.
-        Err(e) if crate::vz::cant_save(&e) => {
+        Err(e) if crate::vz::cant_save(&e) || (os == Os::Macos && !os.in_vz()) => {
+            let _ = std::fs::remove_file(&state_tmp);
             image.remove_snapshot();
+            qemu::quit(inst);
+            std::fs::remove_dir_all(&inst.dir)?;
+            guard.keep();
             log!("no snapshot for {image} ({e:#}); its VMs will boot instead of resuming");
             return Ok(());
         }
@@ -440,6 +625,16 @@ pub(crate) fn snapshot_locked(image: &Image) -> Result<()> {
         s.push(".machine");
         PathBuf::from(s)
     };
+    // Before the state has its name: without one, no VM uses a snapshot whose trial was cut off.
+    if os == Os::Macos && !os.in_vz() && !resumes(inst, &state_tmp) {
+        let _ = std::fs::remove_file(sidecar(&state_tmp));
+        let _ = std::fs::remove_file(&state_tmp);
+        image.remove_snapshot();
+        std::fs::remove_dir_all(&inst.dir)?;
+        guard.keep();
+        log!("no snapshot for {image}; its VMs will boot instead of resuming");
+        return Ok(());
+    }
     let _ = std::fs::rename(sidecar(&state_tmp), sidecar(&state));
     std::fs::rename(&state_tmp, &state)?;
     for p in [&disk, &vars, &state] {
@@ -463,9 +658,25 @@ pub(crate) fn snapshot_locked(image: &Image) -> Result<()> {
     Ok(())
 }
 
+/// Whether the saved VM comes back from `state`. QEMU keeps nothing of the SMC it gives macOS, so
+/// a snapshot of macOS is tried before VMs depend on it.
+fn resumes(inst: &Instance, state: &Path) -> bool {
+    log!("trying the snapshot");
+    let tried =
+        qemu::start_resumed(inst, state).and_then(|()| wait_ready(inst, Duration::from_secs(120)));
+    qemu::quit(inst);
+    match tried {
+        Ok(_) => true,
+        Err(e) => {
+            log!("macOS doesn't come back from saved memory here ({e:#})");
+            false
+        }
+    }
+}
+
 /// Write the stopped (or saved) VM's disk to `to` as a whole of its own.
 fn flatten(inst: &Instance, to: &Path) -> Result<()> {
-    if inst.os == Os::Macos {
+    if inst.os.in_vz() {
         crate::vz::wait_released(inst)?;
         // Already whole; an APFS clone, which needs a new file.
         let _ = std::fs::remove_file(to);
@@ -486,7 +697,7 @@ fn flatten(inst: &Instance, to: &Path) -> Result<()> {
 
 /// Give a scratch VM a disk on top of `image`'s (a qcow2 overlay) and a copy of its vars.
 fn clone_image(inst: &Instance, image: &Image) -> Result<()> {
-    if image.os == Os::Macos {
+    if image.os.in_vz() {
         std::fs::copy(image.disk(), inst.disk())?;
         crate::ops::set_writable(&inst.disk())?;
         crate::ops::copy_identity(&image.identity(), inst)?;
@@ -511,7 +722,15 @@ fn clone_image(inst: &Instance, image: &Image) -> Result<()> {
     crate::ops::set_writable(&inst.vars())
 }
 
-/// Build the Arch Linux ARM image: a helper VM of the default Ubuntu image gets a blank
+/// The Arch Linux that runs on processors of type `arch`.
+fn arch_linux(arch: Arch) -> &'static str {
+    match arch {
+        Arch::Arm64 => "Arch Linux ARM",
+        Arch::X86_64 => "Arch Linux",
+    }
+}
+
+/// Build the Arch image: a helper VM of the default Ubuntu image gets a blank
 /// second disk (/dev/vdb), `guests/arch/build.sh` installs Arch onto it, and that disk
 /// becomes the image. Then its snapshot is captured like any other image's.
 fn build_arch(image: &Image, name: &str) -> Result<()> {
@@ -550,11 +769,14 @@ fn build_arch(image: &Image, name: &str) -> Result<()> {
     )?;
     // The x86 part comes at the snapshot, from prepare_guest.
     let minutes = if image.x86_apps() { 10 } else { 6 };
-    log!("building Arch Linux ARM (~{minutes} min in all)");
+    log!(
+        "building {} (~{minutes} min in all)",
+        arch_linux(Arch::HOST)
+    );
     let took = wait_ready(inst, Duration::from_secs(Os::Ubuntu.boot_timeout()))?;
     log!("{} ready in {}s", inst.name, took.as_secs());
     let script = inst.dir.join("build.sh");
-    std::fs::write(&script, ARCH_BUILD)?;
+    std::fs::write(&script, arch_build(Arch::HOST))?;
     crate::ops::upload(inst, &script, "/tmp/agentpc-arch-build.sh")?;
     let cached = seed_alarm_cache(inst)?;
     let tarball = run_arch_build(inst)?;
@@ -585,7 +807,7 @@ fn build_arch(image: &Image, name: &str) -> Result<()> {
     image.remove_snapshot();
     // Blank vars: edk2 initializes them at first boot and finds systemd-boot on the disk.
     let vars_tmp = vars.with_extension("fd.tmp");
-    std::fs::File::create(&vars_tmp)?.set_len(64 << 20)?;
+    qemu::create_vars(&vars_tmp)?;
     promote_files(&tmp, &vars_tmp, &disk, &vars)?;
     std::fs::remove_dir_all(&inst.dir)?;
     // The image is in place and the helper VM gone; snapshot_locked guards its own VM.
@@ -595,11 +817,15 @@ fn build_arch(image: &Image, name: &str) -> Result<()> {
     let built = crate::instance::local_date();
     let info = ImageInfo {
         os: Os::Arch.to_string(),
-        version: "Arch Linux ARM".into(),
+        version: arch_linux(Arch::HOST).into(),
         version_id: crate::instance::ARCH_VERSION.into(),
-        arch: "arm64".into(),
+        arch: Arch::HOST.dpkg().into(),
         base: format!(
-            "Arch Linux ARM aarch64 tarball, {}",
+            "{} tarball, {}",
+            match Arch::HOST {
+                Arch::Arm64 => "Arch Linux ARM aarch64",
+                Arch::X86_64 => "Arch Linux x86_64 bootstrap",
+            },
             tarball.unwrap_or_else(|| built.clone())
         ),
         built,
@@ -611,14 +837,28 @@ fn build_arch(image: &Image, name: &str) -> Result<()> {
     snapshot_locked(image)
 }
 
-/// The Arch Linux ARM tarball and its signature. build.sh verifies and uses them when
-/// they are in `ALARM_GUEST_DIR` at its start, and leaves the ones it downloads there.
-const ALARM_FILES: [&str; 2] = [
-    "ArchLinuxARM-aarch64-latest.tar.gz",
-    "ArchLinuxARM-aarch64-latest.tar.gz.sig",
-];
+/// The root filesystems the Arch build starts from.
+const ARM64_ARCH_TARBALL: &str = "ArchLinuxARM-aarch64-latest.tar.gz";
+const X86_64_ARCH_TARBALL: &str = "archlinux-bootstrap-x86_64.tar.zst";
+
+/// The Arch tarball and its signature. build.sh verifies and uses them when they are in
+/// `ALARM_GUEST_DIR` at its start, and leaves the ones it downloads there.
+fn alarm_files() -> [String; 2] {
+    let tarball = alarm_tarball();
+    [tarball.into(), format!("{tarball}.sig")]
+}
+
+fn alarm_tarball() -> &'static str {
+    match Arch::HOST {
+        Arch::Arm64 => ARM64_ARCH_TARBALL,
+        Arch::X86_64 => X86_64_ARCH_TARBALL,
+    }
+}
+
 /// The tarball's Last-Modified date, which build.sh reports; optional, carried along if present.
-const ALARM_DATE: &str = "ArchLinuxARM-aarch64-latest.tar.gz.date";
+fn alarm_date() -> String {
+    format!("{}.date", alarm_tarball())
+}
 /// Where build.sh looks for (and leaves) the tarball in the helper VM.
 const ALARM_GUEST_DIR: &str = "/home/agent/agentpc-alarm";
 
@@ -630,7 +870,7 @@ fn alarm_cache_dir() -> PathBuf {
 /// Hand the cached tarball to the helper VM, if the host has one. Returns whether it did.
 fn seed_alarm_cache(inst: &Instance) -> Result<bool> {
     let dir = alarm_cache_dir();
-    if !ALARM_FILES.iter().all(|f| dir.join(f).is_file()) {
+    if !alarm_files().iter().all(|f| dir.join(f).is_file()) {
         return Ok(false);
     }
     let out = ssh(inst, &format!("mkdir -p {ALARM_GUEST_DIR}"))?;
@@ -641,16 +881,13 @@ fn seed_alarm_cache(inst: &Instance) -> Result<bool> {
             String::from_utf8_lossy(&out.stderr).trim()
         );
     }
-    log!("using the cached Arch Linux ARM tarball");
-    for f in ALARM_FILES {
-        crate::ops::upload(inst, &dir.join(f), &format!("{ALARM_GUEST_DIR}/{f}"))?;
+    log!("using the cached Arch tarball");
+    for f in alarm_files() {
+        crate::ops::upload(inst, &dir.join(&f), &format!("{ALARM_GUEST_DIR}/{f}"))?;
     }
-    if dir.join(ALARM_DATE).is_file() {
-        let _ = crate::ops::upload(
-            inst,
-            &dir.join(ALARM_DATE),
-            &format!("{ALARM_GUEST_DIR}/{ALARM_DATE}"),
-        );
+    let date = alarm_date();
+    if dir.join(&date).is_file() {
+        let _ = crate::ops::upload(inst, &dir.join(&date), &format!("{ALARM_GUEST_DIR}/{date}"));
     }
     Ok(true)
 }
@@ -664,26 +901,26 @@ fn keep_alarm_tarball(inst: &Instance) {
     let got = std::fs::create_dir_all(&dir)
         .map_err(anyhow::Error::from)
         .and_then(|()| {
-            for f in ALARM_FILES {
-                let part = part(f);
+            for f in alarm_files() {
+                let part = part(&f);
                 crate::ops::download(inst, &format!("{ALARM_GUEST_DIR}/{f}"), &part)?;
-                std::fs::rename(&part, dir.join(f))?;
+                std::fs::rename(&part, dir.join(&f))?;
             }
             // Only the date build.sh reports; without it a reused tarball says "cached".
-            let part = part(ALARM_DATE);
-            if crate::ops::download(inst, &format!("{ALARM_GUEST_DIR}/{ALARM_DATE}"), &part).is_ok()
-            {
-                let _ = std::fs::rename(&part, dir.join(ALARM_DATE));
+            let date = alarm_date();
+            let part = part(&date);
+            if crate::ops::download(inst, &format!("{ALARM_GUEST_DIR}/{date}"), &part).is_ok() {
+                let _ = std::fs::rename(&part, dir.join(&date));
             } else {
                 let _ = std::fs::remove_file(&part);
             }
             Ok(())
         });
     if let Err(e) = got {
-        for f in ALARM_FILES {
-            let _ = std::fs::remove_file(part(f));
+        for f in alarm_files() {
+            let _ = std::fs::remove_file(part(&f));
         }
-        log!("not caching the Arch Linux ARM tarball: {e:#}");
+        log!("not caching the Arch tarball: {e:#}");
     }
 }
 
@@ -714,7 +951,7 @@ fn run_arch_build(inst: &Instance) -> Result<Option<String>> {
         } else if let Some(t) = line.strip_prefix("alarm-tarball:") {
             tarball = Some(t.trim().to_string()).filter(|t| !t.is_empty());
             if let Some(t) = &tarball {
-                log!("Arch Linux ARM tarball: {t}");
+                log!("Arch tarball: {t}");
             }
         }
         if tail.len() == BUILD_TAIL {
@@ -725,7 +962,7 @@ fn run_arch_build(inst: &Instance) -> Result<Option<String>> {
     let st = child.wait()?;
     if !st.success() {
         bail!(
-            "building Arch Linux ARM failed ({st}); last output:\n{}",
+            "building Arch failed ({st}); last output:\n{}",
             Vec::from(tail).join("\n")
         );
     }
@@ -766,13 +1003,17 @@ fn prepare_scripts(inst: &Instance) -> Result<()> {
         run_guest_script(inst, script, "x86apps")?;
     }
     log!("applying agent defaults to {}", inst.os);
-    let script = match inst.os {
-        Os::Ubuntu => UBUNTU_PREPARE,
-        Os::Arch => ARCH_PREPARE,
-        Os::Windows => WIN_PREPARE,
-        Os::Macos => MACOS_PREPARE,
-    };
-    run_guest_script(inst, script, "prepare")
+    run_guest_script(inst, &prepare_script(inst.os), "prepare")
+}
+
+/// `guests/<os>/prepare.*`, for this computer's processor type.
+fn prepare_script(os: Os) -> String {
+    match os {
+        Os::Ubuntu => ubuntu_prepare(Arch::HOST),
+        Os::Arch => ARCH_PREPARE.into(),
+        Os::Windows => WIN_PREPARE.into(),
+        Os::Macos => MACOS_PREPARE.into(),
+    }
 }
 
 /// Upload `script` and run it as root (Linux, macOS) or as the agent user (Windows).
@@ -866,12 +1107,7 @@ pub fn guest_scripts_id(image: &Image) -> String {
             h.update(body);
         }
     }
-    h.update(match image.os {
-        Os::Ubuntu => UBUNTU_PREPARE,
-        Os::Arch => ARCH_PREPARE,
-        Os::Windows => WIN_PREPARE,
-        Os::Macos => MACOS_PREPARE,
-    });
+    h.update(prepare_script(image.os));
     h.finalize()[..8]
         .iter()
         .map(|b| format!("{b:02x}"))
@@ -886,13 +1122,18 @@ pub fn base_setup_id(image: &Image) -> String {
     let mut h = Sha256::new();
     h.update(CUA_DRIVER_VERSION);
     match image.os {
-        Os::Ubuntu => h.update(UBUNTU_USER_DATA),
-        Os::Arch => h.update(ARCH_BUILD),
-        Os::Macos => h.update(crate::macos::SETUP),
+        Os::Ubuntu => h.update(ubuntu_user_data(Arch::HOST)),
+        Os::Arch => h.update(arch_build(Arch::HOST)),
+        Os::Macos => {
+            h.update(macos_setup(Arch::HOST));
+            if !image.os.in_vz() {
+                crate::macos_x86::add_setup_id(&mut h, &image.version);
+            }
+        }
         Os::Windows => {
-            h.update(WIN_AUTOUNATTEND);
+            h.update(windows_answers(Arch::HOST));
             h.update(WIN_SETUP_COMPLETE);
-            for (name, body) in WIN_OEM {
+            for (name, body) in windows_oem(Arch::HOST) {
                 h.update(name);
                 h.update(body);
             }
@@ -935,6 +1176,69 @@ pub fn outdated(image: &Image) -> Option<String> {
          current one (a few minutes; delete its VMs first)",
         crate::setup::cmd_name()
     ))
+}
+
+/// Fail if `image` is for another processor type than this computer's: it could only be
+/// emulated, which is far too slow to use. One that doesn't record its type is taken to fit.
+pub fn check_arch(image: &Image) -> Result<()> {
+    match read_info(image) {
+        Some(info) => require_host_arch(image, &info.arch),
+        None => Ok(()),
+    }
+}
+
+/// `check_arch`, for an image recording the architecture `arch`.
+pub fn require_host_arch(image: &Image, arch: &str) -> Result<()> {
+    match Arch::parse(arch) {
+        Some(a) if a != Arch::HOST => bail!(
+            "the {image} image is for {} processors and this {} has an {} one",
+            a.name(),
+            crate::host::NAME,
+            Arch::HOST.name()
+        ),
+        _ => Ok(()),
+    }
+}
+
+/// Fail for an image that makes no sense on processors of type `arch`: x86apps ones translate x86
+/// programs for ARM64.
+pub(crate) fn check_variant(image: &Image, arch: Arch) -> Result<()> {
+    if arch == Arch::X86_64 && image.x86_apps() {
+        bail!(
+            "x86apps images are for ARM64 computers; this one runs x86 programs in a plain {} VM",
+            image.os
+        );
+    }
+    if image.x86_apps() {
+        crate::host::check_fex()?;
+    }
+    Ok(())
+}
+
+/// Fail where `image` can't be built: macOS for ARM64 only runs on a Mac.
+pub(crate) fn check_buildable(image: &Image) -> Result<()> {
+    check_variant(image, Arch::HOST)?;
+    if image.os == Os::Macos && !crate::host::MACOS && can_build(image.os) {
+        return crate::macos_x86::check_release(image);
+    }
+    if !can_build(image.os) {
+        bail!(
+            "agentpc can't build {} images on {} {} yet",
+            image.os,
+            Arch::HOST.name(),
+            if crate::host::MACOS { "macOS" } else { "Linux" }
+        );
+    }
+    Ok(())
+}
+
+/// Whether this computer can make images of `os`.
+pub(crate) fn can_build(os: Os) -> bool {
+    match os {
+        Os::Ubuntu | Os::Arch | Os::Windows => true,
+        // Apple's framework on a Mac, QEMU on a PC.
+        Os::Macos => crate::host::MACOS || Arch::HOST == Arch::X86_64,
+    }
 }
 
 pub fn read_info(image: &Image) -> Option<ImageInfo> {
@@ -1094,8 +1398,8 @@ pub fn record_iso(info: &mut ImageInfo, iso: &Path) -> Result<()> {
         .unwrap_or_default();
     log!("checksumming {name}");
     let sha = sha256_file(iso)?;
-    info.base = match WINDOWS_ISOS.iter().find(|w| w.sha256 == sha) {
-        Some(w) => format!("{} ISO, ARM64, en-us", w.what),
+    info.base = match windows_isos(Arch::HOST).iter().find(|w| w.sha256 == sha) {
+        Some(w) => format!("{} ISO, {}, en-us", w.what, windows_arch(Arch::HOST)),
         None => describe_iso(&name),
     };
     info.iso_sha256 = Some(sha);
@@ -1171,17 +1475,8 @@ fn iso_release(name: &str) -> Option<String> {
     Some(format!("11-{release}"))
 }
 
-/// SHA-256 of a file via `shasum`, for recording which ISO an image was built from.
 fn sha256_file(p: &Path) -> Result<String> {
-    let out = Command::new("shasum").args(["-a", "256"]).arg(p).output()?;
-    if !out.status.success() {
-        bail!("shasum failed for {}", p.display());
-    }
-    Ok(String::from_utf8_lossy(&out.stdout)
-        .split_whitespace()
-        .next()
-        .unwrap_or_default()
-        .to_string())
+    crate::registry::file_sha256(p).with_context(|| format!("checksum {}", p.display()))
 }
 
 /// One line per local image: version, size and whether VMs can resume from its snapshot.
@@ -1303,12 +1598,7 @@ pub(crate) fn public_key() -> PathBuf {
     ssh_key().with_extension("pub")
 }
 
-fn create_vars(inst: &Instance) -> Result<()> {
-    std::fs::File::create(inst.vars())?.set_len(64 << 20)?;
-    Ok(())
-}
-
-/// A Windows ISO already on this Mac for `version`: `--iso`, `$WIN_ISO`, an earlier download,
+/// A Windows ISO already on this computer for `version`: `--iso`, `$WIN_ISO`, an earlier download,
 /// or a Home/Pro ISO of that release in `~/Downloads`. An explicitly named path is returned
 /// even if it doesn't exist.
 pub(crate) fn find_windows_iso(version: &str, iso: Option<PathBuf>) -> Option<PathBuf> {
@@ -1332,7 +1622,7 @@ pub(crate) fn find_windows_iso(version: &str, iso: Option<PathBuf>) -> Option<Pa
                 let l = n.to_ascii_lowercase();
                 // The answer file installs Home/Pro; other editions don't finish.
                 l.ends_with(".iso")
-                    && (l.contains("a64fre") || l.contains("arm64"))
+                    && iso_is_for(&l, Arch::HOST)
                     && !["eval", "ltsc", "enterprise", "iot", "server"]
                         .iter()
                         .any(|e| l.contains(e))
@@ -1344,23 +1634,60 @@ pub(crate) fn find_windows_iso(version: &str, iso: Option<PathBuf>) -> Option<Pa
     isos.into_iter().next()
 }
 
+/// Whether an ISO's file name, in lower case, says it is for processors of type `arch`.
+fn iso_is_for(name: &str, arch: Arch) -> bool {
+    match arch {
+        Arch::Arm64 => name.contains("a64fre") || name.contains("arm64"),
+        Arch::X86_64 => ["x64", "amd64", "x86_64"].iter().any(|n| name.contains(n)),
+    }
+}
+
+/// Fail if an ISO's file name says it is for the other type of processor only: a VM can't start
+/// from it, which would show only once the build's time is up.
+fn check_iso_processor(name: &str, host: Arch) -> Result<()> {
+    let lower = name.to_ascii_lowercase();
+    let other = match host {
+        Arch::Arm64 => Arch::X86_64,
+        Arch::X86_64 => Arch::Arm64,
+    };
+    if iso_is_for(&lower, other) && !iso_is_for(&lower, host) {
+        bail!(
+            "{name} is for {} computers; this one needs an {} ISO",
+            other.name(),
+            windows_arch(host)
+        );
+    }
+    Ok(())
+}
+
+/// Whether `version` names a Windows release, downloadable on this computer or not, rather than
+/// being the user's own name for an ISO.
+fn is_windows_release(version: &str) -> bool {
+    ARM64_WINDOWS_ISOS
+        .iter()
+        .chain(X86_64_WINDOWS_ISOS)
+        .any(|w| w.version == version)
+}
+
 pub(crate) fn windows_iso_entry(version: &str) -> Option<&'static WinIso> {
-    WINDOWS_ISOS.iter().find(|w| w.version == version)
+    windows_isos(Arch::HOST)
+        .iter()
+        .find(|w| w.version == version)
 }
 
 fn downloaded_iso_path(w: &WinIso) -> PathBuf {
     cache_dir().join(w.urls[0].rsplit('/').next().unwrap_or(w.version))
 }
 
-/// The ISO to install from, downloading Microsoft's official one if none is on this Mac.
+/// The ISO to install from, downloading Microsoft's official one if none is on this computer.
 fn windows_iso(version: &str, iso: Option<PathBuf>) -> Result<PathBuf> {
     match find_windows_iso(version, iso) {
         Some(p) if p.is_file() => {
+            let name = p.file_name().unwrap_or_default().to_string_lossy();
+            check_iso_processor(&name, Arch::HOST)?;
             // Keep release names honest: windows-11-25h2 must not hold 24H2.
-            let found = p
-                .file_name()
-                .and_then(|n| iso_release(&n.to_string_lossy()));
-            if windows_iso_entry(version).is_some()
+            let found = iso_release(&name);
+            if is_windows_release(version)
                 && let Some(found) = found.filter(|f| f != version)
             {
                 bail!(
@@ -1388,8 +1715,9 @@ fn windows_iso(version: &str, iso: Option<PathBuf>) -> Result<PathBuf> {
         None => match windows_iso_entry(version) {
             Some(w) => download_windows_iso(w),
             None => bail!(
-                "no download for windows-{version}; pass --iso <ARM64 ISO>, or use one of: {}",
-                WINDOWS_ISOS
+                "no download for windows-{version}; pass --iso <{} ISO>, or use one of: {}",
+                windows_arch(Arch::HOST),
+                windows_isos(Arch::HOST)
                     .iter()
                     .map(|w| format!("windows-{}", w.version))
                     .collect::<Vec<_>>()
@@ -1453,7 +1781,10 @@ fn download_windows_iso(w: &WinIso) -> Result<PathBuf> {
         log!("download from {host} failed");
     }
     if !done {
-        bail!("downloading the Windows ISO failed; pass --iso <Windows ARM64 ISO> instead");
+        bail!(
+            "downloading the Windows ISO failed; pass --iso <Windows {} ISO> instead",
+            windows_arch(Arch::HOST)
+        );
     }
     let size = std::fs::metadata(&part)?.len();
     if size != w.size {
@@ -1486,7 +1817,7 @@ fn build_windows(inst: &Instance, iso: &Path) -> Result<()> {
             "64G",
         ],
     )?;
-    create_vars(inst)?;
+    qemu::create_vars(&inst.vars())?;
     let extra = vec![
         "-drive".to_string(),
         format!("file={},id=setup,format=raw,if=none", setup.display()),
@@ -1532,11 +1863,32 @@ fn answer_cd_prompt(inst: &Instance) {
     }
 }
 
-/// Red Hat's virtio-win drivers for ARM64, as packaged (and tested) by dockur/windows-arm.
-const VIRTIO_VERSION: &str = "0.1.285";
-const VIRTIO_URL: &str =
-    "https://github.com/qemus/virtiso-arm/releases/download/v0.1.285-1/virtio-win-0.1.285.tar.xz";
-const VIRTIO_SHA256: &str = "c6712f8d5730c09c1212be9fc3baa18b78534f3c8c136cf02b2cca46515ca310";
+/// Red Hat's virtio-win drivers, as packaged (and tested) by dockur for its Windows containers.
+struct Virtio {
+    version: &'static str,
+    url: &'static str,
+    sha256: &'static str,
+    /// The folder each driver keeps its Windows 11 files in.
+    folder: &'static str,
+}
+
+const fn virtio(arch: Arch) -> Virtio {
+    match arch {
+        Arch::Arm64 => Virtio {
+            version: "0.1.285",
+            url: "https://github.com/qemus/virtiso-arm/releases/download/v0.1.285-1/virtio-win-0.1.285.tar.xz",
+            sha256: "c6712f8d5730c09c1212be9fc3baa18b78534f3c8c136cf02b2cca46515ca310",
+            folder: "w11/ARM64",
+        },
+        Arch::X86_64 => Virtio {
+            version: "1.9.61",
+            url: "https://github.com/qemus/virtiso-whql/releases/download/v1.9.61-0/virtio-win-1.9.61.tar.xz",
+            sha256: "2d022c24909eff556e9025d5be688a211ac2a2b774d2cc0fdd6e41df23967b4f",
+            folder: "w11/amd64",
+        },
+    }
+}
+
 const VIRTIO_DRIVERS: [&str; 9] = [
     "Balloon",
     "NetKVM",
@@ -1551,7 +1903,10 @@ const VIRTIO_DRIVERS: [&str; 9] = [
 
 /// The virtio drivers, downloaded and unpacked once into the cache.
 fn virtio_drivers() -> Result<PathBuf> {
-    let dir = cache_dir().join(format!("virtio-win-{VIRTIO_VERSION}"));
+    let virtio = virtio(Arch::HOST);
+    // Not `with_extension` below: the version's last number would count as one.
+    let name = format!("virtio-win-{}", virtio.version);
+    let dir = cache_dir().join(&name);
     if dir.is_dir() {
         return Ok(dir);
     }
@@ -1563,7 +1918,7 @@ fn virtio_drivers() -> Result<PathBuf> {
     if dir.is_dir() {
         return Ok(dir);
     }
-    let archive = dir.with_extension("tar.xz");
+    let archive = cache_dir().join(format!("{name}.tar.xz"));
     log!("downloading the virtio drivers for Windows");
     run(
         "curl",
@@ -1577,14 +1932,14 @@ fn virtio_drivers() -> Result<PathBuf> {
             "120",
             "-o",
             &archive.to_string_lossy(),
-            VIRTIO_URL,
+            virtio.url,
         ],
     )?;
-    if sha256_file(&archive)? != VIRTIO_SHA256 {
+    if sha256_file(&archive)? != virtio.sha256 {
         let _ = std::fs::remove_file(&archive);
         bail!("virtio driver checksum mismatch");
     }
-    let tmp = dir.with_extension("tmp");
+    let tmp = cache_dir().join(format!("{name}.tmp"));
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp)?;
     run(
@@ -1603,10 +1958,51 @@ fn virtio_drivers() -> Result<PathBuf> {
     Ok(dir)
 }
 
-/// Write setup.img, the FAT disk Windows Setup reads next to the ISO: the answer file,
-/// the drivers it needs to see the virtio disk and network, and the first-logon payload.
-fn windows_setup_img(img: &Path) -> Result<()> {
+/// What Windows Setup reads next to the ISO, by path: the answer file, the drivers it needs to
+/// see the virtio disk and network, and the first-logon payload.
+fn windows_setup_files() -> Result<Vec<(String, Vec<u8>)>> {
     let drivers = virtio_drivers()?;
+    let mut files = vec![(
+        "Autounattend.xml".to_string(),
+        windows_answers(Arch::HOST).into_bytes(),
+    )];
+    for name in VIRTIO_DRIVERS {
+        let src = drivers.join(name).join(virtio(Arch::HOST).folder);
+        for e in std::fs::read_dir(&src).with_context(|| format!("read {}", src.display()))? {
+            let e = e?;
+            if !e.file_type()?.is_file() {
+                continue;
+            }
+            let file = e.file_name().to_string_lossy().into_owned();
+            let body = std::fs::read(e.path())?;
+            // The display driver waits for SetupComplete.cmd: installed during setup, it
+            // can disrupt the steps that follow.
+            if name != "viogpudo" {
+                files.push((format!("$WinPEDriver$/{name}/{file}"), body.clone()));
+            }
+            files.push((format!("$OEM$/$$/Drivers/{name}/{file}"), body));
+        }
+    }
+    files.push((
+        "$OEM$/$$/Setup/Scripts/SetupComplete.cmd".into(),
+        WIN_SETUP_COMPLETE.into(),
+    ));
+    for (name, body) in windows_oem(Arch::HOST) {
+        files.push((format!("$OEM$/$1/OEM/{name}"), body.into_bytes()));
+    }
+    files.push((
+        "$OEM$/$1/OEM/authorized_keys".into(),
+        std::fs::read(public_key()).context("read SSH public key")?,
+    ));
+    Ok(files)
+}
+
+/// Write setup.img, the FAT disk Windows Setup reads next to the ISO.
+fn windows_setup_img(img: &Path) -> Result<()> {
+    let files = windows_setup_files()?;
+    if !crate::host::MACOS {
+        return fat_disk(img, "SETUP", 64 << 20, &files).context("write the Windows setup disk");
+    }
     std::fs::File::create(img)?.set_len(64 << 20)?;
     let out = Command::new("hdiutil")
         .args([
@@ -1652,25 +2048,11 @@ fn windows_setup_img(img: &Path) -> Result<()> {
             "diskutil",
             &["mount", "-mountPoint", &mnt.to_string_lossy(), &dev],
         )?;
-        std::fs::write(mnt.join("Autounattend.xml"), WIN_AUTOUNATTEND)?;
-        for name in VIRTIO_DRIVERS {
-            let src = drivers.join(name).join("w11/ARM64");
-            copy_files(&src, &mnt.join("$OEM$/$$/Drivers").join(name))?;
-            // The display driver waits for SetupComplete.cmd: installed during setup, it
-            // can disrupt the steps that follow.
-            if name != "viogpudo" {
-                copy_files(&src, &mnt.join("$WinPEDriver$").join(name))?;
-            }
+        for (path, body) in &files {
+            let dest = mnt.join(path);
+            std::fs::create_dir_all(dest.parent().unwrap_or(&mnt))?;
+            std::fs::write(&dest, body).with_context(|| format!("write {path}"))?;
         }
-        let scripts = mnt.join("$OEM$/$$/Setup/Scripts");
-        std::fs::create_dir_all(&scripts)?;
-        std::fs::write(scripts.join("SetupComplete.cmd"), WIN_SETUP_COMPLETE)?;
-        let oem = mnt.join("$OEM$/$1/OEM");
-        std::fs::create_dir_all(&oem)?;
-        for (name, body) in WIN_OEM {
-            std::fs::write(oem.join(name), body)?;
-        }
-        std::fs::copy(public_key(), oem.join("authorized_keys")).context("copy SSH public key")?;
         // FAT can't hold macOS xattrs, so they'd land as ._* files and ship to the guest.
         let _ = Command::new("dot_clean").arg("-m").arg(&mnt).status();
         Ok(())
@@ -1687,21 +2069,103 @@ fn windows_setup_img(img: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Copy the files (not subdirectories) of `src` into `dst`.
-fn copy_files(src: &Path, dst: &Path) -> Result<()> {
-    std::fs::create_dir_all(dst)?;
-    for e in std::fs::read_dir(src).with_context(|| format!("read {}", src.display()))? {
-        let e = e?;
-        if e.file_type()?.is_file() {
-            std::fs::copy(e.path(), dst.join(e.file_name()))?;
-        }
+/// Write `img`, a FAT disk of `size` bytes named `label` holding `files` by path: a setup disk
+/// made without the operating system's own tools.
+fn fat_disk(img: &Path, label: &str, size: usize, files: &[(String, Vec<u8>)]) -> Result<()> {
+    use std::io::Write;
+    let mut name = [b' '; 11];
+    name[..label.len()].copy_from_slice(label.as_bytes());
+    let mut disk = vec![0u8; size];
+    let mut format = fatfs::FormatVolumeOptions::new().volume_label(name);
+    // One sector per cluster keeps a 64 MB volume above FAT32's minimum cluster count.
+    if size >= 64 << 20 {
+        format = format
+            .fat_type(fatfs::FatType::Fat32)
+            .bytes_per_cluster(512);
     }
+    fatfs::format_volume(std::io::Cursor::new(&mut disk[..]), format)?;
+    let fs = fatfs::FileSystem::new(std::io::Cursor::new(&mut disk[..]), fatfs::FsOptions::new())?;
+    for (path, body) in files {
+        let mut dir = fs.root_dir();
+        let mut parts: Vec<&str> = path.split('/').collect();
+        let name = parts.pop().unwrap_or_default();
+        for part in parts {
+            // Opens the directory if it is there already.
+            dir = dir.create_dir(part)?;
+        }
+        let mut f = dir.create_file(name)?;
+        f.write_all(body).with_context(|| format!("write {path}"))?;
+        f.flush()?;
+    }
+    fs.unmount()?;
+    fix_dot_entries(&mut disk);
+    std::fs::write(img, disk)?;
     Ok(())
+}
+
+/// Put each folder's `.` and `..` entries where FAT wants them: first, without the long names
+/// `fatfs` gives them, and with 0 for a parent that is the FAT32 root (cluster 2).
+pub(crate) fn fix_dot_entries(disk: &mut [u8]) {
+    // Older kinds of FAT have a size for their tables here, and no cluster for the root.
+    let fat32 = disk[22..24] == [0, 0];
+    for sector in disk.as_chunks_mut::<512>().0 {
+        // A long name's entry (attributes 0x0f), the short one, then the same for `..`.
+        if !(sector.starts_with(b"\x41.\0\0")
+            && sector[11] == 0x0f
+            && &sector[32..43] == b".          "
+            && &sector[96..107] == b"..         ")
+        {
+            continue;
+        }
+        sector.copy_within(32..64, 0);
+        sector.copy_within(96..128, 32);
+        // The cluster's low and high halves are at 26 and 20 of an entry.
+        if fat32 && sector[32 + 26..32 + 28] == [2, 0] && sector[32 + 20..32 + 22] == [0, 0] {
+            sector[32 + 26] = 0;
+        }
+        // Deleted entries.
+        sector[64] = 0xe5;
+        sector[96] = 0xe5;
+    }
+}
+
+/// Write the disk cloud-init reads Ubuntu's first-boot setup from. It looks for the name `cidata`
+/// on an ISO or a FAT disk.
+fn ubuntu_seed(inst: &Instance, user_data: &str) -> Result<PathBuf> {
+    let meta_data = "instance-id: ubuntu-agent\nlocal-hostname: ubuntu-agent\n";
+    if !crate::host::MACOS {
+        let img = inst.dir.join("seed.img");
+        let files = [("user-data", user_data), ("meta-data", meta_data)]
+            .map(|(name, text)| (name.to_string(), text.as_bytes().to_vec()));
+        fat_disk(&img, "CIDATA", 1 << 20, &files).context("write the first-boot setup disk")?;
+        return Ok(img);
+    }
+    let seed = inst.dir.join("seed");
+    std::fs::create_dir_all(&seed)?;
+    std::fs::write(seed.join("user-data"), user_data)?;
+    std::fs::write(seed.join("meta-data"), meta_data)?;
+    let iso = inst.dir.join("seed.iso");
+    run(
+        "hdiutil",
+        &[
+            "makehybrid",
+            "-quiet",
+            "-iso",
+            "-joliet",
+            "-default-volume-name",
+            "cidata",
+            "-o",
+            &iso.to_string_lossy(),
+            &seed.to_string_lossy(),
+        ],
+    )?;
+    Ok(iso)
 }
 
 fn build_ubuntu(inst: &Instance) -> Result<()> {
     let version = inst.image.release();
-    let file = format!("ubuntu-{version}-server-cloudimg-arm64.img");
+    let arch = Arch::HOST.dpkg();
+    let file = format!("ubuntu-{version}-server-cloudimg-{arch}.img");
     let base = cache_dir().join(&file);
     if !base.is_file() {
         log!("downloading the Ubuntu {version} cloud image");
@@ -1725,7 +2189,7 @@ fn build_ubuntu(inst: &Instance) -> Result<()> {
         .is_err()
         {
             bail!(
-                "no Ubuntu {version} cloud image for arm64; releases are listed at \
+                "no Ubuntu {version} cloud image for {arch}; releases are listed at \
                  https://cloud-images.ubuntu.com/releases/"
             );
         }
@@ -1747,39 +2211,17 @@ fn build_ubuntu(inst: &Instance) -> Result<()> {
             "40G",
         ],
     )?;
-    create_vars(inst)?;
+    qemu::create_vars(&inst.vars())?;
 
-    let seed = inst.dir.join("seed");
-    std::fs::create_dir_all(&seed)?;
     let pubkey = std::fs::read_to_string(public_key()).context("read SSH public key")?;
-    std::fs::write(
-        seed.join("user-data"),
-        UBUNTU_USER_DATA.replace("__SSH_KEY__", &format!("\"{}\"", pubkey.trim())),
-    )?;
-    std::fs::write(
-        seed.join("meta-data"),
-        "instance-id: ubuntu-agent\nlocal-hostname: ubuntu-agent\n",
-    )?;
-    let iso = inst.dir.join("seed.iso");
-    run(
-        "hdiutil",
-        &[
-            "makehybrid",
-            "-quiet",
-            "-iso",
-            "-joliet",
-            "-default-volume-name",
-            "cidata",
-            "-o",
-            &iso.to_string_lossy(),
-            &seed.to_string_lossy(),
-        ],
-    )?;
+    let user_data =
+        ubuntu_user_data(Arch::HOST).replace("__SSH_KEY__", &format!("\"{}\"", pubkey.trim()));
+    let seed = ubuntu_seed(inst, &user_data)?;
     qemu::start(
         inst,
         &[
             "-drive".into(),
-            format!("file={},if=virtio,format=raw,readonly=on", iso.display()),
+            format!("file={},if=virtio,format=raw,readonly=on", seed.display()),
         ],
     )?;
     log!("provisioning Ubuntu (~3 min)");
@@ -1796,7 +2238,7 @@ fn allocated(p: &Path) -> u64 {
 
 /// Bytes that `flatten`ing the disk at `p` writes: none for macOS's, which are APFS clones.
 fn copy_size(os: Os, p: &Path) -> u64 {
-    if os == Os::Macos { 0 } else { allocated(p) }
+    if os.in_vz() { 0 } else { allocated(p) }
 }
 
 /// Wait up to 30 min for `need` free bytes, so a long build isn't thrown away when the
@@ -1840,7 +2282,7 @@ fn promote_image(inst: &Instance) -> Result<()> {
     image.remove_snapshot();
     let vars_tmp = vars.with_extension("fd.tmp");
     std::fs::copy(inst.vars(), &vars_tmp)?;
-    if image.os == Os::Macos {
+    if image.os.in_vz() {
         // Belongs to the new disk only, so the old one goes first (see promote_files).
         let _ = std::fs::remove_file(&disk);
         let _ = std::fs::remove_file(image.identity());
@@ -1860,7 +2302,12 @@ mod tests {
         use super::{Os, allocated, copy_size};
         let file = std::env::temp_dir().join(format!("agentpc-space-{}", std::process::id()));
         std::fs::write(&file, vec![1u8; 1 << 20]).unwrap();
-        assert_eq!(copy_size(Os::Macos, &file), 0);
+        let macos = if crate::host::MACOS {
+            0
+        } else {
+            allocated(&file)
+        };
+        assert_eq!(copy_size(Os::Macos, &file), macos);
         assert_eq!(copy_size(Os::Windows, &file), allocated(&file));
         std::fs::remove_file(&file).unwrap();
     }
@@ -1922,6 +2369,159 @@ mod tests {
     }
 
     #[test]
+    fn the_setups_are_fitted_to_the_processor() {
+        use super::*;
+        // An ARM64 image keeps the fingerprint of the files as they are.
+        assert_eq!(ubuntu_user_data(Arch::Arm64), UBUNTU_USER_DATA);
+        assert_eq!(ubuntu_prepare(Arch::Arm64), UBUNTU_PREPARE);
+        assert_eq!(arch_build(Arch::Arm64), ARCH_BUILD);
+        assert_eq!(windows_answers(Arch::Arm64), WIN_AUTOUNATTEND);
+        assert_eq!(windows_oem(Arch::Arm64)[1].1, WIN_SETUP);
+        assert_eq!(macos_setup(Arch::Arm64), crate::macos::SETUP);
+        for (text, pairs) in [
+            (UBUNTU_USER_DATA, UBUNTU_X86_64),
+            (UBUNTU_PREPARE, UBUNTU_X86_64_PREPARE),
+            (ARCH_BUILD, UBUNTU_X86_64),
+            (ARCH_BUILD, ARCH_X86_64_BUILD),
+            (WIN_AUTOUNATTEND, WINDOWS_X86_64),
+            (WIN_SETUP, WINDOWS_X86_64_SETUP),
+            (crate::macos::SETUP, MACOS_X86_64),
+        ] {
+            let fitted = for_arch(Arch::X86_64, text, pairs);
+            for (from, to) in pairs {
+                assert!(text.contains(from), "nothing to replace: {from}");
+                assert!(fitted.contains(to), "not put in: {to}");
+                assert!(to.contains(from) || !fitted.contains(from), "left: {from}");
+            }
+        }
+    }
+
+    #[test]
+    fn x86apps_images_are_for_arm64_only() {
+        use super::*;
+        let image: Image = "ubuntu-x86apps".parse().unwrap();
+        assert!(check_variant(&image, Arch::Arm64).is_ok());
+        assert!(check_variant(&image, Arch::X86_64).is_err());
+        assert!(check_variant(&"ubuntu".parse().unwrap(), Arch::X86_64).is_ok());
+    }
+
+    #[test]
+    fn a_setup_disk_holds_its_files_under_its_name() {
+        let img = std::env::temp_dir().join(format!("agentpc-fat-{}", std::process::id()));
+        let long = "x".repeat(20_000);
+        let files = [("user-data", long.as_str()), ("meta-data", "a")]
+            .map(|(name, text)| (name.to_string(), text.as_bytes().to_vec()));
+        super::fat_disk(&img, "CIDATA", 1 << 20, &files).unwrap();
+        let file = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .open(&img)
+            .unwrap();
+        let fs = fatfs::FileSystem::new(file, fatfs::FsOptions::new()).unwrap();
+        assert_eq!(fs.volume_label(), "CIDATA");
+        let mut names: Vec<String> = fs
+            .root_dir()
+            .iter()
+            .map(|e| e.unwrap())
+            .filter(|e| e.is_file())
+            .map(|e| e.file_name())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["meta-data", "user-data"]);
+        let mut read = String::new();
+        std::io::Read::read_to_string(
+            &mut fs.root_dir().open_file("user-data").unwrap(),
+            &mut read,
+        )
+        .unwrap();
+        assert_eq!(read, long);
+        drop(fs);
+        std::fs::remove_file(img).unwrap();
+    }
+
+    #[test]
+    fn a_setup_disk_can_hold_folders() {
+        use std::io::Read;
+        let img = std::env::temp_dir().join(format!("agentpc-fat32-{}", std::process::id()));
+        let driver = vec![7u8; 300_000];
+        let files = [
+            ("Autounattend.xml", b"answers".to_vec()),
+            ("$OEM$/$$/Drivers/NetKVM/netkvm.sys", driver.clone()),
+            ("$OEM$/$1/OEM/setup.ps1", b"setup".to_vec()),
+        ]
+        .map(|(path, body)| (path.to_string(), body));
+        super::fat_disk(&img, "SETUP", 64 << 20, &files).unwrap();
+        let file = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .open(&img)
+            .unwrap();
+        let fs = fatfs::FileSystem::new(file, fatfs::FsOptions::new()).unwrap();
+        assert_eq!(fs.fat_type(), fatfs::FatType::Fat32);
+        for (path, body) in &files {
+            let mut read = Vec::new();
+            fs.root_dir()
+                .open_file(path)
+                .unwrap()
+                .read_to_end(&mut read)
+                .unwrap();
+            assert!(read == *body, "{path}");
+        }
+        drop(fs);
+        // A folder starts with itself and its parent, which is 0 for the root.
+        let disk = std::fs::read(&img).unwrap();
+        let parents: Vec<u8> = disk
+            .as_chunks::<512>()
+            .0
+            .iter()
+            .filter(|s| s.starts_with(b".          ") && s[32..].starts_with(b"..         "))
+            .map(|s| s[32 + 26])
+            .collect();
+        assert_eq!(parents.len(), 6);
+        assert_eq!(parents.iter().filter(|p| **p == 0).count(), 1);
+        std::fs::remove_file(img).unwrap();
+    }
+
+    #[test]
+    fn iso_names_say_the_processor() {
+        use super::{Arch, check_iso_processor, iso_is_for};
+        for (name, arch) in [
+            ("26200.6584_client_consumer_a64fre_en-us.iso", Arch::Arm64),
+            ("26200.6584_client_consumer_x64fre_en-us.iso", Arch::X86_64),
+            ("win11_24h2_english_arm64.iso", Arch::Arm64),
+            ("win11_25h2_english_x64.iso", Arch::X86_64),
+            ("win11_24h2_amd64.iso", Arch::X86_64),
+            ("win11_24h2_x86_64.iso", Arch::X86_64),
+        ] {
+            for a in [Arch::Arm64, Arch::X86_64] {
+                assert_eq!(iso_is_for(name, a), a == arch, "{name}");
+                assert_eq!(check_iso_processor(name, a).is_ok(), a == arch, "{name}");
+            }
+        }
+        for name in ["Win11.iso", "Win11_x64_and_Arm64.iso"] {
+            assert!(check_iso_processor(name, Arch::Arm64).is_ok(), "{name}");
+            assert!(check_iso_processor(name, Arch::X86_64).is_ok(), "{name}");
+        }
+    }
+
+    /// On every computer, also for a release it has no download for.
+    #[test]
+    fn refuses_an_iso_of_another_release() {
+        let dir = std::env::temp_dir().join(format!("agentpc-iso-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let iso = dir.join("Win11_24H2_English.iso");
+        std::fs::write(&iso, "").unwrap();
+        for other in ["11-23h2", "11-25h2"] {
+            let e = super::windows_iso(other, Some(iso.clone())).unwrap_err();
+            assert!(e.to_string().contains("is a Windows 11 24H2 ISO"), "{e}");
+        }
+        for fits in ["11-24h2", "custom"] {
+            assert_eq!(super::windows_iso(fits, Some(iso.clone())).unwrap(), iso);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn guest_setups_install_the_pinned_cua_driver() {
         let tag = format!("cua-driver-rs-v{}", super::CUA_DRIVER_VERSION);
         for (file, text) in [
@@ -1931,7 +2531,7 @@ mod tests {
             assert!(text.contains(&tag), "{file} doesn't install {tag}");
         }
         // setup.ps1 builds its URLs from one variable.
-        let setup_ps1 = String::from_utf8_lossy(super::WIN_OEM[1].1).into_owned();
+        let setup_ps1 = super::WIN_SETUP;
         let pin = format!("$cuaVersion = '{}'", super::CUA_DRIVER_VERSION);
         assert!(
             setup_ps1.contains(&pin),
@@ -1969,7 +2569,7 @@ mod tests {
             std::env::var_os("AGENTPC_HOME").is_some(),
             "set AGENTPC_HOME to a scratch dir"
         );
-        let w = &super::WINDOWS_ISOS[0];
+        let w = &super::windows_isos(super::Arch::HOST)[0];
         let iso = super::download_windows_iso(w).unwrap();
         assert_eq!(std::fs::metadata(iso).unwrap().len(), w.size);
     }
@@ -2014,7 +2614,7 @@ mod tests {
         }
     }
 
-    /// Downloads the virtio drivers and writes setup.img with hdiutil; run with AGENTPC_HOME
+    /// Downloads the virtio drivers and writes setup.img; run with AGENTPC_HOME
     /// set to a scratch dir holding id_ed25519.pub.
     #[test]
     #[ignore]

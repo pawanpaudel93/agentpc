@@ -1,6 +1,6 @@
 ---
 name: agentpc
-description: Use agentpc to get an instant, resettable Windows, macOS, Ubuntu or Arch Linux ARM desktop VM on the user's Mac. Use it when a task needs a real, clean Windows, macOS or Linux machine, such as testing an installer, script or app on a fresh OS, reproducing a platform-specific bug, operating a GUI application, running x86_64 Linux programs or amd64 containers on the Mac, or taking screenshots of a desktop, and when the user mentions agentpc or asks for a Windows, macOS, Ubuntu or Arch Linux (ARM) VM.
+description: Use agentpc to get an instant, resettable Windows, macOS, Ubuntu or Arch Linux ARM desktop VM on the user's own computer (a Mac or Linux). Use it when a task needs a real, clean Windows, macOS or Linux machine, such as testing an installer, script or app on a fresh OS, reproducing a platform-specific bug, operating a GUI application, running x86_64 Linux programs or amd64 containers on a Mac, or taking screenshots of a desktop, and when the user mentions agentpc or asks for a Windows, macOS, Ubuntu or Arch Linux (ARM) VM.
 ---
 
 # agentpc: instant, resettable desktops
@@ -13,13 +13,20 @@ throwaway sandboxes.
 ## If the tools are missing
 
 If the agentpc tools (`list_vms`, `create_vm`, ...) aren't available, the `agentpc` binary isn't installed or isn't on `PATH`.
-Tell the user to install it (Apple Silicon Mac only), then restart the session:
+Tell the user to install it (Apple Silicon Mac, or x86_64 or ARM64 Linux with KVM), then restart the session:
 
 ```sh
 curl -fsSL https://agentpc.pawanpaudel.com.np/install.sh | sh
 ```
 
 ## Tools
+
+"The Mac" below is the computer agentpc runs on, which can also be a Linux one. On an x86_64 Linux
+computer guests are x86_64 too: x64 Windows and x86 Linux programs run directly, so ignore what is
+said about `x86apps`, FEX and Prism, and Ubuntu and Arch images are built on first use, not downloaded.
+i386 programs on Ubuntu first need `sudo dpkg --add-architecture i386 && sudo apt update`, then their
+libraries (`libc6:i386`). On ext4 a checkpoint or restore copies the VM's whole disk, so it takes longer
+and that much space, and a running VM is paused meanwhile by `checkpoint_vm`.
 
 | Tool | Use |
 | --- | --- |
@@ -378,11 +385,12 @@ pinned driver's schema). Tools that act still go through `use_desktop_tool`.
 - Windows images can't be downloaded. If `list_vms` shows no Windows image, ask the user to
   build one once (~12 min) and don't start it yourself:
   `agentpc image build windows` (downloads the official ISO from Microsoft, 7.3 GB). Other
-  versions: `windows-11-24h2`, `windows-11-23h2`. Pass `version` (e.g. `"11-24h2"`) when the
+  versions: `windows-11-24h2`, `windows-11-23h2` (on x86_64 Linux with `--iso <path>`). Pass `version` (e.g. `"11-24h2"`) when the
   Windows release matters; without it you get 25H2, or the newest Windows 11 image installed.
 - macOS images can't be downloaded either. If there is none, ask the user to build one once with
   `agentpc image build macos` (~30 min, ~18 GB from Apple, ~70 GB free disk with it); `version` is a major
-  release such as `"26"`, no newer than the Mac's own.
+  release such as `"26"`, no newer than the Mac's own. On an x86_64 Linux host the command also needs
+  `--accept-apple-license`: only the user can accept that license, so never run it with the flag yourself.
 - Don't put real credentials or secrets into a VM. The guest login is `agent` / `agent` (desktop
   and sudo; SSH takes only agentpc's key), and the VMs are reachable from anything on the Mac.
 - VMs you create, start, reset or restore are stopped (never deleted) when the session ends,

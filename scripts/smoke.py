@@ -1055,6 +1055,10 @@ def listing_checks(m, vm, r, windows):
     bg = guest(m, vm, f"'{synthetic}'; exit 7" if windows else f"printf '{synthetic}\\n'; exit 7",
                background=True).get("job_id")
     live = guest(m, vm, "Start-Sleep 900" if windows else "sleep 900", background=True).get("job_id")
+    if windows:
+        poll(lambda: job_state(m, vm, live) == "running", 40, 0.5)
+        seen = guest(m, vm, "Start-Sleep 3; @(Get-Process WindowsTerminal -ErrorAction SilentlyContinue).Count")
+        r.check("a running background job opens no terminal window", seen.get("stdout", "").strip() == "0", brief(seen))
     for _ in range(3):
         guest(m, vm, "'tiny'" if windows else "printf tiny")
     poll(lambda: job_state(m, vm, bg) == "exited", 40, 0.5)
@@ -1983,7 +1987,8 @@ def windows(m, vm, r):
     observation(m, vm, r, windows=True)
     windows_lifecycle(m, vm, r)
 
-    # The guest is ARM64; x64 programs run through Prism, and see an AMD64 environment.
+    # On an ARM64 guest x64 programs run through Prism, and see an AMD64 environment.
+    arch = "AMD64" if platform.machine() in ("x86_64", "AMD64") else "ARM64"
     ok, out = m.tool(
         "run_command", name=vm, timeout=180,
         command=(
@@ -1994,8 +1999,8 @@ def windows(m, vm, r):
         ),
     )
     r.check(
-        "an x64 program runs through Prism",
-        ok and "host=ARM64" in out and "x64=AMD64" in out,
+        "an x64 program runs" + (" through Prism" if arch == "ARM64" else ""),
+        ok and f"host={arch}" in out and "x64=AMD64" in out,
         out[:300],
     )
 
@@ -2213,7 +2218,8 @@ def macos_lifecycle(m, vm, r):
 
 def macos(m, vm, r):
     ok, out = m.tool("run_command", name=vm, command="uname -sm; sw_vers -productVersion; sudo -n true && echo root-ok")
-    r.check("run_command runs bash on macOS, with sudo", ok and "Darwin arm64" in out and "root-ok" in out, out[:200])
+    kernel = "Darwin x86_64" if platform.system() == "Linux" else "Darwin arm64"
+    r.check("run_command runs bash on macOS, with sudo", ok and kernel in out and "root-ok" in out, out[:200])
     gateway_checks(m, vm, r)
     res = m.call("take_screenshot", name=vm)
     size = max((len(c.get("data", "")) * 3 // 4 for c in res.get("content", []) if c.get("type") == "image"), default=0)

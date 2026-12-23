@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   check:
-    runs-on: macos-14 # Apple Silicon (arm64)
+    runs-on: macos-15 # Apple Silicon (arm64)
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       # Pinned to a master commit (the README says pinned SHAs must be on master), so the
@@ -37,3 +37,57 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - run: HELPER_SH=dash dash scripts/test-guest-helpers.sh
       - run: HELPER_SH=bash bash scripts/test-guest-helpers.sh
+
+  # agentpc itself on Linux hosts. No VM starts here.
+  linux:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: ubuntu-24.04, target: x86_64-unknown-linux-musl }
+          - { runner: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl }
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
+        with:
+          toolchain: stable
+          components: clippy
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2 (v2.9.2)
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+      # The static binary a release ships, built as release.sh builds it, installed by install.sh.
+      - run: pip install --break-system-packages cargo-zigbuild==0.25.1 ziglang==0.17.1
+      - run: cargo zigbuild --locked --release --target ${{ matrix.target }}
+      - run: sh scripts/test-install.sh target/${{ matrix.target }}/release/agentpc
+
+  # The one job that runs VMs: GitHub's x86_64 Linux runners have KVM (its macOS and arm64 ones
+  # have no nested virtualization). Builds the Ubuntu image from this tree, then drives it over
+  # MCP the way an agent does.
+  linux-vm:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      AGENTPC_HOME: /mnt/agentpc # a second, emptier disk on most of these runners
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2 (v2.9.2)
+      - name: QEMU, firmware and KVM access
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-x86 qemu-utils ovmf
+          sudo chmod 666 /dev/kvm
+          sudo install -d -o "$USER" "$AGENTPC_HOME"
+          df -h / "$AGENTPC_HOME"
+      - run: cargo build --locked --release
+      # Not a gate: it also wants 40 GB free, more than an Ubuntu image needs.
+      - run: target/release/agentpc doctor || true
+      - run: target/release/agentpc image build ubuntu
+      - run: python3 scripts/smoke.py --bin target/release/agentpc --os ubuntu
+      - name: VM logs
+        if: failure()
+        run: tail -n 60 "$AGENTPC_HOME"/instances/*/*.log || true

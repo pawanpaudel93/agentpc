@@ -15,6 +15,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 
+use crate::host::Arch;
 use crate::instance::{Image, Os, cache_dir, images_dir};
 use crate::ops::run;
 use crate::{image, log};
@@ -33,7 +34,17 @@ const MAX_LAYER: u64 = 512 << 20;
 /// The image config is a small JSON document.
 const MAX_CONFIG: u64 = 64 << 10;
 
-/// One package for all images, tagged by image name (`<repo>:ubuntu-24.04`).
+/// The tag of an image, or of an OS's default one, for processors of type `arch`. ARM64 images came
+/// first and have the plain name.
+fn tag(arch: Arch, name: &str) -> String {
+    match arch {
+        Arch::Arm64 => name.into(),
+        Arch::X86_64 => format!("{}-{name}", arch.dpkg()),
+    }
+}
+
+/// One package for all images, tagged by image name (`<repo>:ubuntu-24.04`, and
+/// `<repo>:amd64-ubuntu-24.04` for x86_64).
 /// `AGENTPC_IMAGE_REPO` overrides the repo (e.g. a local test registry).
 fn reference(tag: &str) -> String {
     let repo = std::env::var("AGENTPC_IMAGE_REPO").unwrap_or_else(|_| DEFAULT_REPO.into());
@@ -74,8 +85,8 @@ pub fn push(image: &Image) -> Result<()> {
     if image.pinned() {
         bail!("{image} is a dated published build; push the image it pins instead");
     }
-    let oras =
-        crate::qemu::which("oras").context("oras not found; install it with: brew install oras")?;
+    let oras = crate::qemu::which("oras")
+        .context("oras not found; install it: https://oras.land/docs/installation")?;
     if !image.exists() {
         bail!("no {image} image to push; run: {cmd} image build {image}");
     }
@@ -90,6 +101,8 @@ pub fn push(image: &Image) -> Result<()> {
     let mut info = image::read_info(image).with_context(|| {
         format!("{image} has no version info; run: {cmd} image snapshot {image}")
     })?;
+    // The tag names this computer's processor type; a `~/.agentpc` can come from another one.
+    image::require_host_arch(image, &info.arch)?;
     let work = cache_dir().join(format!("push-{image}"));
     let _ = std::fs::remove_dir_all(&work);
     std::fs::create_dir_all(&work)?;
@@ -133,10 +146,11 @@ pub fn push(image: &Image) -> Result<()> {
     parts.sort();
     // Only rolling tags go in the push: including the dated tag here would overwrite
     // an earlier publication after recapturing an image with the same build date.
-    let mut tags = vec![image.to_string()];
-    let dated = format!("{image}-{}", info.built);
+    let name = tag(Arch::HOST, &image.to_string());
+    let dated = format!("{name}-{}", info.built);
+    let mut tags = vec![name];
     if image.version == os.default_version() {
-        tags.push(os.to_string());
+        tags.push(tag(Arch::HOST, &os.to_string()));
     }
     let target = reference(&tags.join(","));
     let host = target.split('/').next().unwrap_or_default().to_string();
@@ -248,6 +262,8 @@ fn pull_dir(image: &Image) -> PathBuf {
 
 /// Download an image, then capture its RAM snapshot locally.
 pub fn pull(image: &Image) -> Result<()> {
+    crate::image::check_variant(image, crate::host::Arch::HOST)?;
+    crate::setup::check_qemu_version()?;
     let _lock = crate::instance::image_lock(image)?;
     pull_locked(image)
 }
@@ -304,7 +320,7 @@ fn parse(reference: &str) -> Result<Ref> {
 }
 
 async fn download(image: &Image) -> Result<()> {
-    let at = reference(&image.to_string());
+    let at = reference(&tag(Arch::HOST, &image.to_string()));
     let r = parse(&at)?;
     let scheme = if plain_http(&r.host) { "http" } else { "https" };
     let base = format!("{scheme}://{}/v2/{}", r.host, r.repo);
@@ -342,6 +358,7 @@ async fn download(image: &Image) -> Result<()> {
     .context("image config")?;
     let mut info: image::ImageInfo =
         serde_json::from_slice(&config_bytes).context("image config is not agentpc image info")?;
+    image::require_host_arch(image, &info.arch)?;
     info.pulled_from = Some(at);
     log!("{} (built {} from {})", info.version, info.built, info.base);
     let layers = manifest["layers"]
@@ -602,7 +619,7 @@ async fn fetch_bounded(req: reqwest::RequestBuilder, d: &Descriptor) -> Result<V
 }
 
 /// Hex sha256 of a file's content, or `None` if it can't be read.
-fn file_sha256(p: &Path) -> Option<String> {
+pub(crate) fn file_sha256(p: &Path) -> Option<String> {
     use std::io::Read;
     let mut f = std::fs::File::open(p).ok()?;
     let mut hasher = Sha256::new();
@@ -727,6 +744,12 @@ fn replace_readonly(from: &Path, to: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn images_of_the_two_processor_types_have_their_own_tags() {
+        assert_eq!(tag(Arch::Arm64, "ubuntu-24.04"), "ubuntu-24.04");
+        assert_eq!(tag(Arch::X86_64, "ubuntu-24.04"), "amd64-ubuntu-24.04");
+    }
 
     #[test]
     fn dated_tags_are_write_once_and_checks_fail_closed() {
