@@ -1174,6 +1174,10 @@ fn boot_from(inst: &Instance, state: Option<&Path>) -> Result<String> {
         // Already up: a checkpoint interrupted mid-save can leave it paused. Nudge it on.
         qemu::resume_if_paused(inst);
     } else {
+        if inst.os == Os::Macos && !inst.os.in_vz() {
+            // Booting instead of resuming would not help against this one.
+            crate::macos_x86::claim_run(inst)?;
+        }
         match state {
             Some(state) => match qemu::start_resumed(inst, state) {
                 Ok(()) => {}

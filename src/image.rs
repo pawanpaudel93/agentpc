@@ -591,15 +591,18 @@ pub(crate) fn snapshot_locked(image: &Image) -> Result<()> {
         s.push(".machine");
         PathBuf::from(s)
     };
-    let _ = std::fs::rename(sidecar(&state_tmp), sidecar(&state));
-    std::fs::rename(&state_tmp, &state)?;
-    if os == Os::Macos && !os.in_vz() && !resumes(inst, &state) {
+    // Before the state has its name: without one, no VM uses a snapshot whose trial was cut off.
+    if os == Os::Macos && !os.in_vz() && !resumes(inst, &state_tmp) {
+        let _ = std::fs::remove_file(sidecar(&state_tmp));
+        let _ = std::fs::remove_file(&state_tmp);
         image.remove_snapshot();
         std::fs::remove_dir_all(&inst.dir)?;
         guard.keep();
         log!("no snapshot for {image}; its VMs will boot instead of resuming");
         return Ok(());
     }
+    let _ = std::fs::rename(sidecar(&state_tmp), sidecar(&state));
+    std::fs::rename(&state_tmp, &state)?;
     for p in [&disk, &vars, &state] {
         let mut perm = std::fs::metadata(p)?.permissions();
         perm.set_readonly(true);

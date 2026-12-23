@@ -354,6 +354,11 @@ fn launch(
     }
     let d = &inst.dir;
     ensure_down(inst)?;
+    // Held until this VM counts as running.
+    let _claim = match inst.os {
+        Os::Macos => Some(crate::macos_x86::claim_run(inst)?),
+        _ => None,
+    };
     let machine = match incoming {
         Some(state) => resume_machine(state),
         None => machine_type(),

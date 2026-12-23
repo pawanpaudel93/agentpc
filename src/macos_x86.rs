@@ -115,6 +115,30 @@ pub fn check_host() -> Result<()> {
     check_msrs(Path::new("/sys/module/kvm/parameters/ignore_msrs"))
 }
 
+/// Fail if `inst` would run beside more macOS VMs than Apple allows. On a Mac its framework
+/// counts them; QEMU doesn't. The answer holds while the returned lock does.
+pub fn claim_run(inst: &Instance) -> Result<std::fs::File> {
+    let lock = crate::instance::lock(&home().join(".macos-run.lock"), None)?;
+    let others: Vec<String> = std::fs::read_dir(crate::instance::instances_dir())?
+        .flatten()
+        .filter_map(|e| Instance::load(&e.file_name().to_string_lossy()).ok())
+        .filter(|i| i.os == inst.os && i.name != inst.name && i.running())
+        .map(|i| i.name)
+        .collect();
+    check_running(&others)?;
+    Ok(lock)
+}
+
+fn check_running(others: &[String]) -> Result<()> {
+    ensure!(
+        others.len() < crate::vz::MAX_RUNNING,
+        "{} already run, and Apple allows {} macOS VMs at once; stop one first",
+        others.join(" and "),
+        crate::vz::MAX_RUNNING
+    );
+    Ok(())
+}
+
 /// macOS uses processor registers KVM doesn't have, and stops when it says so.
 fn check_msrs(setting: &Path) -> Result<()> {
     let ignored = std::fs::read_to_string(setting).is_ok_and(|s| matches!(s.trim(), "Y" | "1"));
@@ -1117,6 +1141,14 @@ mod tests {
         }
         std::fs::remove_file(&file).unwrap();
         assert!(check_msrs(&file).is_err());
+    }
+
+    #[test]
+    fn a_third_running_vm_is_refused() {
+        let names = ["a", "b"].map(String::from);
+        check_running(&names[..1]).unwrap();
+        let e = check_running(&names).unwrap_err().to_string();
+        assert!(e.starts_with("a and b already run"), "{e}");
     }
 
     #[test]
