@@ -429,6 +429,14 @@ pub fn doctor() -> Result<bool> {
         qemu_ok && (MACOS || too_old.is_none()),
         &too_old.map_or(QEMU_HINT.into(), qemu_too_old),
     );
+    if !MACOS && qemu_ok {
+        check(
+            &format!("qemu display device ({})", crate::qemu::DISPLAY_DEVICE),
+            crate::qemu::has_display_device(),
+            "install your distribution's package for it (qemu-hw-display-virtio-gpu-pci on Arch \
+             and openSUSE, qemu-device-display-virtio-gpu-pci on Fedora)",
+        );
+    }
     if MACOS && let Some(v) = too_old {
         println!(
             "  warn qemu {v} is older than {}.{}; saving and resuming VMs may fail — upgrade \
