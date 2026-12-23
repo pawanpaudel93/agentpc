@@ -11,7 +11,7 @@ use anyhow::{Context, Result, bail};
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
 
-use crate::instance::{Instance, cache_dir, home, kill, read_trimmed};
+use crate::instance::{Instance, Os, cache_dir, home, kill, read_trimmed};
 
 pub const PORT: u16 = 8100;
 const NOVNC: &str = "v1.6.0";
@@ -55,8 +55,14 @@ fn link(inst: &Instance, ours: bool) -> String {
         .map(|p| format!("&password={p}"))
         .unwrap_or_default();
     let bgr = if inst.os.in_vz() { "&bgr=1" } else { "" };
+    // For viewer-paste.js: a macOS guest has its own Cmd key.
+    let mac = if inst.os == Os::Macos {
+        "&os=macos"
+    } else {
+        ""
+    };
     format!(
-        "http://127.0.0.1:{PORT}/vnc.html#autoconnect=1&resize=scale&host=127.0.0.1&port={}&path={bgr}{pass}",
+        "http://127.0.0.1:{PORT}/vnc.html#autoconnect=1&resize=scale&host=127.0.0.1&port={}&path={bgr}{mac}{pass}",
         inst.ws_port()
     )
 }
@@ -81,6 +87,17 @@ fn with_bgr(display_js: &str) -> String {
 }
 
 /// Where noVNC 1.6.0 draws pixels and picks a fill colour (a noVNC bump must keep both).
+/// noVNC's `core/input/keyboard.js`, making a Mac's right Cmd key Cmd in a macOS guest too. noVNC
+/// sends it as Super, which Apple's VNC server doesn't take for Cmd.
+fn with_right_cmd(keyboard_js: &str) -> String {
+    keyboard_js.replacen(
+        RIGHT_CMD,
+        "keysym = /[#&]os=macos(&|$)/.test(window.location.hash) ? KeyTable.XK_Alt_L : KeyTable.XK_Super_L;",
+        1,
+    )
+}
+
+const RIGHT_CMD: &str = "keysym = KeyTable.XK_Super_L;";
 const BLIT: &str = "let img = new ImageData(data, width, height);";
 const FILL: &str = "_setFillColor(color) {";
 
@@ -625,6 +642,8 @@ fn serve_on(server: &tiny_http::Server, key: &str, root: &Path) {
             let mut data = std::fs::read(&file).unwrap_or_default();
             if path == "core/display.js" {
                 data = with_bgr(&String::from_utf8_lossy(&data)).into_bytes();
+            } else if path == "core/input/keyboard.js" {
+                data = with_right_cmd(&String::from_utf8_lossy(&data)).into_bytes();
             }
             tiny_http::Response::from_data(data)
                 .with_header(tiny_http::Header::from_bytes("Content-Type", mime).unwrap())
@@ -650,6 +669,16 @@ mod tests {
         assert_eq!(out.matches("bgr=1").count(), 2, "{out}");
         let (swap, draw) = (out.find("data[i + 2]").unwrap(), out.find(BLIT).unwrap());
         assert!(swap < draw, "{out}");
+    }
+
+    #[test]
+    fn a_macs_right_cmd_key_is_cmd_only_in_a_macos_guest() {
+        let out = with_right_cmd(&format!("case KeyTable.XK_Super_R:\n    {RIGHT_CMD}\n"));
+        assert!(!out.contains(RIGHT_CMD), "{out}");
+        assert!(
+            out.contains("os=macos") && out.contains(": KeyTable.XK_Super_L;"),
+            "{out}"
+        );
     }
 
     fn fixture(label: &str) -> Viewer {

@@ -222,6 +222,9 @@ for sel in clipboard primary; do
   done
 done"#;
 
+/// The same in a macOS guest. SSH sets no locale, and pbcopy would then read the text as Mac Roman.
+pub const MACOS_PASTE: &str = "LC_CTYPE=UTF-8 pbcopy || { echo 'pbcopy failed'; exit 1; }";
+
 /// PowerShell 5.1: the same in a Windows guest. The clipboard belongs to the logged-in
 /// desktop session, which SSH (Session 0) can't reach, so the text goes to a temp file and a
 /// one-off scheduled task in the interactive session runs `Set-Clipboard` (under a headless
