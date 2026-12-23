@@ -1,6 +1,6 @@
 //! The scripts agentpc runs in a macOS guest, run for real by this machine's bash: on a Mac
 //! (CI) by its own bash 3.2 and tools, elsewhere with stand-ins for the few that differ
-//! (`sysctl`, BSD `stat`, `ps -E`).
+//! (`sysctl`, BSD `stat`, `ps -E`, `sudo`).
 
 #[allow(dead_code)]
 #[path = "../src/execution.rs"]
@@ -38,6 +38,12 @@ for d in /proc/[0-9]*; do
 done 2>/dev/null
 "#;
 
+/// The real one would drop the PATH that leads to these stand-ins.
+const SUDO: &str = r#"#!/bin/bash
+[ "$1" = -n ] && shift
+exec "$@"
+"#;
+
 /// A directory standing for a macOS VM's home.
 struct Mac(PathBuf);
 
@@ -54,7 +60,12 @@ impl Mac {
         let _ = std::fs::remove_dir_all(&home);
         std::fs::create_dir_all(home.join("bin")).unwrap();
         if !cfg!(target_os = "macos") {
-            for (tool, body) in [("sysctl", SYSCTL), ("bsdstat", STAT), ("ps", PS)] {
+            for (tool, body) in [
+                ("sysctl", SYSCTL),
+                ("bsdstat", STAT),
+                ("ps", PS),
+                ("sudo", SUDO),
+            ] {
                 let p = home.join("bin").join(tool);
                 std::fs::write(&p, body).unwrap();
                 std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
