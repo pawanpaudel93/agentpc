@@ -740,16 +740,20 @@ fn why_not_ready(inst: &Instance) -> String {
     if inst.os != Os::Macos {
         return String::new();
     }
-    let look = format!(
-        "test -f /var/db/agentpc-ready || echo 'it is still starting up'; \
-         {MACOS_CUA_DRIVER} status 2>&1 || echo \"(exit code $?)\""
-    );
-    match ssh_within(inst, &look, Duration::from_secs(20)) {
-        Some(o) if o.status.success() => format!(
-            "; its desktop driver says: {}",
-            String::from_utf8_lossy(&o.stdout).trim()
-        ),
-        _ => "; it doesn't answer SSH".into(),
+    let ask = |what: &str| {
+        ssh_within(inst, what, Duration::from_secs(20))
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+    };
+    match ask("test -f /var/db/agentpc-ready && echo done || echo not").as_deref() {
+        None => return "; it doesn't answer SSH".into(),
+        Some("done") => {}
+        Some(_) => return "; its image's setup did not finish".into(),
+    }
+    let status = format!("{MACOS_CUA_DRIVER} status 2>&1 || echo \"(exit code $?)\"");
+    match ask(&status) {
+        Some(said) => format!("; its desktop driver says: {said}"),
+        None => "; its desktop driver doesn't answer".into(),
     }
 }
 
@@ -1367,7 +1371,8 @@ fn resume_failed_text(why: &anyhow::Error, snapshot: bool, inst: &Instance) -> S
     if snapshot {
         format!(
             "\n  note: the image's saved memory could not be resumed, so this VM booted instead \
-             ({why:#}). If that keeps happening, make it anew: {} image snapshot {}",
+             ({why:#}). If that keeps happening, delete this image's VMs and capture it anew: {} \
+             image snapshot {}",
             crate::setup::cmd_name(),
             inst.image
         )

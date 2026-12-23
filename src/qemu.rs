@@ -510,7 +510,10 @@ fn set_vnc_password(inst: &Instance) {
 
 /// Terminate QEMU immediately, without a guest shutdown.
 pub fn quit(inst: &Instance) {
-    let Some(pid) = inst.pid() else { return };
+    let Some(pid) = inst.pid() else {
+        // It may have shut itself down just now.
+        return crate::vz::settle(inst);
+    };
     let _ = Qmp::connect(inst).and_then(|mut q| q.execute("quit", None));
     let deadline = Instant::now() + Duration::from_secs(5);
     while inst.running() && Instant::now() < deadline {
@@ -537,7 +540,10 @@ fn wait_gone(inst: &Instance) {
 
 /// Clean ACPI shutdown, forcing QEMU to quit if the guest ignores it.
 pub fn stop(inst: &Instance) -> Result<()> {
-    let Some(pid) = inst.pid() else { return Ok(()) };
+    let Some(pid) = inst.pid() else {
+        crate::vz::settle(inst);
+        return Ok(());
+    };
     let _ = Qmp::connect(inst).and_then(|mut q| q.execute("system_powerdown", None));
     let deadline = Instant::now() + Duration::from_secs(180);
     while Instant::now() < deadline {
