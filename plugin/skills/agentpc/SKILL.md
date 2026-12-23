@@ -24,6 +24,9 @@ curl -fsSL https://agentpc.pawanpaudel.com.np/install.sh | sh
 "The Mac" below is the computer agentpc runs on, which can also be a Linux one. On an x86_64 Linux
 computer guests are x86_64 too: x64 Windows and x86 Linux programs run directly, so ignore what is
 said about `x86apps`, FEX and Prism, and Ubuntu and Arch images are built on first use, not downloaded.
+i386 programs on Ubuntu first need `sudo dpkg --add-architecture i386 && sudo apt update`, then their
+libraries (`libc6:i386`). On ext4 a checkpoint or restore copies the VM's whole disk, so it takes longer
+and that much space, and a running VM is paused meanwhile by `checkpoint_vm`.
 
 | Tool | Use |
 | --- | --- |
@@ -382,7 +385,7 @@ pinned driver's schema). Tools that act still go through `use_desktop_tool`.
 - Windows images can't be downloaded. If `list_vms` shows no Windows image, ask the user to
   build one once (~12 min) and don't start it yourself:
   `agentpc image build windows` (downloads the official ISO from Microsoft, 7.3 GB). Other
-  versions: `windows-11-24h2`, `windows-11-23h2`. Pass `version` (e.g. `"11-24h2"`) when the
+  versions: `windows-11-24h2`, `windows-11-23h2` (on x86_64 Linux with `--iso <path>`). Pass `version` (e.g. `"11-24h2"`) when the
   Windows release matters; without it you get 25H2, or the newest Windows 11 image installed.
 - macOS images can't be downloaded either. If there is none, ask the user to build one once with
   `agentpc image build macos` (~30 min, ~18 GB from Apple, ~70 GB free disk with it); `version` is a major

@@ -1013,7 +1013,8 @@ impl Gateway {
         description = "Save the instance's disk and memory under a label (replacing an older one of that\n\
                           name). A running VM's guest first writes its pending data to disk (at most about\n\
                           10 s; if that fails the reply says \"not flushed\" and the checkpoint is still saved),\n\
-                          then pauses for a few seconds and carries on. Use before a risky step; restore_vm\n\
+                          then pauses for a few seconds (longer on Linux with ext4, which copies the whole disk)\n\
+                          and carries on. Use before a risky step; restore_vm\n\
                           returns to it in seconds, and create_vm(from_checkpoint) starts new VMs from it.",
         annotations(
             read_only_hint = false,

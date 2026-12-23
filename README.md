@@ -387,7 +387,7 @@ doing anything, and carry on past a failure (exit status 1 if any failed). Every
 | Command | Description |
 | --- | --- |
 | `agentpc image pull <image>` | Download a published image, e.g. `ubuntu`, `ubuntu-22.04`, `ubuntu-x86apps`, `arch`, `arch-x86apps` or a pinned `ubuntu-24.04-YYYYMMDD` / `arch-rolling-YYYYMMDD`. Pulling again after a failure resumes, reusing the parts already verified |
-| `agentpc image build <image> [--iso <path>]` | Build an image locally (Ubuntu ~3 min, Arch ~6 min, `ubuntu-x86apps` ~8 min, `arch-x86apps` ~10 min, Windows ~12 min + ISO download, macOS ~30 min + ~18 GB download; for macOS `--iso` takes a restore image, `.ipsw`) |
+| `agentpc image build <image> [--iso <path>]` | Build an image locally (Ubuntu ~3 min, Arch ~6 min, `ubuntu-x86apps` ~8 min, `arch-x86apps` ~10 min, Windows ~12 min + ISO download, macOS ~30 min + ~18 GB download; for macOS `--iso` takes a restore image, `.ipsw`). macOS on x86_64 Linux needs `--accept-apple-license`, and its `--iso` is a `BaseSystem.dmg` |
 | `agentpc image ls` (`list`) | List local images with their OS versions |
 | `agentpc image info <image>` | Version, source, build date and desktop server of an image |
 | `agentpc image rm <image>…` (`delete`) | Delete local images (refused while VMs, or a build, pull or snapshot, use one) |
@@ -428,7 +428,7 @@ full name when the release matters, e.g. in test harnesses.
 | `arch` = `arch-rolling` | [Arch Linux ARM](https://archlinuxarm.org) (a community port of Arch), installed from its aarch64 tarball in an Ubuntu helper VM | `image pull` (automatic on first `create`; built locally, ~6 min, if the download fails) or `image build arch` (needs the Ubuntu image, fetched if missing) |
 | `arch-x86apps` = `arch-rolling-x86apps` | Arch Linux ARM that also runs x86_64 and i386 Linux programs (see [x86_64 Linux programs](#x86_64-linux-programs)) | `image pull` (automatic on first `create`; built locally, ~10 min, if the download fails) or `image build arch-x86apps` |
 | `windows-11-25h2` (`windows`) | Windows 11 25H2 (Home/Pro), 7.3 GB ISO from Microsoft | `image build windows` |
-| `windows-11-24h2`, `windows-11-23h2` | Earlier Windows 11 releases (Home/Pro) | `image build windows-11-23h2` |
+| `windows-11-24h2`, `windows-11-23h2` | Earlier Windows 11 releases (Home/Pro) | `image build windows-11-23h2` (on x86_64 Linux with `--iso <path>`) |
 | `windows-<name>` | Your own Windows 11 ARM64 Home/Pro ISO | `image build windows-<name> --iso <path>` |
 | `macos` = `macos-<your Mac's release>` | Apple's newest restore image of that release (~18 GB) | `image build macos` |
 | `macos-15`, `macos-26`, … | An older release (14 or newer, no newer than your Mac's) | `image build macos-15`; `--iso <file>.ipsw` for one agentpc knows no download for |
@@ -500,7 +500,8 @@ registry-side immutable tags, a tag check and creation are not atomic.
 
 | Variable | Default | Description |
 | --- | --- | --- |
-| `AGENTPC_HOME` | `~/.agentpc` | Where images, VMs, keys and caches live. macOS VMs need it on an APFS volume |
+| `AGENTPC_HOME` | `~/.agentpc` | Where images, VMs, keys and caches live. On a Mac, macOS VMs need it on an APFS volume |
+| `AGENTPC_APPLE_SMC_KEY` | what the file `~/.agentpc/apple-smc-key` holds | macOS on Linux only: the key itself, from your own Apple computer (see [macOS on Linux](#macos-on-linux)) |
 | `AGENTPC_IMAGE_REPO` | `ghcr.io/pawanpaudel93/agentpc` | Package for `image pull`/`push` (tagged by image name) |
 | `WIN_ISO` | an earlier download, a matching ISO in `~/Downloads`, else a download | Windows ISO used by `image build windows-…` without `--iso` |
 
@@ -531,8 +532,8 @@ The guest login is `agent` / `agent` for the desktop and `sudo`; SSH takes only 
   resume from that saved state instead of booting (~1 s / ~4 s instead of ~15 s / ~25 s). A
   `start` after `stop` is a normal boot; `reset` resumes a fresh copy again.
 - **Checkpoints.** A checkpoint pauses the VM for a few seconds, writes its memory to a file
-  and clones its disk (an APFS copy-on-write clone, so it costs nothing until the VM writes
-  more). Restoring resumes from them like a new VM does. Each checkpoint of a running VM
+  and clones its disk (a copy-on-write clone on APFS, Btrfs and XFS, so it costs nothing until the
+  VM writes more; on ext4 a full copy, during which the VM is paused). Restoring resumes from them like a new VM does. Each checkpoint of a running VM
   takes disk space about equal to the memory in use (3–4 GB for Windows); `agentpc checkpoint
   <name> <label> --delete` removes one, and deleting the VM removes all of them.
 - **VMs from a checkpoint.** `create --from <vm>/<label>` (MCP `from_checkpoint`) clones the
@@ -673,7 +674,7 @@ already running — then rerun the command. If its reply was `connection_lost` w
   Defender may quarantine a freshly built or unsigned test binary. Exclude your work directory
   with `Add-MpPreference -ExclusionPath C:\work`, or turn real-time monitoring off with
   `Set-MpPreference -DisableRealtimeMonitoring $true` (Tamper Protection may block the latter).
-- **x64 apps run through emulation.** The guest is Windows 11 ARM64. x64 and x86 programs
+- **x64 apps run through emulation** (not on x86_64 Linux). The guest is Windows 11 ARM64. x64 and x86 programs
   (installers, desktop apps, CLIs) run through Windows' built-in Prism emulation, roughly 2–4×
   slower than native; x64 drivers, kernel-mode software and anti-cheat don't run. Prefer an
   ARM64 build when a download offers one.
@@ -726,7 +727,8 @@ install `dmg2img`. VMs start through [OpenCore](https://github.com/acidanthera/O
 agentpc downloads and checks.
 
 If saved memory doesn't bring macOS back on your computer, the build notices: VMs then boot instead
-of resuming, and checkpoints keep the disk only. The two-VM limit and the tips above apply too.
+of resuming, and checkpoints keep the disk only. The two-VM limit and the tips above
+about the guest itself apply too; the APFS, login and release ones are for Macs.
 macOS on ARM64 Linux isn't supported.
 
 ### Arch guest tips
@@ -738,7 +740,9 @@ macOS on ARM64 Linux isn't supported.
 
 ### x86_64 Linux programs
 
-The Ubuntu and Arch guests are arm64. For x86_64 (and i386) Linux programs, create a VM from
+On an x86_64 Linux computer the guests run these directly, so this section doesn't apply.
+
+On other computers the Ubuntu and Arch guests are arm64. For x86_64 (and i386) Linux programs, create a VM from
 the `ubuntu-x86apps` or `arch-x86apps` image (`agentpc create ubuntu-x86apps`, or `create_vm`
 with `version: "x86apps"`). It adds [FEX](https://fex-emu.com), which translates each x86 program
 to arm64 as it runs; the kernel and desktop stay native. Run the program directly (`./tool`).
@@ -854,7 +858,7 @@ MCP server remains responsive. It then races named creates, starts, stops and de
 and checks killed-session orphan recovery and graceful session shutdown. It uses only
 uniquely named task-owned VMs, deletes them afterward, and refuses to start when
 unrelated running orphan VMs could be reaped. Logs omit raw MCP responses and
-viewer credentials. CI checks its syntax; VM tests run locally on Apple Silicon.
+viewer credentials. CI checks its syntax; run it locally, on a Mac or Linux.
 
 Run the smoke test after changing guest scripts, the desktop driver or the MCP gateway (rebuild
 the affected images first). It checks that guests open apps without first-run dialogs, that the

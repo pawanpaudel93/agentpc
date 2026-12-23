@@ -12,6 +12,9 @@ can run `agentpc mcp-install` (or install first: see README.md).
 "The Mac" below is the computer agentpc runs on, which can also be a Linux one. On an x86_64 Linux
 computer guests are x86_64 too: x64 Windows and x86 Linux programs run directly, so ignore what is
 said about `x86apps`, FEX and Prism, and Ubuntu and Arch images are built on first use, not downloaded.
+i386 programs on Ubuntu first need `sudo dpkg --add-architecture i386 && sudo apt update`, then their
+libraries (`libc6:i386`). On ext4 a checkpoint or restore copies the VM's whole disk, so it takes longer
+and that much space, and a running VM is paused meanwhile by `checkpoint_vm`.
 
 | Tool | Use |
 | --- | --- |
@@ -362,7 +365,7 @@ that act, it is marked destructive, and driver updates inside a VM stay blocked.
   A dated version (`24.04-YYYYMMDD`, `rolling-YYYYMMDD`, …) is download-only, never built.
   A Windows image must be built by the user once:
   `agentpc image build windows` (downloads the ISO; ~12 min), or another version
-  (`windows-11-24h2`, `windows-11-23h2`; `agentpc image build --help` lists them).
+  (`windows-11-24h2`, `windows-11-23h2`; `agentpc image build --help` lists them; on x86_64 Linux those need `--iso <path>`).
   So must a macOS image: `agentpc image build macos` (this Mac's own release; downloads ~18 GB
   from Apple, ~30 min, ~70 GB free disk with the download), or `macos-15`, `macos-26` (no newer than the Mac's).
   On an x86_64 Linux host it is `agentpc image build macos --accept-apple-license` (macOS 15, or

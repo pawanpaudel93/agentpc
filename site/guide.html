@@ -180,7 +180,7 @@
                 </tr>
                 <tr>
                   <td><code translate="no">windows-11-24h2</code>, <code translate="no">windows-11-23h2</code></td>
-                  <td>Earlier Windows 11 releases. <code translate="no">image build windows-11-23h2</code>.</td>
+                  <td>Earlier Windows 11 releases. <code translate="no">image build windows-11-23h2</code> (on x86_64 Linux with <code translate="no">--iso &lt;path&gt;</code>).</td>
                 </tr>
                 <tr>
                   <td><code translate="no">windows-&lt;name&gt;</code></td>
@@ -188,7 +188,7 @@
                 </tr>
                 <tr>
                   <td><code translate="no">macos</code>, <code translate="no">macos-26</code>, <code translate="no">macos-15</code></td>
-                  <td>Experimental. Apple's restore image of that macOS release (14 or newer, no newer than your Mac's; a bare <code translate="no">macos</code> is your Mac's own). <code translate="no">image build macos</code>, ~30 min plus the ~18 GB download, or <code translate="no">--iso &lt;file&gt;.ipsw</code>. Can't be redistributed, so there is no pull or push.</td>
+                  <td>Experimental. Apple's restore image of that macOS release (14 or newer, no newer than your Mac's; a bare <code translate="no">macos</code> is your Mac's own). <code translate="no">image build macos</code>, ~30 min plus the ~18 GB download, or <code translate="no">--iso &lt;file&gt;.ipsw</code>. Can't be redistributed, so there is no pull or push. On x86_64 Linux it is macOS 15 by default, runs in QEMU and also needs <code translate="no">--accept-apple-license</code> and a key from your own Apple computer (see the README); ARM64 Linux can't build it.</td>
                 </tr>
               </tbody>
             </table>
