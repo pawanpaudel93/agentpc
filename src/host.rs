@@ -14,6 +14,34 @@ pub const MACOS: bool = cfg!(target_os = "macos");
 /// This computer, in messages.
 pub const NAME: &str = if MACOS { "Mac" } else { "computer" };
 
+/// This binary's path. Linux adds " (deleted)" to it once an update has put a new file there,
+/// which is the one meant.
+pub fn current_exe() -> std::io::Result<PathBuf> {
+    std::env::current_exe().map(|exe| installed_path(&exe))
+}
+
+fn installed_path(exe: &Path) -> PathBuf {
+    match exe.to_str().and_then(|p| p.strip_suffix(" (deleted)")) {
+        Some(p) if !MACOS && !exe.exists() => p.into(),
+        _ => exe.to_path_buf(),
+    }
+}
+
+/// Where desktop apps keep their settings: `~/Library/Application Support`, or on Linux
+/// `$XDG_CONFIG_HOME` (an absolute path), else `~/.config`.
+pub fn app_config_dir(home: &Path) -> PathBuf {
+    config_dir(MACOS, home, std::env::var_os("XDG_CONFIG_HOME"))
+}
+
+fn config_dir(macos: bool, home: &Path, xdg: Option<std::ffi::OsString>) -> PathBuf {
+    if macos {
+        return home.join("Library/Application Support");
+    }
+    xdg.map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| home.join(".config"))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Arch {
     Arm64,
@@ -322,6 +350,31 @@ mod tests {
                 "name=opt/org.tianocore/UninstallMemAttrProtocol,string=y",
             ]
         );
+    }
+
+    #[test]
+    fn an_updated_binary_is_found_at_its_path() {
+        let gone = Path::new("/nonexistent/agentpc (deleted)");
+        let want = if MACOS {
+            gone
+        } else {
+            Path::new("/nonexistent/agentpc")
+        };
+        assert_eq!(installed_path(gone), want);
+        assert_eq!(installed_path(Path::new("/bin/sh")), Path::new("/bin/sh"));
+    }
+
+    #[test]
+    fn app_settings_are_where_each_system_keeps_them() {
+        let home = Path::new("/home/a");
+        let dir = |macos, xdg: Option<&str>| config_dir(macos, home, xdg.map(Into::into));
+        assert_eq!(
+            dir(true, Some("/x")),
+            home.join("Library/Application Support")
+        );
+        assert_eq!(dir(false, None), home.join(".config"));
+        assert_eq!(dir(false, Some("/x")), Path::new("/x"));
+        assert_eq!(dir(false, Some("relative")), home.join(".config"));
     }
 
     #[test]

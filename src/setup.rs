@@ -6,7 +6,7 @@ use std::process::{Command, Stdio};
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 
-use crate::host::{Arch, MACOS};
+use crate::host::{Arch, MACOS, app_config_dir};
 use crate::image::find_windows_iso;
 use crate::instance::{Image, Os, home};
 use crate::log;
@@ -38,7 +38,7 @@ fn user_home() -> PathBuf {
 /// executable, otherwise the full path to the running binary. MCPB-bundle and one-off
 /// downloads aren't on PATH, so a bare `agentpc` in a hint would fail for them.
 pub fn cmd_name() -> String {
-    let exe = std::env::current_exe().ok();
+    let exe = crate::host::current_exe().ok();
     let same = |a: &Path, b: &Path| std::fs::canonicalize(a).ok() == std::fs::canonicalize(b).ok();
     match (exe, which("agentpc")) {
         (Some(exe), Some(on_path)) if same(&exe, &on_path) => "agentpc".into(),
@@ -275,7 +275,7 @@ pub fn mcp_install(clients: &[String]) -> Result<()> {
     if let Some(c) = clients.iter().find(|c| !DEFAULT_CLIENTS.contains(c)) {
         bail!("unknown client '{c}' ({})", DEFAULT_CLIENTS.join("|"));
     }
-    let exe = std::env::current_exe().context("locate agentpc binary")?;
+    let exe = crate::host::current_exe().context("locate agentpc binary")?;
     let bin = std::fs::canonicalize(&exe)
         .unwrap_or(exe)
         .to_string_lossy()
@@ -301,7 +301,7 @@ pub fn mcp_install(clients: &[String]) -> Result<()> {
                 )?;
             }
             "claude-desktop" => {
-                let dir = home.join("Library/Application Support/Claude");
+                let dir = app_config_dir(&home).join("Claude");
                 if !dir.is_dir() {
                     log!("skip claude-desktop (not installed)");
                     continue;
@@ -320,7 +320,7 @@ pub fn mcp_install(clients: &[String]) -> Result<()> {
                     register_cmd("codex", &["mcp", "add", SERVER, "--", &bin, "mcp"], false)?;
                 }
                 codex_set_timeouts()?;
-                // Approving every tool is the user's call (download_file writes to this Mac),
+                // Approving every tool is the user's call (download_file writes to this computer),
                 // so say how rather than set it.
                 log!(
                     "codex asks before each desktop action; to approve {SERVER}'s tools up front, \
@@ -604,15 +604,14 @@ pub fn mcp_uninstall(clients: &[String]) -> Result<()> {
                         })
             }
             "claude-desktop" => json_unregister(
-                &home.join("Library/Application Support/Claude/claude_desktop_config.json"),
+                &app_config_dir(&home).join("Claude/claude_desktop_config.json"),
                 "mcpServers",
             )?,
             "cursor" => json_unregister(&home.join(".cursor/mcp.json"), "mcpServers")?,
             "gemini" => json_unregister(&home.join(".gemini/settings.json"), "mcpServers")?,
-            "vscode" => json_unregister(
-                &home.join("Library/Application Support/Code/User/mcp.json"),
-                "servers",
-            )?,
+            "vscode" => {
+                json_unregister(&app_config_dir(&home).join("Code/User/mcp.json"), "servers")?
+            }
             _ => unreachable!(),
         };
         if removed {
@@ -1010,12 +1009,12 @@ pub fn clean(dry_run: bool) -> Result<String> {
     Ok(out)
 }
 
-/// Remove agentpc from this Mac: VMs stopped, agent registrations undone, data (unless
+/// Remove agentpc from this computer: VMs stopped, agent registrations undone, data (unless
 /// `keep_data`) and the binary deleted. Shared tools (QEMU, Homebrew, the PATH line) stay.
 pub fn uninstall(keep_data: bool, yes: bool) -> Result<()> {
     use std::io::{IsTerminal, Write};
     let data = home();
-    let exe = std::env::current_exe().context("locate agentpc binary")?;
+    let exe = crate::host::current_exe().context("locate agentpc binary")?;
     println!("This removes:");
     println!(
         "  - the agentpc MCP server from Claude Code, Claude Desktop, Codex, Cursor, Gemini, VS Code"
