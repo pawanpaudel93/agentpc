@@ -60,7 +60,7 @@ fn instructions(arch: Arch) -> String {
 }
 
 const INSTRUCTIONS: &str = "\
-Controls instant, resettable Windows, macOS, Ubuntu and Arch Linux ARM desktop VMs on this Mac. Treat
+Controls instant, resettable Windows, macOS, Ubuntu and Arch Linux ARM desktop VMs on this computer. Treat
 VMs as throwaway sandboxes. If list_vms shows an OS or image that create_vm's options don't
 list, your tool definitions predate an agentpc update: reconnect the agentpc MCP server.
 
@@ -202,17 +202,17 @@ Rules:
   does not prove which process serves the port, and there is no ownership check. Waiting never stops, restarts
   or signals the service or the job, and cancelling it only stops probing, but each probe makes
   short-lived connections (and one GET), so it can consume a one-shot listener.
-- Reach a server in the VM from the Mac with forward_port (works even for servers bound to the
+- Reach a server in the VM from this computer with forward_port (works even for servers bound to the
   guest's own 127.0.0.1, or on macOS ::1); it returns a 127.0.0.1:<port> address and lasts until the VM stops.
   For a UDP server pass protocol: \"udp\"; it must listen on 0.0.0.0 (on Windows, also allow
   the port in its firewall: New-NetFirewallRule -Direction Inbound -Protocol UDP -LocalPort <port>
   -Action Allow). list_forwards /
-  delete_forward manage them. From inside the guest, 10.0.2.2 reaches this Mac.
+  delete_forward manage them. From inside the guest, 10.0.2.2 reaches this computer.
 - Don't start a Windows image build yourself -- if no Windows image exists, ask the user to
   build one (~12 min).
 - Output from run_command is trimmed to the first and last 10,000 characters per stream
   (output_truncated says so); write big output to a file in the VM and download_file it.
-- Don't put real credentials or secrets into a VM; VMs are reachable from anything on this Mac.
+- Don't put real credentials or secrets into a VM; VMs are reachable from anything on this computer.
 ";
 
 pub async fn serve() -> Result<()> {
@@ -504,13 +504,13 @@ struct CreateArgs {
     /// ubuntu, windows, macos or arch. Optional with from_checkpoint; if given there, it (and version)
     /// must name the source VM's image.
     os: Option<OsArg>,
-    /// Default: ubuntu 24.04, windows 11, macos this Mac's release, arch rolling. Ubuntu: any release, e.g. "22.04", "26.04";
+    /// Default: ubuntu 24.04, windows 11, macos this Mac's own release (15 on Linux), arch rolling. Ubuntu: any release, e.g. "22.04", "26.04";
     /// "x86apps" (or "22.04-x86apps"; x86apps is for 22.04 and 24.04 only) is Ubuntu that also runs
     /// x86_64 and i386 Linux programs; "24.04-YYYYMMDD" pins a published build (download-only).
     /// Windows: "11-25h2", "11-24h2" or "11-23h2". Omitted, Windows uses 25H2, or the newest
     /// installed Windows 11 image if 25H2 isn't built. Arch: the default, "rolling"; "x86apps"
     /// (Arch that also runs x86 Linux programs); or a pinned download, "rolling-YYYYMMDD" /
-    /// "rolling-x86apps-YYYYMMDD". macOS: a major release, e.g. "26"; omitted, it is this Mac's,
+    /// "rolling-x86apps-YYYYMMDD". macOS: a major release, e.g. "26"; omitted, it is this Mac's (15 on Linux),
     /// or the newest installed macOS image if that isn't built.
     version: Option<String>,
     /// VM name: up to 64 letters, digits, ".", "-" or "_" (default "<os>-<n>"). With a name,
@@ -523,11 +523,11 @@ struct CreateArgs {
     /// CPUs (default 4; macOS needs 2). A non-default count boots cold, like memory_gb.
     #[schemars(range(min = 1, max = 16))]
     cpus: Option<u32>,
-    /// Cut the VM off from the internet and this Mac; run_command, files, the desktop tools
+    /// Cut the VM off from the internet and this computer; run_command, files, the desktop tools
     /// and forward_port (TCP only) still work. For testing offline behaviour or untrusted software.
     #[serde(default)]
     offline: bool,
-    /// Open the ready VM's desktop viewer in the Mac's default browser (not inside the guest).
+    /// Open the ready VM's desktop viewer in this computer's default browser (not inside the guest).
     /// Default false. Per-call only; a launch failure warns without failing VM creation.
     #[serde(default)]
     open_in_browser: bool,
@@ -612,7 +612,7 @@ fn default_timeout() -> u64 {
 #[derive(Deserialize, JsonSchema)]
 struct UploadArgs {
     name: String,
-    /// File or directory on this Mac (absolute, or relative to the server's working directory).
+    /// File or directory on this computer (absolute, or relative to the server's working directory).
     host_path: String,
     /// Destination in the VM; relative paths are under the agent user's home (e.g. "Downloads/");
     /// on Arch, /tmp is cleared at every boot.
@@ -624,7 +624,7 @@ struct DownloadArgs {
     name: String,
     /// File or directory in the VM; relative paths are under the agent user's home.
     guest_path: String,
-    /// Destination on this Mac (absolute, or relative to the server's working directory).
+    /// Destination on this computer (absolute, or relative to the server's working directory).
     host_path: String,
 }
 
@@ -650,7 +650,7 @@ struct ForwardArgs {
     name: String,
     /// Port a server listens on inside the VM.
     guest_port: u16,
-    /// Port on 127.0.0.1 of this Mac; a free one is picked if omitted.
+    /// Port on 127.0.0.1 of this computer; a free one is picked if omitted.
     host_port: Option<u16>,
     /// "tcp" (default) or "udp". A UDP forward reaches a server listening on the guest's
     /// 0.0.0.0 (its 10.0.2.15 address), not on its 127.0.0.1; not available on offline VMs.
@@ -673,7 +673,7 @@ struct DesktopArgs {
 #[derive(Deserialize, JsonSchema)]
 struct ScreenshotArgs {
     name: String,
-    /// Also write the PNG to this new file on this Mac (absolute, or relative to the server's
+    /// Also write the PNG to this new file on this computer (absolute, or relative to the server's
     /// working directory); an existing file is not overwritten.
     save_to: Option<String>,
 }
@@ -1077,7 +1077,7 @@ impl Gateway {
                 let png = qemu::screenshot(&inst, &inst.dir.join("screen.png"))?;
                 if let Some(dst) = save_to {
                     // A new file only (create_new also refuses a symlink there): this tool is
-                    // read-only, and save_to must not be a way to overwrite files on this Mac.
+                    // read-only, and save_to must not be a way to overwrite files on this computer.
                     use std::io::Write;
                     std::fs::OpenOptions::new()
                         .write(true)
@@ -1180,7 +1180,7 @@ impl Gateway {
 
     #[tool(
         title = "Upload file",
-        description = "Copy a file or directory from this Mac into a VM. Symbolic links in a directory are kept\n\
+        description = "Copy a file or directory from this computer into a VM. Symbolic links in a directory are kept\n\
                           for macOS VMs (so an app keeps its signature) and followed for the others.",
         annotations(
             read_only_hint = false,
@@ -1201,7 +1201,7 @@ impl Gateway {
 
     #[tool(
         title = "Download file",
-        description = "Copy a file or directory from a VM to this Mac. Symbolic links in a directory are kept\n\
+        description = "Copy a file or directory from a VM to this computer. Symbolic links in a directory are kept\n\
                           for macOS VMs (so an app keeps its signature), except that those leading out of the directory are left out and\n\
                           named; for the others they are followed.",
         annotations(
@@ -1223,7 +1223,7 @@ impl Gateway {
 
     #[tool(
         title = "Forward port",
-        description = "Make a server running inside a VM reachable from this Mac: forwards a port on\n\
+        description = "Make a server running inside a VM reachable from this computer: forwards a port on\n\
                           127.0.0.1 to the guest port until the VM stops. Returns the host address. TCP (default)\n\
                           reaches servers on the guest's own 127.0.0.1 (on macOS also ::1). protocol \"udp\" (game, DNS, QUIC, relay\n\
                           servers) needs the guest server listening on 0.0.0.0 (a Windows guest also needs an\n\

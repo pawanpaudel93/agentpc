@@ -85,8 +85,8 @@ pub fn push(image: &Image) -> Result<()> {
     if image.pinned() {
         bail!("{image} is a dated published build; push the image it pins instead");
     }
-    let oras =
-        crate::qemu::which("oras").context("oras not found; install it with: brew install oras")?;
+    let oras = crate::qemu::which("oras")
+        .context("oras not found; install it: https://oras.land/docs/installation")?;
     if !image.exists() {
         bail!("no {image} image to push; run: {cmd} image build {image}");
     }
