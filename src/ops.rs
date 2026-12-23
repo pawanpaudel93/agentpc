@@ -1749,10 +1749,10 @@ fn checkpoint_saved_text(label: &str, name: &str, memory: bool, flush: &Flush) -
 
 /// Save the instance's disk and, if it's running, its RAM under `label` (replacing an
 /// older checkpoint of that name). A running VM first writes its pending data to disk (bounded
-/// by FLUSH_LIMIT; a failure is reported, not fatal), then pauses for a few seconds and carries
-/// on. Disk copies are clones on APFS, Btrfs and XFS, so they take no space until the VM writes
-/// more; on other file systems they are whole, and the pause lasts as long as they take. Where this
-/// Mac can't save a macOS VM's memory, the checkpoint has only its disk, and the reply says so.
+/// by FLUSH_LIMIT; a failure is reported, not fatal), then pauses while its memory and
+/// disk are saved (seconds), and carries on. Disk copies are clones on APFS, Btrfs and XFS, so they
+/// take no space until the VM writes more; on other file systems they are whole, and the pause
+/// lasts as long as they take. Where this Mac can't save a macOS VM's memory, the checkpoint has only its disk, and the reply says so.
 pub fn checkpoint(inst: &Instance, label: &str) -> Result<String> {
     let _lock = inst.lock()?;
     let dir = checkpoint_dir(inst, label)?;
@@ -1799,6 +1799,18 @@ pub fn checkpoint(inst: &Instance, label: &str) -> Result<String> {
     }
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::rename(&tmp, &dir)?;
+    // The guest's clock stood still during the pause, which lasts as long as a full copy of the
+    // disk takes where the file system can't share it. Best-effort, and only for a guest that
+    // answered the flush.
+    if flush == Flush::Flushed
+        && !ssh_within(inst, &clock_command(inst.os), FLUSH_LIMIT)
+            .is_some_and(|o| o.status.success())
+    {
+        log!(
+            "{}: could not set the guest's clock after the pause",
+            inst.name
+        );
+    }
     let memory = dir.join("state").is_file();
     Ok(checkpoint_saved_text(label, &inst.name, memory, &flush))
 }
@@ -1863,20 +1875,9 @@ pub fn delete_checkpoint(inst: &Instance, label: &str) -> Result<String> {
 
 /// A resumed guest keeps the clock it had when the snapshot was taken, so HTTPS fails
 /// ("certificate is not yet valid") until its own time sync catches up, ~20 s later on
-/// Ubuntu. Set it from the Mac's clock straight away.
+/// Ubuntu. Set it from the host's clock straight away.
 fn sync_clock(inst: &Instance) {
-    let ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis();
-    let cmd = match inst.os {
-        Os::Windows => format!(
-            "Set-Date -Date ([DateTimeOffset]::FromUnixTimeMilliseconds({ms}).LocalDateTime) | Out-Null"
-        ),
-        Os::Ubuntu | Os::Arch => format!("sudo date -s @{}.{:03} >/dev/null", ms / 1000, ms % 1000),
-        Os::Macos => format!("sudo date -f %s {} >/dev/null", ms / 1000),
-    };
-    if let Err(e) = ssh(inst, &cmd).and_then(|o| {
+    if let Err(e) = ssh(inst, &clock_command(inst.os)).and_then(|o| {
         o.status
             .success()
             .then_some(())
@@ -1887,7 +1888,22 @@ fn sync_clock(inst: &Instance) {
     sync_timezone(inst);
 }
 
-/// Set the guest's time zone to the Mac's (from `/etc/localtime`). Best-effort: unknown
+/// The command that sets a guest's clock to the host's time now.
+fn clock_command(os: Os) -> String {
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    match os {
+        Os::Windows => format!(
+            "Set-Date -Date ([DateTimeOffset]::FromUnixTimeMilliseconds({ms}).LocalDateTime) | Out-Null"
+        ),
+        Os::Ubuntu | Os::Arch => format!("sudo date -s @{}.{:03} >/dev/null", ms / 1000, ms % 1000),
+        Os::Macos => format!("sudo date -f %s {} >/dev/null", ms / 1000),
+    }
+}
+
+/// Set the guest's time zone to the host's (from `/etc/localtime`). Best-effort: unknown
 /// zones or an offline guest are ignored. The zone last applied is recorded in the instance
 /// dir so a resume skips it (the Windows lookup compiles a helper and costs ~1.5 s); a fresh
 /// disk clears the record.
