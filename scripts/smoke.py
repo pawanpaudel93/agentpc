@@ -1983,7 +1983,8 @@ def windows(m, vm, r):
     observation(m, vm, r, windows=True)
     windows_lifecycle(m, vm, r)
 
-    # The guest is ARM64; x64 programs run through Prism, and see an AMD64 environment.
+    # On an ARM64 guest x64 programs run through Prism, and see an AMD64 environment.
+    arch = "AMD64" if platform.machine() in ("x86_64", "AMD64") else "ARM64"
     ok, out = m.tool(
         "run_command", name=vm, timeout=180,
         command=(
@@ -1994,8 +1995,8 @@ def windows(m, vm, r):
         ),
     )
     r.check(
-        "an x64 program runs through Prism",
-        ok and "host=ARM64" in out and "x64=AMD64" in out,
+        "an x64 program runs" + (" through Prism" if arch == "ARM64" else ""),
+        ok and f"host={arch}" in out and "x64=AMD64" in out,
         out[:300],
     )
 
