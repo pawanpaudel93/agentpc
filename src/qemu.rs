@@ -121,9 +121,27 @@ fn machine_sidecar(state: &Path) -> PathBuf {
 fn resume_machine(state: &Path) -> String {
     std::fs::read_to_string(machine_sidecar(state))
         .ok()
-        .map(|s| s.trim().to_string())
+        .and_then(|s| Some(s.lines().next()?.trim().to_string()))
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| Arch::HOST.machine().into())
+}
+
+/// What `machine_sidecar` records on this computer: the machine type and, on Linux, the
+/// processor (see `check_same_cpu`).
+fn sidecar_text(machine: &str, cpu: Option<&str>) -> String {
+    cpu.map_or(machine.into(), |cpu| format!("{machine}\n{cpu}"))
+}
+
+/// Fail if `state` was saved on another processor model than `cpu`. QEMU loads such memory, and
+/// the guest then crashes on what this processor lacks. One that doesn't say passes.
+fn check_same_cpu(state: &Path, cpu: Option<&str>) -> Result<()> {
+    let saved = std::fs::read_to_string(machine_sidecar(state)).unwrap_or_default();
+    match (saved.lines().nth(1), cpu) {
+        (Some(saved), Some(cpu)) if saved != cpu => {
+            bail!("its memory was saved on another processor ({saved}; this is {cpu})")
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Boot an instance in the background. `extra` adds install media for image builds.
@@ -197,6 +215,7 @@ pub fn start_windows_installer(inst: &Instance, extra: &[String]) -> Result<()> 
 
 /// Resume a clone from a saved RAM snapshot instead of booting it.
 pub fn start_resumed(inst: &Instance, state: &Path) -> Result<()> {
+    check_same_cpu(state, crate::host::cpu_model().as_deref())?;
     launch(inst, &[], Some(state), false)?;
     let mut q = Qmp::connect(inst)?;
     wait_for_migration(
@@ -283,7 +302,8 @@ fn pause_and_save(inst: &Instance, q: &mut Qmp, out: &Path) -> Result<()> {
         .map(|m| m.trim().to_string())
         .filter(|m| !m.is_empty())
         .unwrap_or_else(machine_type);
-    std::fs::write(machine_sidecar(out), machine)?;
+    let cpu = crate::host::cpu_model();
+    std::fs::write(machine_sidecar(out), sidecar_text(&machine, cpu.as_deref()))?;
     Ok(())
 }
 
@@ -960,7 +980,10 @@ mod tests {
         }
         assert_eq!(RunState::Running.as_str(), "running");
     }
-    use super::{Migration, RunState, stop_before, tso_on_every_vcpu};
+    use super::{
+        Migration, RunState, check_same_cpu, machine_sidecar, resume_machine, sidecar_text,
+        stop_before, tso_on_every_vcpu,
+    };
     use serde_json::{Value, json};
     use std::cell::{Cell, RefCell};
     use std::time::{Duration, Instant};
@@ -1015,6 +1038,24 @@ mod tests {
             stop_with(Instant::now() + Duration::from_millis(100), &[], false),
             (false, vec![], true)
         );
+    }
+
+    #[test]
+    fn saved_memory_only_comes_back_on_the_same_processor() {
+        let state = std::env::temp_dir().join(format!("agentpc-state-{}", std::process::id()));
+        let sidecar = machine_sidecar(&state);
+        std::fs::write(&sidecar, sidecar_text("pc-q35-8.2", Some("AMD 17"))).unwrap();
+        assert_eq!(resume_machine(&state), "pc-q35-8.2");
+        check_same_cpu(&state, Some("AMD 17")).unwrap();
+        check_same_cpu(&state, None).unwrap();
+        let e = check_same_cpu(&state, Some("Intel 6")).unwrap_err();
+        assert!(e.to_string().contains("(AMD 17; this is Intel 6)"), "{e}");
+        // A Mac records the machine alone, as before.
+        std::fs::write(&sidecar, sidecar_text("virt-11.1", None)).unwrap();
+        assert_eq!(std::fs::read_to_string(&sidecar).unwrap(), "virt-11.1");
+        check_same_cpu(&state, Some("Intel 6")).unwrap();
+        std::fs::remove_file(&sidecar).unwrap();
+        check_same_cpu(&state, Some("Intel 6")).unwrap();
     }
 
     #[test]

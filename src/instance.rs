@@ -663,8 +663,8 @@ impl Instance {
 
     /// Our QEMU's pid, or `None` if the pid file is missing or stale. A stale file (the
     /// process is gone, or the pid was recycled by something that isn't our QEMU) is
-    /// removed, so an old pid can't make `running()` report a VM that isn't there. When `ps`
-    /// can't run, the answer is None but the file stays: the VM may well be ours.
+    /// removed, so an old pid can't make `running()` report a VM that isn't there. When that
+    /// can't be told, the answer is None but the file stays: the VM may well be ours.
     pub fn pid(&self) -> Option<i32> {
         let pid: i32 = read_trimmed(&self.pid_file()).ok()?.parse().ok()?;
         // SAFETY: signal 0 only checks that the process exists.
@@ -679,14 +679,11 @@ impl Instance {
     }
 
     /// Whether `pid` is a QEMU process (or, for macOS, the helper `vz` runs or installs a VM
-    /// in) launched for this instance, guarding signals against a recycled pid. None when `ps`
-    /// can't run.
+    /// in) launched for this instance, guarding signals against a recycled pid. None when
+    /// that can't be told.
     fn pid_is_our_qemu(&self, pid: i32) -> Option<bool> {
-        let out = std::process::Command::new("ps")
-            .args(["-ww", "-o", "command=", "-p", &pid.to_string()])
-            .output()
-            .ok()?;
-        Some(self.is_our_command(&String::from_utf8_lossy(&out.stdout)))
+        let cmd = crate::host::command_line(pid).ok()?;
+        Some(self.is_our_command(&cmd))
     }
 
     /// Whether the command line `cmd` is such a process's: its argv names this instance's dir.

@@ -260,6 +260,8 @@ fn pull_dir(image: &Image) -> PathBuf {
 
 /// Download an image, then capture its RAM snapshot locally.
 pub fn pull(image: &Image) -> Result<()> {
+    crate::image::check_variant(image, crate::host::Arch::HOST)?;
+    crate::setup::check_qemu_version()?;
     let _lock = crate::instance::image_lock(image)?;
     pull_locked(image)
 }

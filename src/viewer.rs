@@ -413,13 +413,7 @@ pub fn stop_if_idle() {
 /// Confirm `pid` is our viewer subprocess (`agentpc __viewer`) before signalling it, so a
 /// recycled pid in a stale viewer.pid isn't killed by mistake.
 fn pid_is_our_viewer(pid: i32) -> bool {
-    let Ok(out) = Command::new("ps")
-        .args(["-ww", "-o", "command=", "-p", &pid.to_string()])
-        .output()
-    else {
-        return false;
-    };
-    String::from_utf8_lossy(&out.stdout).contains("__viewer")
+    crate::host::command_line(pid).is_ok_and(|cmd| cmd.contains("__viewer"))
 }
 
 /// Foreground server loop (`agentpc __viewer`).
