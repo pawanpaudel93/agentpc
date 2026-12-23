@@ -324,6 +324,7 @@ impl Drop for BuildGuard {
 /// `build`, for a caller already holding the image lock.
 pub(crate) fn build_locked(image: &Image, iso: Option<PathBuf>) -> Result<()> {
     check_buildable(image)?;
+    crate::setup::check_qemu_version()?;
     let os = image.os;
     if !image.instances()?.is_empty() {
         bail!("VMs of {image} depend on it; rm them first");
@@ -438,6 +439,7 @@ pub(crate) fn pinned_build_error(image: &Image) -> String {
 /// settle, then save RAM and flatten the disk as it was at that instant. Clones of it
 /// resume in seconds instead of booting.
 pub fn snapshot(image: &Image) -> Result<()> {
+    crate::setup::check_qemu_version()?;
     let _lock = crate::instance::image_lock(image)?;
     snapshot_locked(image)
 }
@@ -1195,6 +1197,9 @@ pub(crate) fn check_variant(image: &Image, arch: Arch) -> Result<()> {
             "x86apps images are for ARM64 computers; this one runs x86 programs in a plain {} VM",
             image.os
         );
+    }
+    if image.x86_apps() {
+        crate::host::check_fex()?;
     }
     Ok(())
 }

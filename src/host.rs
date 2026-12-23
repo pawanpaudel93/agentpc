@@ -42,6 +42,128 @@ fn config_dir(macos: bool, home: &Path, xdg: Option<std::ffi::OsString>) -> Path
         .unwrap_or_else(|| home.join(".config"))
 }
 
+/// The command line of process `pid`, empty if there is no such process. An error when that
+/// can't be told. Linux says it itself; `ps` isn't on every installation, nor always the same.
+pub fn command_line(pid: i32) -> std::io::Result<String> {
+    if MACOS {
+        let out = std::process::Command::new("ps")
+            .args(["-ww", "-o", "command=", "-p", &pid.to_string()])
+            .output()?;
+        return Ok(String::from_utf8_lossy(&out.stdout).into_owned());
+    }
+    match std::fs::read(format!("/proc/{pid}/cmdline")) {
+        Ok(args) => Ok(String::from_utf8_lossy(&args).replace('\0', " ")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(e) => Err(e),
+    }
+}
+
+/// When process `pid` started, in words that tell it apart from a later process given the same
+/// pid. On Linux not what `ps` prints: that is counted back from the clock, so it changes for a
+/// running process when the clock is set.
+pub fn process_start(pid: u32) -> Option<String> {
+    if !MACOS {
+        let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        return Some(format!("{} {}", boot.trim(), start_ticks(&stat)?));
+    }
+    let out = std::process::Command::new("ps")
+        .args(["-o", "lstart=", "-p", &pid.to_string()])
+        .output()
+        .ok()?;
+    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (out.status.success() && !s.is_empty()).then_some(s)
+}
+
+/// `starttime` in a `/proc/<pid>/stat`: ticks since the computer started. The process's name,
+/// in parentheses, can hold anything.
+fn start_ticks(stat: &str) -> Option<&str> {
+    stat.rsplit_once(')')?.1.split_whitespace().nth(19)
+}
+
+/// This computer's processor model, from `/proc/cpuinfo`. Saved memory holds what the guest found
+/// out about it, so it only comes back on the same one. None on a Mac, or when it isn't said.
+pub fn cpu_model() -> Option<String> {
+    if MACOS {
+        return None;
+    }
+    model_in(&std::fs::read_to_string("/proc/cpuinfo").ok()?)
+}
+
+fn model_in(cpuinfo: &str) -> Option<String> {
+    const FIELDS: [&str; 7] = [
+        "vendor_id",
+        "cpu family",
+        "model",
+        "model name",
+        "CPU implementer",
+        "CPU variant",
+        "CPU part",
+    ];
+    // A computer can have cores of several models; they are listed in a fixed order.
+    let mut found: Vec<String> = vec![];
+    for core in cpuinfo.split("\n\n") {
+        let model = core
+            .lines()
+            .filter_map(|l| l.split_once(':'))
+            .filter(|(k, _)| FIELDS.contains(&k.trim()))
+            .map(|(_, v)| v.trim())
+            .collect::<Vec<_>>()
+            .join(" ");
+        if !model.is_empty() && !found.contains(&model) {
+            found.push(model);
+        }
+    }
+    (!found.is_empty()).then(|| found.join(", "))
+}
+
+/// Fail if this processor can't run the FEX of the x86apps images, which is built for ARMv8.4:
+/// every Apple Silicon chip has that, but a Raspberry Pi or an Ampere Altra doesn't.
+pub fn check_fex() -> Result<()> {
+    if MACOS || Arch::HOST != Arch::Arm64 {
+        return Ok(());
+    }
+    if std::fs::read_to_string("/proc/cpuinfo").is_ok_and(|c| !has_armv8_4(&c)) {
+        bail!(
+            "x86apps images need an ARMv8.4 processor (Apple Silicon, AWS Graviton3, Ampere \
+             AmpereOne or newer), which this computer doesn't have"
+        );
+    }
+    Ok(())
+}
+
+/// Whether every processor in `/proc/cpuinfo` lists the features ARMv8.4 added that compilers use.
+/// One that lists none at all isn't judged.
+fn has_armv8_4(cpuinfo: &str) -> bool {
+    cpuinfo
+        .lines()
+        .filter_map(|l| l.strip_prefix("Features")?.split_once(':'))
+        .all(|(_, f)| {
+            ["ilrcpc", "flagm"]
+                .iter()
+                .all(|want| f.split_whitespace().any(|have| have == *want))
+        })
+}
+
+/// Whether copying a file in `dir` takes no space, as `std::fs::copy` shares its blocks: on APFS,
+/// and on Linux's Btrfs and XFS but not ext4.
+pub fn copies_are_free(dir: &Path) -> bool {
+    if MACOS {
+        return true;
+    }
+    let probe = dir.join(format!(".clone-probe-{}", std::process::id()));
+    let copy = probe.with_extension("copy");
+    let cloned = std::fs::write(&probe, [1; 4096]).is_ok()
+        && std::process::Command::new("cp")
+            .arg("--reflink=always")
+            .args([&probe, &copy])
+            .output()
+            .is_ok_and(|o| o.status.success());
+    let _ = std::fs::remove_file(&probe);
+    let _ = std::fs::remove_file(&copy);
+    cloned
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Arch {
     Arm64,
@@ -350,6 +472,60 @@ mod tests {
                 "name=opt/org.tianocore/UninstallMemAttrProtocol,string=y",
             ]
         );
+    }
+
+    #[test]
+    fn a_process_is_known_by_its_command_and_start() {
+        let me = std::process::id();
+        let start = process_start(me).unwrap();
+        assert_eq!(process_start(me), Some(start));
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        // Until the child has become `sleep`, it is still this test.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while command_line(pid as i32).unwrap().trim() != "sleep 30" {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(command_line(pid as i32).unwrap(), "");
+        assert_eq!(process_start(pid), None);
+    }
+
+    #[test]
+    fn start_ticks_are_read_past_any_process_name() {
+        let stat = "7 (a) b (c) S 1 7 7 0 -1 4194560 1 0 0 0 0 0 0 0 20 0 1 0 12345 99 1";
+        assert_eq!(start_ticks(stat), Some("12345"));
+        assert_eq!(start_ticks("7 (a) S 1"), None);
+    }
+
+    #[test]
+    fn processors_are_told_apart_by_model() {
+        let core = |n: u32, model: u32, mhz: u32| {
+            format!(
+                "processor\t: {n}\nvendor_id\t: AuthenticAMD\nmodel\t\t: {model}\n\
+                 cpu MHz\t\t: {mhz}\n\n"
+            )
+        };
+        let one = model_in(&core(0, 17, 2000));
+        assert_eq!(one.as_deref(), Some("AuthenticAMD 17"));
+        assert_eq!(one, model_in(&(core(0, 17, 2100) + &core(1, 17, 3000))));
+        assert_ne!(one, model_in(&core(0, 1, 2000)));
+        assert_eq!(model_in(""), None);
+    }
+
+    #[test]
+    fn fex_needs_armv8_4_on_every_core() {
+        let v8_4 = "Features\t: fp asimd ilrcpc flagm\n";
+        let v8_2 = "Features\t: fp asimd lrcpc asimddp\n";
+        assert!(has_armv8_4(v8_4));
+        assert!(!has_armv8_4(v8_2));
+        assert!(!has_armv8_4(&format!("{v8_4}{v8_2}")));
+        assert!(has_armv8_4(""));
     }
 
     #[test]

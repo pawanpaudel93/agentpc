@@ -842,6 +842,18 @@ pub(crate) fn ensure_free_space(need_gb: u64, action: &str) -> Result<()> {
     Ok(())
 }
 
+/// `ensure_free_space` for `need_gb` and a copy of the file `source`, which takes its whole size
+/// where the volume can't share blocks between files.
+fn ensure_space_to_copy(source: &Path, need_gb: u64, action: &str) -> Result<()> {
+    let size = std::fs::metadata(source).map_or(0, |m| m.len());
+    let copy_gb = if crate::host::copies_are_free(&crate::instance::home()) {
+        0
+    } else {
+        size.div_ceil(1 << 30)
+    };
+    ensure_free_space(need_gb + copy_gb, action)
+}
+
 /// Refuse a VM whose RAM exceeds the Mac's, and warn if running VMs would oversubscribe it.
 fn check_memory(want_gb: u32) -> Result<()> {
     let Some(total_gb) = crate::instance::host_mem_bytes().map(|b| b >> 30) else {
@@ -1076,6 +1088,7 @@ pub fn create_from_checkpoint(
     })?;
     let cp = validate_source(&source, &from.label, want_image)?;
     precheck(source.os, name, memory, cpus)?;
+    ensure_space_to_copy(&cp.join(source.os.disk_name()), 4, "create a VM")?;
     let (inst, _instance_lock) = reserve(&source.image, name, memory, cpus, offline)?;
     fill_or_discard(&inst, || {
         copy_checkpoint_locked(
@@ -1303,6 +1316,7 @@ pub(crate) fn fetch_image_locked(image: &Image) -> Result<()> {
         return Ok(());
     }
     crate::image::check_variant(image, Arch::HOST)?;
+    crate::setup::check_qemu_version()?;
     log!("no {image} image yet; downloading it");
     if let Err(e) = crate::registry::pull_locked(image) {
         // A dated build exists only in the registry; building here would make today's.
@@ -1730,14 +1744,15 @@ fn checkpoint_saved_text(label: &str, name: &str, memory: bool, flush: &Flush) -
 /// Save the instance's disk and, if it's running, its RAM under `label` (replacing an
 /// older checkpoint of that name). A running VM first writes its pending data to disk (bounded
 /// by FLUSH_LIMIT; a failure is reported, not fatal), then pauses for a few seconds and carries
-/// on. Disk copies are APFS clones, so they take no space until the VM writes more. Where this
+/// on. Disk copies are clones on APFS, Btrfs and XFS, so they take no space until the VM writes
+/// more; on other file systems they are whole, and the pause lasts as long as they take. Where this
 /// Mac can't save a macOS VM's memory, the checkpoint has only its disk, and the reply says so.
 pub fn checkpoint(inst: &Instance, label: &str) -> Result<String> {
     let _lock = inst.lock()?;
     let dir = checkpoint_dir(inst, label)?;
     // A checkpoint clones the disk and, for a running VM, writes a RAM-sized state file.
     let (mem_gb, _) = inst.size();
-    ensure_free_space(u64::from(mem_gb) + 2, "checkpoint")?;
+    ensure_space_to_copy(&inst.disk(), u64::from(mem_gb) + 2, "checkpoint")?;
     // Before the pause: a VM made from this checkpoint (create_vm from_checkpoint) boots cold
     // from its disk, which then has to hold what the guest still kept in its page cache.
     let flush = flush_step(inst.running(), || flush_guest(inst));
@@ -1800,20 +1815,29 @@ pub fn restore(inst: &Instance, label: &str) -> Result<String> {
             }
         );
     }
-    stop_forwards(inst);
-    qemu::quit(inst);
-    // Clone (APFS) into a temp in the same dir, then rename over the live files, so an
-    // interrupted restore can't leave a half-written disk. fs::copy is a clonefile here.
+    ensure_space_to_copy(&dir.join(inst.os.disk_name()), 1, "restore")?;
+    // Copy into a temp in the same dir (a clone on APFS), then rename over the live files, so an
+    // interrupted restore can't leave a half-written disk. The VM runs on until the copies are
+    // whole: one that fails must not cost the user what was running.
     let disk_tmp = inst.dir.join(".disk.restore");
     let vars_tmp = inst.dir.join(".vars.restore.fd");
     let _ = std::fs::remove_file(&disk_tmp);
     // An interrupted restore of agentpc 0.1.12 and older left this one.
     let _ = std::fs::remove_file(inst.dir.join(".disk.restore.qcow2"));
     let _ = std::fs::remove_file(&vars_tmp);
-    std::fs::copy(dir.join(inst.os.disk_name()), &disk_tmp)?;
-    std::fs::copy(dir.join("vars.fd"), &vars_tmp)?;
-    set_writable(&disk_tmp)?;
-    set_writable(&vars_tmp)?;
+    let copied = (|| -> Result<()> {
+        std::fs::copy(dir.join(inst.os.disk_name()), &disk_tmp)?;
+        std::fs::copy(dir.join("vars.fd"), &vars_tmp)?;
+        set_writable(&disk_tmp)?;
+        set_writable(&vars_tmp)
+    })();
+    if let Err(e) = copied {
+        let _ = std::fs::remove_file(&disk_tmp);
+        let _ = std::fs::remove_file(&vars_tmp);
+        return Err(e.context(format!("restore {label}; {} is as it was", inst.name)));
+    }
+    stop_forwards(inst);
+    qemu::quit(inst);
     std::fs::rename(&disk_tmp, inst.disk())?;
     std::fs::rename(&vars_tmp, inst.vars())?;
     let _ = std::fs::remove_file(inst.resume_marker());
@@ -2063,7 +2087,7 @@ pub fn list_table() -> Result<String> {
 pub fn set_owner(inst: &Instance, owner: &str) -> Result<()> {
     std::fs::write(inst.dir.join("owner"), owner)?;
     let pid = std::process::id();
-    let start = process_start(pid).unwrap_or_default();
+    let start = crate::host::process_start(pid).unwrap_or_default();
     let keep = if keep_running() { "\nkeep" } else { "" };
     std::fs::write(
         inst.dir.join("owner.pid"),
@@ -2117,17 +2141,6 @@ pub fn keep_running() -> bool {
     std::env::var_os("AGENTPC_KEEP_RUNNING").is_some_and(|v| v == "1")
 }
 
-/// A process's start time as `ps` prints it, which tells it apart from a later process that
-/// was given the same pid.
-fn process_start(pid: u32) -> Option<String> {
-    let out = Command::new("ps")
-        .args(["-o", "lstart=", "-p", &pid.to_string()])
-        .output()
-        .ok()?;
-    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    (out.status.success() && !s.is_empty()).then_some(s)
-}
-
 /// Whether the MCP server that owns a VM is still running. None when that isn't recorded: a
 /// CLI-made VM, or one owned before agentpc recorded it.
 pub fn owner_alive(inst: &Instance) -> Option<bool> {
@@ -2135,7 +2148,7 @@ pub fn owner_alive(inst: &Instance) -> Option<bool> {
     let mut lines = s.lines();
     let pid: u32 = lines.next()?.trim().parse().ok()?;
     let start = lines.next()?.trim();
-    Some(!start.is_empty() && process_start(pid).as_deref() == Some(start))
+    Some(!start.is_empty() && crate::host::process_start(pid).as_deref() == Some(start))
 }
 
 /// Whether a VM's owner asked for its VMs to outlive it (AGENTPC_KEEP_RUNNING=1).
@@ -2202,13 +2215,9 @@ fn tunnel_alive(pid: i32, host_port: u16) -> bool {
     if !pid_alive(pid) {
         return false;
     }
-    let Ok(out) = Command::new("ps")
-        .args(["-ww", "-o", "command=", "-p", &pid.to_string()])
-        .output()
-    else {
+    let Ok(cmd) = crate::host::command_line(pid) else {
         return false;
     };
-    let cmd = String::from_utf8_lossy(&out.stdout);
     cmd.split_whitespace()
         .next()
         .is_some_and(|c| c.ends_with("ssh"))

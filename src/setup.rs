@@ -418,24 +418,21 @@ pub fn doctor() -> Result<bool> {
     }
     let qemu_ok = edk2().is_ok() && (MACOS || which("qemu-img").is_some());
     let qemu_version = qemu_ok.then(qemu_version).flatten();
+    let too_old = qemu_version
+        .as_deref()
+        .filter(|v| version_below(v, QEMU_MIN));
     check(
         &match &qemu_version {
             Some(v) => format!("qemu {v}"),
             None => "qemu".into(),
         },
-        qemu_ok,
-        QEMU_HINT,
+        qemu_ok && (MACOS || too_old.is_none()),
+        &too_old.map_or(QEMU_HINT.into(), qemu_too_old),
     );
-    if let Some(v) = &qemu_version
-        && version_below(v, QEMU_MIN)
-    {
-        let how = if MACOS {
-            " — upgrade with: brew upgrade qemu"
-        } else {
-            ""
-        };
+    if MACOS && let Some(v) = too_old {
         println!(
-            "  warn qemu {v} is older than {}.{}; saving and resuming VMs may fail{how}",
+            "  warn qemu {v} is older than {}.{}; saving and resuming VMs may fail — upgrade \
+             with: brew upgrade qemu",
             QEMU_MIN.0, QEMU_MIN.1
         );
     }
@@ -495,11 +492,31 @@ pub fn doctor() -> Result<bool> {
     Ok(all_ok)
 }
 
-/// The oldest QEMU `doctor` doesn't warn about. VMs are saved and resumed through `file:`
+/// The oldest QEMU `doctor` doesn't complain about. VMs are saved and resumed through `file:`
 /// migration URIs (`migrate`, `-incoming file:`, QEMU 8.2+) and screenshots use
-/// `screendump` PNG output (7.1+); 9.0 is the conservative floor over both, and what
-/// has been tested with HVF. Linux distributions still ship 8.2 (Ubuntu 24.04).
+/// `screendump` PNG output (7.1+); on a Mac 9.0 is the conservative floor over
+/// both, and what has been tested with HVF. Linux distributions still ship 8.2 (Ubuntu 24.04).
 const QEMU_MIN: (u32, u32) = if MACOS { (9, 0) } else { (8, 2) };
+
+/// Fail where QEMU is too old to save a VM's memory, before the work that would end in it. On a
+/// Mac `doctor` only warns.
+pub(crate) fn check_qemu_version() -> Result<()> {
+    if let Some(v) = qemu_version()
+        && !MACOS
+        && version_below(&v, QEMU_MIN)
+    {
+        bail!("{}", qemu_too_old(&v));
+    }
+    Ok(())
+}
+
+fn qemu_too_old(v: &str) -> String {
+    format!(
+        "QEMU {v} can't save and resume VMs; agentpc needs {}.{} or newer (Ubuntu 24.04 and \
+         Debian 13 have it)",
+        QEMU_MIN.0, QEMU_MIN.1
+    )
+}
 
 /// The host's macOS version, e.g. "15.7.1".
 fn macos_version() -> Option<String> {
