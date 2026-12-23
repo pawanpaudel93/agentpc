@@ -1074,20 +1074,14 @@ fn port_free(port: u16) -> bool {
     require_port_free(port).is_ok()
 }
 
-/// Fail if another program has `port` on this Mac, where it would answer in a VM's place. A
-/// listener on every address doesn't stop one on 127.0.0.1 alone, or the other way round, so
-/// each is tried, and so is a connection.
+/// Fail if another program has `port` on this Mac's 127.0.0.1, where it would answer in a VM's
+/// place. A listener on every address doesn't stop one on 127.0.0.1 alone, so a connection is
+/// tried too. (Nothing is opened on other addresses: the macOS firewall would ask the user.)
 pub fn require_port_free(port: u16) -> Result<()> {
-    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
+    use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
     let local = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
     let taken = TcpStream::connect_timeout(&local, std::time::Duration::from_millis(500)).is_ok()
-        || [
-            local,
-            (Ipv4Addr::UNSPECIFIED, port).into(),
-            (Ipv6Addr::UNSPECIFIED, port).into(),
-        ]
-        .iter()
-        .any(|a| TcpListener::bind(a).is_err_and(|e| e.kind() == std::io::ErrorKind::AddrInUse));
+        || TcpListener::bind(local).is_err();
     if taken {
         bail!(
             "port {port} is in use by another program (sudo lsof -nP -iTCP:{port} names it); end \
