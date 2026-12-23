@@ -2760,20 +2760,22 @@ mod tests {
     #[test]
     fn the_vm_generation_follows_the_disk_not_the_name() {
         let dir = std::env::temp_dir().join(format!("agentpc-gen-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("disk.qcow2"), b"a").unwrap();
-        let g1 = vm_generation(&dir, 3);
-        assert_eq!(g1, vm_generation(&dir, 3), "stable while nothing changes");
-        // A reset or restore swaps the disk file for a new one.
-        std::fs::write(dir.join("new.qcow2"), b"b").unwrap();
-        std::fs::rename(dir.join("new.qcow2"), dir.join("disk.qcow2")).unwrap();
-        assert_ne!(g1, vm_generation(&dir, 3));
-        assert!(
-            vm_generation(&dir, 3)
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == ':')
-        );
+        for disk in ["disk.qcow2", "disk.img"] {
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(disk), b"a").unwrap();
+            let g1 = vm_generation(&dir, 3);
+            assert_eq!(g1, vm_generation(&dir, 3), "stable while nothing changes");
+            // A reset or restore swaps the disk file for a new one.
+            std::fs::write(dir.join("new"), b"b").unwrap();
+            std::fs::rename(dir.join("new"), dir.join(disk)).unwrap();
+            assert_ne!(g1, vm_generation(&dir, 3), "{disk}");
+            assert!(
+                vm_generation(&dir, 3)
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == ':')
+            );
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

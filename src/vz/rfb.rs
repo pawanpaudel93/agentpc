@@ -418,6 +418,61 @@ mod tests {
         }
     }
 
+    /// The server's side of one screenshot of a display that changes its size: the picture is
+    /// the one of the new size, put together from its rectangles.
+    #[test]
+    fn a_screenshot_is_put_together_from_rectangles_at_the_new_size() {
+        fn rect(s: &mut TcpStream, at: [u16; 4], encoding: i32, data: &[u8]) {
+            for v in at {
+                s.write_all(&v.to_be_bytes()).unwrap();
+            }
+            s.write_all(&encoding.to_be_bytes()).unwrap();
+            s.write_all(data).unwrap();
+        }
+        fn asked(s: &mut TcpStream) -> [u16; 2] {
+            let mut m = [0; 10];
+            s.read_exact(&mut m).unwrap();
+            assert_eq!(
+                m[..6],
+                [3, 0, 0, 0, 0, 0],
+                "the whole display, not a change"
+            );
+            [[m[6], m[7]], [m[8], m[9]]].map(u16::from_be_bytes)
+        }
+        let server = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = server.local_addr().unwrap().port();
+        let serve = std::thread::spawn(move || {
+            let (mut s, _) = server.accept().unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            welcome(&mut s);
+            assert_eq!(asked(&mut s), [1, 1]);
+            // Old pixels, then the new size: 3x2.
+            s.write_all(&[0, 0, 0, 2]).unwrap();
+            rect(&mut s, [0, 0, 1, 1], RAW, &[9; 4]);
+            rect(&mut s, [0, 0, 3, 2], DESKTOP_SIZE, &[]);
+            assert_eq!(asked(&mut s), [3, 2]);
+            // A cursor alone is no picture; then the left column and the 2x2 beside it.
+            s.write_all(&[0, 0, 0, 1]).unwrap();
+            rect(&mut s, [0, 0, 1, 1], CURSOR, &[7; 5]);
+            s.write_all(&[0, 0, 0, 2]).unwrap();
+            let px = |n: u8| [n + 2, n + 1, n, 0];
+            rect(&mut s, [0, 0, 1, 2], RAW, &[px(10), px(20)].concat());
+            let right = [px(30), px(40), px(50), px(60)].concat();
+            rect(&mut s, [1, 0, 2, 2], RAW, &right);
+        });
+        let mut c = Client::connect(port, "").unwrap();
+        let shot = c.screenshot().unwrap();
+        serve.join().unwrap();
+        let mut r = png::Decoder::new(std::io::Cursor::new(&shot))
+            .read_info()
+            .unwrap();
+        let mut buf = vec![0; r.output_buffer_size().unwrap()];
+        let info = r.next_frame(&mut buf).unwrap();
+        assert_eq!((info.width, info.height), (3, 2));
+        let want = [10, 30, 40, 20, 50, 60].map(|n: u8| [n, n + 1, n + 2]);
+        assert_eq!(buf, want.concat());
+    }
+
     struct Kill(Child);
     impl Drop for Kill {
         fn drop(&mut self) {

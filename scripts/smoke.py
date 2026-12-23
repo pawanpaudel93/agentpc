@@ -2041,6 +2041,8 @@ def macos_lifecycle(m, vm, r):
     """Jobs, ports, checkpoints and reset on a macOS guest, whose tools are BSD's."""
     def sh(command, **kw):
         return m.tool("run_command", name=vm, command=command, **kw)
+    def sh2(other, command):
+        return m.tool("run_command", name=other, command=command)
     ok, out = sh("sudo sshd -T | grep -iE '^(passwordauthentication|kbdinteractiveauthentication) '")
     r.check("macos: sshd takes keys only (no password logins)", ok and stdout(out).lower().split() == ["passwordauthentication", "no", "kbdinteractiveauthentication", "no"], out[-200:])
 
@@ -2126,32 +2128,87 @@ def macos_lifecycle(m, vm, r):
         r.check("macos: download_file keeps a folder's links", ok and os.path.islink(os.path.join(down, "Up")) and os.path.islink(os.path.join(down, "Versions", "Current")), out[:300])
         # The driver's app, whose signature the build checked, there and back.
         app = os.path.join(tmp, "smoke.app")
-        m.tool("download_file", name=vm, guest_path="/Applications/CuaDriver.app", host_path=app)
+        ok, out = m.tool("download_file", name=vm, guest_path="/Applications/CuaDriver.app", host_path=app)
+        r.check("macos: download_file takes an app, all its links included", ok and "left out" not in out, out[:300])
         ok, out = m.tool("upload_file", name=vm, host_path=app, guest_path="smoke-app.app")
         _, sealed = sh("codesign --verify --deep --strict ~/smoke-app.app && echo sealed")
         r.check("macos: a copied app keeps its signature", ok and stdout(sealed).strip() == "sealed", f"{out[:200]} | {sealed[-300:]}")
+        # Links out of the folder would lead a later copy to any file of this Mac's.
+        sh("mkdir -p ~/smoke-out/sub && cd ~/smoke-out && echo x > sub/file && ln -s sub/file in && ln -s /etc abs && ln -s ../../x sub/up")
+        got = os.path.join(tmp, "out")
+        ok, out = m.tool("download_file", name=vm, guest_path="smoke-out", host_path=got)
+        r.check("macos: download_file leaves out links that lead out of the folder, and says so",
+                ok and "left out 2 " in out and os.path.islink(os.path.join(got, "in"))
+                and not os.path.lexists(os.path.join(got, "abs")) and not os.path.lexists(os.path.join(got, "sub", "up")), out[:300])
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
     sh("echo before > ~/smoke-marker")
     _, sums = sh("dd if=/dev/urandom of=$HOME/smoke-big bs=1m count=512 2>/dev/null; shasum -a 256 ~/smoke-big")
+    # Runs on after a restore only if the memory came back too.
+    sh("sleep 8403", background=True)
+    page_cursor = stale_cursor_before(m, vm)
     ok, out = m.tool("checkpoint_vm", name=vm, label="smoke")
     r.check("macos: the guest's writes reach the disk before a checkpoint", ok and "not flushed" not in out, out[:300])
+    r.check("macos: a checkpoint holds the memory", ok and "(disk and memory)" in out, out[:300])
     if r.check("macos: checkpoint_vm", ok, out[:200]):
         copy = f"{vm}-copy"
-        ok, out = m.tool("create_vm", from_checkpoint=f"{vm}/smoke", name=copy)
-        _, copied = m.tool("run_command", name=copy, command="shasum -a 256 ~/smoke-big")
-        digest = stdout(sums).split()[:1]
-        r.check("macos: a VM made from the checkpoint has what was written just before it", ok and digest and digest == stdout(copied).split()[:1], f"{out[:200]} | {copied[-200:]}")
-        m.tool("delete_vm", name=copy)
+        try:
+            ok, out = m.tool("create_vm", from_checkpoint=f"{vm}/smoke", name=copy)
+            _, copied = m.tool("run_command", name=copy, command="shasum -a 256 ~/smoke-big")
+            digest = stdout(sums).split()[:1]
+            r.check("macos: a VM made from the checkpoint has what was written just before it", ok and digest and digest == stdout(copied).split()[:1], f"{out[:200]} | {copied[-200:]}")
+        finally:
+            ok, out = m.tool("delete_vm", name=copy)
+            r.check("macos: delete_vm of that VM", ok, out[:200])
         sh("echo after > ~/smoke-marker")
         ok, out = m.tool("restore_vm", name=vm, label="smoke")
+        stale_cursor_after(m, vm, r, page_cursor)
         _, marker = sh("cat ~/smoke-marker")
         r.check("macos: restore_vm returns to the checkpoint", ok and stdout(marker).strip() == "before", f"{out[:150]} | {marker[:100]}")
+        _, runs = sh("pgrep -f '^sleep 8403$' | grep -c . || true")
+        r.check("macos: restore_vm brings back what was running", ok and stdout(runs).strip() == "1", f"{out[-300:]} | {runs[-100:]}")
         m.tool("delete_checkpoint", name=vm, label="smoke")
     ok, out = m.tool("reset_vm", name=vm)
     _, left = sh("test -e ~/smoke-marker && echo there || echo gone")
     r.check("macos: reset_vm returns to a clean install", ok and stdout(left).strip() == "gone", f"{out[:150]} | {left[:100]}")
+
+    # UDP: a forward in the QEMU that is the VM's network, to a server on 0.0.0.0.
+    sh("/usr/bin/perl -MIO::Socket::INET -e 'my $s = IO::Socket::INET->new(LocalAddr => \"0.0.0.0\", "
+       "LocalPort => 8767, Proto => \"udp\") or die; while ($s->recv(my $d, 2048)) { $s->send(\"echo:$d\") }'",
+       background=True)
+    ok, out = m.tool("forward_port", name=vm, guest_port=8767, protocol="udp")
+    fwd = re.search(r"udp 127\.0\.0\.1:(\d+)", out) if ok else None
+    if r.check("macos: forward_port with protocol udp", fwd, out[:200]):
+        port = int(fwd.group(1))
+        def echo():
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as u:
+                u.settimeout(3)
+                try:
+                    u.sendto(b"smoke-udp", ("127.0.0.1", port))
+                    return u.recvfrom(64)[0] == b"echo:smoke-udp"
+                except OSError:
+                    return False
+        r.check("macos: the UDP forward reaches the guest and back", poll(echo, 20))
+        m.tool("delete_forward", name=vm, host_port=port, protocol="udp")
+
+    # One at a time: Apple allows two macOS VMs at once.
+    extra = f"{vm}-offline"
+    try:
+        ok, out = m.tool("create_vm", os="macos", name=extra, offline=True)
+        if r.check("macos: create_vm offline", ok, out[:200]):
+            ok, out = sh2(extra, "curl -sS -m 8 -o /dev/null https://example.com && echo reached || echo blocked")
+            r.check("macos: an offline VM has no internet", ok and stdout(out).strip() == "blocked", out[-200:])
+    finally:
+        m.tool("delete_vm", name=extra)
+    extra = f"{vm}-sized"
+    try:
+        ok, out = m.tool("create_vm", os="macos", name=extra, memory_gb=6, cpus=3)
+        if r.check("macos: create_vm memory_gb=6 cpus=3 (cold boot)", ok, out[:200]):
+            ok, out = sh2(extra, "sysctl -n hw.ncpu hw.memsize")
+            r.check("macos: the guest sees 3 CPUs and 6 GB", ok and stdout(out).split() == ["3", str(6 << 30)], out[-200:])
+    finally:
+        m.tool("delete_vm", name=extra)
 
 
 def macos(m, vm, r):
@@ -2159,7 +2216,9 @@ def macos(m, vm, r):
     r.check("run_command runs bash on macOS, with sudo", ok and "Darwin arm64" in out and "root-ok" in out, out[:200])
     gateway_checks(m, vm, r)
     res = m.call("take_screenshot", name=vm)
-    r.check("macos: take_screenshot", not res.get("isError") and any(c.get("type") == "image" for c in res.get("content", [])), brief(res))
+    size = max((len(c.get("data", "")) * 3 // 4 for c in res.get("content", []) if c.get("type") == "image"), default=0)
+    # One colour all over packs into a few KB; a desktop takes far more.
+    r.check("macos: take_screenshot shows a picture, not one colour", not res.get("isError") and size > 30_000, f"{size} bytes, {brief(res)}")
 
     ok, app = m.desktop(vm, "launch_app", bundle_id="com.google.Chrome", urls=["https://example.com"])
     pid = app.get("pid") if isinstance(app, dict) else None
@@ -2169,7 +2228,7 @@ def macos(m, vm, r):
             wins = w.get("windows", []) if isinstance(w, dict) else []
             return next((x for x in wins if title in x.get("title", "")), None)
         win = poll(page_window)
-        if r.check("Chrome shows the page, with no first-run dialog before it", win is not None):
+        if r.check("Chrome shows the page", win is not None):
             compact_observation(m, vm, r, pid, win["window_id"])
         ok, app = m.desktop(vm, "launch_app", bundle_id="com.google.Chrome", urls=["https://www.wikipedia.org"])
         second = ok and poll(lambda: page_window("Wikipedia"))
