@@ -1870,27 +1870,36 @@ members() {{
     fi
   }} | grep -vx -e '' -e "$$" | sort -un
 }}
-# (One that has ended since has no start time, and would never be seen to end.)
-first=$(for q in $(members); do s=$(st $q); [ -n "$s" ] && echo "$q:$s"; done)
+# (One that has ended since has no start time, and would never be seen to end. If that is all
+# of them, each may have started the next, so only three empty scans in a row mean none.)
+first=; none=0; r=0
+while [ $none -lt 3 ] && [ $r -lt 12 ]; do
+  r=$((r + 1)); m=$(members)
+  [ -n "$m" ] || {{ none=$((none + 1)); continue; }}
+  none=0; first=$(for q in $m; do s=$(st $q); [ -n "$s" ] && echo "$q:$s"; done)
+  [ -z "$first" ] || break
+done
 # The first scan's processes stay targets while they live (pid and start time unchanged),
 # even once the wrapper is gone: one that ignores TERM still gets KILL.
 targets() {{
   {{ members; for e in $first; do q=${{e%%:*}}; [ "$(st $q)" = "${{e#*:}}" ] && echo "$q"; done; }} | sort -un
 }}
+gone() {{ for g in 1 2 3; do [ -z "$(targets)" ] || return 1; done; }}
 n=$(echo "$first" | grep -c .)
 if [ "$n" -eq 0 ]; then
+  if [ $none -lt 3 ]; then echo "job {id}: some of its processes would not stop"; exit 1; fi
   if [ -f $d/{id}.exit ]; then echo "job {id} already exited with code $(cat $d/{id}.exit)"; {exited}else echo "job {id} is not running"; fi
   exit 0
 fi
 $S kill -TERM $(targets) 2>/dev/null
-i=0; while [ -n "$(targets)" ] && [ $i -lt 25 ]; do sleep 0.2; i=$((i + 1)); done
+i=0; while ! gone && [ $i -lt 25 ]; do sleep 0.2; i=$((i + 1)); done
 for r in 1 2 3; do
-  left=$(targets); [ -z "$left" ] && break
-  $S kill -KILL $left 2>/dev/null
+  gone && break
+  $S kill -KILL $(targets) 2>/dev/null
   [ -n "$cg" ] && [ -e "$cg/cgroup.kill" ] && $S sh -c 'echo 1 > "$1"' sh "$cg/cgroup.kill" 2>/dev/null
   sleep 0.3
 done
-if [ -n "$(targets)" ]; then echo "job {id}: some of its processes would not stop"; exit 1; fi
+if ! gone; then echo "job {id}: some of its processes would not stop"; exit 1; fi
 if [ -f $d/{id}.exit ]; then echo "job {id} had exited with code $(cat $d/{id}.exit); stopped $n process(es) it left running"; {exited}
 else echo {why} > $d/{id}.stopped; echo "stopped job {id} ($n process(es))"; fi"#,
         prefix = if cancel {
