@@ -436,7 +436,8 @@ tool_timeout_sec = 900</code></pre>
             </p>
             <h3>Guest tips</h3>
             <p>
-              All guests are ARM64. On Windows, x64/x86 apps run through Prism (~2–4× slower; no x64 drivers).
+              On an x86_64 Linux computer guests are x86_64 too and run x86 programs directly, so the rest of
+              this paragraph doesn't apply there. On a Mac or ARM64 Linux, guests are ARM64. On Windows, x64/x86 apps run through Prism (~2–4× slower; no x64 drivers).
               For x86_64 and i386 Linux programs, create <code translate="no">ubuntu</code> or <code translate="no">arch</code>
               with <code translate="no">version: "x86apps"</code>: they run through FEX, about 2× slower (Node 6–7×).
               Go programs work; amd64 containers run with <code translate="no">docker run --platform linux/amd64</code>

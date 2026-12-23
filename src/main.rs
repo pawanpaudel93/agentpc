@@ -259,13 +259,13 @@ enum ImageCmd {
     #[command(after_help = "\
 Images are <os>-<version>; a bare os means the default version.
   ubuntu-<release>            any release at cloud-images.ubuntu.com/releases (default 24.04)
-  ubuntu-<release>-x86apps    also runs x86_64/i386 Linux programs, through FEX (22.04, 24.04)
+  ubuntu-<release>-x86apps    also runs x86_64/i386 Linux programs, through FEX (22.04, 24.04; ARM64 only)
   windows-11-25h2             Windows 11 25H2 Home/Pro (default: windows, windows-11)
-  windows-11-24h2             Windows 11 24H2 Home/Pro (archive mirror)
-  windows-11-23h2             Windows 11 23H2 Home/Pro (archive mirror)
+  windows-11-24h2             Windows 11 24H2 Home/Pro (archive mirror; x86_64 Linux needs --iso)
+  windows-11-23h2             Windows 11 23H2 Home/Pro (archive mirror; x86_64 Linux needs --iso)
   macos-<major>               macOS 14 or newer, no newer than this Mac's (default: this Mac's release; on Linux 15 or 26, default 15)
   arch-rolling                Arch Linux ARM (default: arch), installed from an Ubuntu helper VM
-  arch-rolling-x86apps        Arch that also runs x86_64/i386 Linux programs, through FEX (arch-x86apps)
+  arch-rolling-x86apps        Arch that also runs x86_64/i386 Linux programs, through FEX (arch-x86apps; ARM64 only)
 Dated builds (ubuntu-24.04-YYYYMMDD, arch-rolling-x86apps-YYYYMMDD, ...) can only be pulled.
 Build and rm refuse while a running build uses the image (an Arch build runs in a clone of
 the Ubuntu image); rm also while a pull or snapshot of it runs.

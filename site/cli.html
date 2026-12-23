@@ -97,15 +97,15 @@
           <section class="doc-section" id="quick-start">
             <h2>Quick start</h2>
             <div class="code-panel">
-              <pre><code translate="no"><span class="prompt">$ </span>agentpc create ubuntu           <span class="comment"># first run downloads ~1.2 GB; then ~1 s per VM</span>
+              <pre><code translate="no"><span class="prompt">$ </span>agentpc create ubuntu           <span class="comment"># first run gets the image; then ~1 s per VM</span>
 <span class="prompt">$ </span>agentpc ssh ubuntu-1 uname -a
 <span class="prompt">$ </span>agentpc screenshot ubuntu-1 shot.png
 <span class="prompt">$ </span>agentpc info ubuntu-1           <span class="comment"># viewer URL to watch the desktop</span>
 <span class="prompt">$ </span>agentpc reset ubuntu-1          <span class="comment"># back to a clean install</span></code></pre>
             </div>
             <p>
-              Windows images can't be redistributed, so each Mac builds its own once, from
-              Microsoft's official Windows 11 ARM64 ISO (7.3 GB, checksum-verified):
+              Windows images can't be redistributed, so each computer builds its own once, from
+              Microsoft's official Windows 11 ISO (ARM64, 7.3 GB; on x86_64 Linux x64, 7.7 GB; checksum-verified):
             </p>
             <div class="code-panel">
               <pre><code translate="no"><span class="prompt">$ </span>agentpc image build windows     <span class="comment"># once: download + ~12 min install; or --iso &lt;path&gt;</span>
@@ -290,7 +290,7 @@
                 </tr>
                 <tr>
                   <td><code translate="no">agentpc doctor</code></td>
-                  <td>Check prerequisites, with the macOS and QEMU versions (warns below macOS 15, where x86apps VMs get emulated TSO, and below QEMU 9.0).</td>
+                  <td>Check prerequisites, with the macOS and QEMU versions (warns below macOS 15, where x86apps VMs get emulated TSO, and below QEMU 9.0; Linux needs KVM and QEMU 8.2 or newer).</td>
                 </tr>
                 <tr>
                   <td><code translate="no">agentpc clean [-n]</code></td>

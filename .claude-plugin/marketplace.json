@@ -1,6 +1,6 @@
 {
   "name": "agentpc",
-  "description": "Instant, resettable Windows, macOS, Ubuntu and Arch Linux ARM desktops for AI agents on Apple Silicon Macs",
+  "description": "Instant, resettable Windows, macOS, Ubuntu and Arch Linux ARM desktops for AI agents on Apple Silicon Macs and Linux",
   "owner": {
     "name": "Pawan Paudel",
     "url": "https://github.com/pawanpaudel93"
