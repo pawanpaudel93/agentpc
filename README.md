@@ -192,15 +192,15 @@ pick the server up automatically.
 | `delete_checkpoint` | Delete one checkpoint by label; the VM is untouched |
 | `delete_vm` | Delete a VM with its disk and checkpoints |
 | `take_screenshot` | PNG screenshot from the hypervisor; `save_to` also writes it to a path on your Mac |
-| `run_command` | Run a command (PowerShell on Windows, bash on Ubuntu and Arch); returns typed `structuredContent` plus the readable exit code, stdout and stderr (each stream trimmed to its first and last 10,000 characters). At a foreground run's `timeout` (default 120 s) agentpc attempts to stop it and keeps its partial output, and the reply says whether the stop was confirmed. A foreground run whose request is cancelled or whose client disconnects is stopped the same way (`request_cancelled`); `background: true` returns a detached job id for `get_job_status` that cancellation does not stop |
+| `run_command` | Run a command (PowerShell on Windows, bash on macOS, Ubuntu and Arch); returns typed `structuredContent` plus the readable exit code, stdout and stderr (each stream trimmed to its first and last 10,000 characters). At a foreground run's `timeout` (default 120 s) agentpc attempts to stop it and keeps its partial output, and the reply says whether the stop was confirmed. A foreground run whose request is cancelled or whose client disconnects is stopped the same way (`request_cancelled`); `background: true` returns a detached job id for `get_job_status` that cancellation does not stop |
 | `get_job_status` | Check a job by its id: queued, running, exited (with its code), stopped, ended without an exit code, or missing, plus its log. `wait_seconds` (0 to 30, default 0) waits without ever stopping the job; `cursor` reads the log incrementally. Also takes the `job_id` of a foreground run whose outcome was uncertain |
 | `list_jobs` | Find jobs again when their id was lost (a cancelled or disconnected `run_command`, a lost reply): the VM's job records, newest id first, as metadata only (id, kind, state, exit code, stop reason, which records exist, file times), never a command, environment, output or log. `limit` 1 to 100 (default 20); `next_cursor` continues below the last job shown. Read-only |
 | `wait_for_service` | Wait until a TCP port accepts a connection, or an HTTP path answers its expected status (default 200, redirects not followed), on the VM's own `127.0.0.1`; `timeout_seconds` 1 to 120 (default 30). Optionally ends early when a `run_command` `job_id` is proven to have failed. Read-only: it never stops or restarts the service or the job |
-| `stop_job` | Stop a background job (or a foreground run's `job_id`) and everything it started (on Linux its systemd scope, which processes that detach stay in, when the guest has a user manager, else the processes marked with the job and their descendants; on Windows its process tree). For a job that already exited, it stops only what the job left running |
-| `upload_file` / `download_file` | Copy files or folders between your Mac and a VM (to and from macOS VMs, folders keep their symbolic links) |
+| `stop_job` | Stop a background job (or a foreground run's `job_id`) and everything it started (on Linux its systemd scope, which processes that detach stay in, when the guest has a user manager, else the processes marked with the job and their descendants, as on macOS; on Windows its process tree). For a job that already exited, it stops only what the job left running |
+| `upload_file` / `download_file` | Copy files or folders between your Mac and a VM (to and from macOS VMs, folders keep their symbolic links; a download leaves out those that lead out of the folder, and names them) |
 | `forward_port` | Reach a server running in a VM from your Mac (TCP over an SSH tunnel, works even for servers bound to the guest's own `127.0.0.1`, or on macOS `::1`; or `protocol: "udp"` for a UDP server listening on `0.0.0.0`) |
 | `list_forwards` / `delete_forward` | List a VM's active port forwards / stop one by its host port (and optional protocol) |
-| `read_vm_log` | Read the tail of a VM's `qemu` or `serial` log, for when a VM won't boot or the desktop is unreachable |
+| `read_vm_log` | Read the tail of a VM's `qemu` or `serial` log, for when a VM won't boot or the desktop is unreachable (macOS VMs only have `qemu`) |
 | `list_desktop_tools` | List the desktop-control tools inside a VM, with each one's required arguments and whether it's read-only (or one tool's full schema, with its annotations); a wrong name returns close matches |
 | `use_desktop_tool` | Call one of them: click, type, launch apps, read the UI tree, … A call with wrong arguments or a wrong name returns the tool's arguments or close matches. Marked destructive |
 | `inspect_desktop` | The read-only twin of `use_desktop_tool`, with the same arguments: it runs a tool only if the VM's driver explicitly marks it read-only, and refuses anything else before dispatching it |
@@ -232,8 +232,8 @@ blocks see no extra output. Read the typed fields and `isError`; the full contra
   partial stdout and stderr. `termination_confirmed: true` means it verified that none of the processes
   it identified is left: on Linux the command's transient systemd user scope when the guest's user
   manager is available, the processes marked with its execution id and their descendants (all that is
-  checked without a user manager), and its verified root; on Windows its verified process tree, best
-  effort. It is not a sandbox guarantee. System services, other systemd units and Windows services,
+  checked without a user manager), and its verified root; on Windows its verified process tree, and on
+  macOS the marked processes, their descendants and the verified root, both best effort. It is not a sandbox guarantee. System services, other systemd units and Windows services,
   scheduled tasks and WMI-created processes are not covered. A command whose exit code the VM recorded
   but whose run had not ended by the timeout (a child it left may have held its output, or it ended right
   at the deadline) returns that exit code with `timed_out: true`, after cleanup verified that none of the
@@ -255,8 +255,8 @@ blocks see no extra output. Read the typed fields and `isError`; the full contra
   cancelling its request, disconnecting or ending the session does not stop the job; use `stop_job`.
   `AGENTPC_KEEP_RUNNING=1` keeps the VMs, not the foreground commands, and a hard kill of the MCP server
   cleans up nothing (the job records stay in the VM).
-- **Foreground exit codes** are the low 8 bits SSH reports (Windows `exit -1` reads 255). A Linux
-  foreground command is limited to 92 KiB (94,208 UTF-8 bytes) of text, checked before anything is sent
+- **Foreground exit codes** are the low 8 bits SSH reports (Windows `exit -1` reads 255). A Linux or
+  macOS foreground command is limited to 92 KiB (94,208 UTF-8 bytes) of text, checked before anything is sent
   (a bigger one is `not_started`, with no retry); for a bigger script, `upload_file` it and run the
   file.
 - **`get_job_status`:** without `wait_seconds` or `cursor` it answers at once with the last `tail_lines`
@@ -323,6 +323,7 @@ files on your Mac. The VMs themselves are throwaway: `reset_vm` undoes anything 
 | Guest | Desktop | Desktop-control server |
 | --- | --- | --- |
 | Windows | Windows 11 (ARM64), 1280x800, Edge | [cua-driver](https://github.com/trycua/cua) (over SSH) |
+| macOS | macOS 14 or newer, up to your Mac's, 1280x800, Safari and Google Chrome | [cua-driver](https://github.com/trycua/cua) (over SSH) |
 | Ubuntu | Ubuntu 24.04 or another release, XFCE on X11, 1280x800, Google Chrome; double-clicking a `.deb` installs it | [cua-driver](https://github.com/trycua/cua) (over SSH) |
 | Arch | Arch Linux ARM (rolling), XFCE on X11, 1280x800, Chromium; `sudo pacman -Syu --noconfirm <pkg>` | [cua-driver](https://github.com/trycua/cua) (over SSH) |
 
@@ -338,7 +339,7 @@ doing anything, and carry on past a failure (exit status 1 if any failed). Every
 
 | Command | Description |
 | --- | --- |
-| `agentpc create <image> [name] [--memory GB] [--cpus N] [--offline] [--open]` | Create a VM from `ubuntu`, `windows`, `macos`, `arch` or a version such as `ubuntu-22.04`; fetches Ubuntu and Arch images if missing. A name is up to 64 letters, digits, `.` `-` `_`. `--memory` is 2–64 GB, `--cpus` 1–16 (default 4); a non-default size boots cold instead of resuming. `--offline`: no internet or access to this Mac. `--open` (alias `--open-in-browser`): open the ready VM’s viewer in the Mac’s default browser; off by default |
+| `agentpc create <image> [name] [--memory GB] [--cpus N] [--offline] [--open]` | Create a VM from `ubuntu`, `windows`, `macos`, `arch` or a version such as `ubuntu-22.04`; fetches Ubuntu and Arch images if missing. A name is up to 64 letters, digits, `.` `-` `_`. `--memory` is 2–64 GB, `--cpus` 1–16 (default 4), for macOS at least 4 GB and 2; a non-default size boots cold instead of resuming. `--offline`: no internet or access to this Mac. `--open` (alias `--open-in-browser`): open the ready VM’s viewer in the Mac’s default browser; off by default |
 | `agentpc create --from <vm>/<label> [--name NAME] [image] [--memory GB] [--cpus N] [--offline] [--open]` | Create a VM from a checkpoint of another VM (running or stopped): a copy of its disk and firmware vars, booted cold, so `--memory`/`--cpus` are free. An image, if given, must be the source's. Its memory, port forwards and agentpc job records are not carried over; deleting the source or the checkpoint later doesn't affect it (deleting the source VM deletes its checkpoints, so create first). MCP: `create_vm` with `from_checkpoint` |
 | `agentpc list [--json]` (`ls`) | VMs and images; `--json` gives the same data as the MCP `list_vms` tool |
 | `agentpc info <name>` | Viewer URL (with the VNC password), SSH and VNC details, checkpoints, and on x86apps VMs how x86 programs run (`x86 programs: FEX, hardware\|emulated TSO`) |
@@ -374,7 +375,7 @@ doing anything, and carry on past a failure (exit status 1 if any failed). Every
 | `agentpc mcp-uninstall [clients…]` | Remove it from agents again |
 | `agentpc update [--check]` | Update to the latest release (checksum-verified; images and VMs are kept; `agentpc list` then marks images whose guest setup is older, and `agentpc image snapshot <image>` refreshes one). Alias: `upgrade`. If the binary's directory isn't writable, it suggests `sudo agentpc update` or reinstalling with `AGENTPC_INSTALL_DIR` |
 | `agentpc doctor` | Check prerequisites, with the macOS and QEMU versions (warns below macOS 15, where x86apps VMs get emulated TSO, and below QEMU 9.0) |
-| `agentpc clean [-n]` | Free disk space: downloads fetched again when needed (ISOs, cloud images, the ~830 MB Arch Linux ARM tarball), leftovers of interrupted builds, pulls or checkpoints, and other versions' TSO libraries. Never touches images or VMs, and keeps what a running build, pull or push uses ("kept …"); lists images no VM uses |
+| `agentpc clean [-n]` | Free disk space: downloads fetched again when needed (ISOs, cloud images, macOS restore images, the ~830 MB Arch Linux ARM tarball), leftovers of interrupted builds, pulls or checkpoints, and other versions' TSO libraries. Never touches images or VMs, and keeps what a running build, pull or push uses ("kept …"); lists images no VM uses |
 | `agentpc uninstall [--keep-data] [-y]` | Remove agentpc (see [Uninstalling](#uninstalling)) |
 | `agentpc completions <shell>` | Print tab completion for bash, zsh or fish, e.g. `agentpc completions zsh > ~/.zfunc/_agentpc` |
 
@@ -558,7 +559,8 @@ The guest login is `agent` / `agent` for the desktop and `sudo`; SSH takes only 
   when TSO is off.
 - **Agent-ready guests.** Each time a snapshot is captured, a prepare script turns off what
   interrupts unattended work (Windows SmartScreen, updates, first-run and tip pop-ups; Ubuntu's
-  background apt jobs; Arch's pacman timers) and installs Google Chrome on Ubuntu for
+  background apt jobs; Arch's pacman timers; macOS's automatic updates, security ones
+  included, and its screen lock) and installs Google Chrome on Ubuntu for
   cua-driver's browser tools (Arch's image ships Chromium).
 
 ## Troubleshooting & guest tips
@@ -575,6 +577,10 @@ The guest login is `agent` / `agent` for the desktop and `sudo`; SSH takes only 
   finishes. A pinned `…-YYYYMMDD` image can only be pulled.
 - **An image build or snapshot says the guest runs another cua-driver:** the image was built
   by a different agentpc version; rebuild it with `agentpc image build <image>`.
+- **After an update, macOS VMs:** restart your agent's session before it makes one, since an MCP
+  server started by an older agentpc doesn't know them. Before going back to a version without
+  macOS support, delete the macOS VMs and images (`agentpc rm`, `agentpc image rm`): it can't
+  read them.
 - **`agentpc update` can't write to its directory** (e.g. a root-owned `/usr/local/bin`): run
   `sudo agentpc update`, or reinstall there with `AGENTPC_INSTALL_DIR=<dir>`.
 
@@ -605,8 +611,9 @@ Mac's network (a VPN or proxy configured on the Mac applies to a VM's outbound t
   offline network drops every UDP datagram the guest sends, replies included.
 - **Corporate proxy / CA:** a guest inherits no proxy settings from the Mac. Set `HTTP_PROXY`
   and `HTTPS_PROXY` inside the guest, and import your corporate root CA with
-  `Import-Certificate` (Windows), `update-ca-certificates` (Ubuntu) or
-  `sudo trust anchor --store <cert>` (Arch).
+  `Import-Certificate` (Windows), `update-ca-certificates` (Ubuntu),
+  `sudo trust anchor --store <cert>` (Arch) or `sudo security add-trusted-cert -d -r trustRoot
+  -k /Library/Keychains/System.keychain <cert>` (macOS).
 
 ### Guest reboots
 
@@ -721,8 +728,9 @@ to arm64 as it runs; the kernel and desktop stay native. Run the program directl
 
 ### Hardware limits
 
-Guests have a fixed 1280x800 display, a 2D-only virtio GPU (no 3D/GPU acceleration; WebGL is
-software-rendered or unavailable), and no audio device.
+Guests have a fixed 1280x800 display, no audio device, and a 2D-only virtio GPU (no 3D/GPU
+acceleration; WebGL is software-rendered or unavailable). macOS VMs draw with Apple's
+paravirtual GPU instead.
 
 ## Uninstalling
 
@@ -760,6 +768,7 @@ To only reclaim disk space, `agentpc clean` deletes what can be downloaded again
   over HTTP, and an observed response cannot authenticate a different challenge.
 - macOS VMs have System Integrity Protection off, and SSH sessions in them may record the screen,
   control apps and read all files; apps may reach the Mac (`10.0.2.2`) without asking. This changes the guest only, never your Mac.
+  They install no updates by themselves, security ones included, and their screen never locks.
 - To keep agents unblocked, Windows VMs have UAC prompts, SmartScreen and Windows Update turned
   off. Don't use them for anything that needs those protections.
 - VMs can reach the internet and, through its gateway `10.0.2.2`, services on your Mac. Create

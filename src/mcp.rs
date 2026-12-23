@@ -135,7 +135,7 @@ Rules:
   connection_lost with effect_unknown false means the VM recorded its exit_code (it finished; output may
   be incomplete) and job_id is null. Commands are never retried for you; only
   recovery_action \"retry\" means it provably never ran. After a timeout the reply can take up to about 50
-  s longer while agentpc finishes and verifies its cleanup. A Linux foreground command is limited to
+  s longer while agentpc finishes and verifies its cleanup. A Linux or macOS foreground command is limited to
   92 KiB (94,208 UTF-8 bytes) of text, checked before anything is sent: upload_file a bigger script and
   run it.
 - Watching a job: get_job_status {name, id} answers at once with the log tail and a next_cursor.
@@ -1103,7 +1103,7 @@ impl Gateway {
                           verified (a command that had already exited keeps state exited and its code); the cancelling\n\
                           client usually never receives that reply, so find the run again with list_jobs and read it with\n\
                           get_job_status (stopped, stop_reason request_cancelled). A background start is detached and is\n\
-                          not stopped by cancellation: end it with stop_job. Commands are never retried. A Linux foreground command is\n\
+                          not stopped by cancellation: end it with stop_job. Commands are never retried. A Linux or macOS foreground command is\n\
                           limited to 92 KiB (94,208 UTF-8 bytes) of text, checked before sending (upload_file a bigger script and run it). For servers\n\
                           or anything slow,\n\
                           pass background: true -- it keeps running after the call, returns a job id, and you\n\
@@ -1175,7 +1175,8 @@ impl Gateway {
     #[tool(
         title = "Download file",
         description = "Copy a file or directory from a VM to this Mac. Symbolic links in a directory are kept\n\
-                          for macOS VMs (so an app keeps its signature) and followed for the others.",
+                          for macOS VMs (so an app keeps its signature), except that those leading out of the directory are left out and\n\
+                          named; for the others they are followed.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -1431,7 +1432,7 @@ impl Gateway {
                           run's job_id: the job and every\n\
                           process it started (on Linux, its systemd scope when the guest has a user manager, which\n\
                           processes that detached stay in, else the processes marked with the job and their\n\
-                          descendants; on Windows, its process tree).\n\
+                          descendants, as on macOS, best effort; on Windows, its process tree).\n\
                           get_job_status then reports it as stopped. For a job that already exited, it\n\
                           stops only what the job left running (a server it started) and keeps its exit code.",
         annotations(
@@ -1506,7 +1507,7 @@ impl Gateway {
     #[tool(
         title = "Read VM log",
         description = "Read the tail of a VM's log: the hypervisor's `qemu` log (boot/device errors) or the\n\
-                          guest's `serial` console. Useful when a VM won't boot or the desktop is unreachable.",
+                          guest's `serial` console (macOS VMs only have `qemu`). Useful when a VM won't boot or the desktop is unreachable.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn read_vm_log(&self, Parameters(a): Parameters<LogArgs>) -> CallToolResult {

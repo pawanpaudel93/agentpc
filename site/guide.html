@@ -229,7 +229,7 @@
               <li><strong>Image distribution.</strong> Ubuntu and Arch images are OCI artifacts on GitHub Container Registry: a compressed qcow2 split into 64 MB parts, downloaded in parallel and checksum-verified. A pull checks free disk space first; an interrupted one keeps its verified parts, and pulling again resumes from them. Every layer and the image config are checked against their manifest digest and size, and the joined disk must pass <code translate="no">qemu-img check</code> before it replaces the current image.</li>
               <li><strong>Dated image tags.</strong> An <code translate="no">image push</code> updates rolling tags but preserves an existing <code translate="no">…-YYYYMMDD</code> tag. A refreshed rolling image can therefore differ from the dated build. Publishers on different machines must serialize pushes for a new date unless the registry enforces immutable tags.</li>
               <li><strong>Pinned downloads.</strong> What an image build fetches is pinned and verified: FEX by tag and commit, the Ubuntu and Arch x86 root filesystems and cua-driver's installers and binaries by SHA-256, the Arch Linux ARM tarball by its signature, and Chrome from Google's signed apt repository. Builds and snapshots check that the guest runs the pinned cua-driver.</li>
-              <li><strong>Agent-ready guests.</strong> Each snapshot capture turns off what interrupts unattended work (SmartScreen, updates, first-run pop-ups, Ubuntu's background apt jobs, Arch's pacman timers) and installs Chrome on Ubuntu.</li>
+              <li><strong>Agent-ready guests.</strong> Each snapshot capture turns off what interrupts unattended work (SmartScreen, updates, first-run pop-ups, Ubuntu's background apt jobs, Arch's pacman timers, macOS's automatic updates, security ones included, and its screen lock) and installs Chrome on Ubuntu.</li>
               <li><strong>Arch build.</strong> A clone of the Ubuntu image installs the Arch Linux ARM tarball onto a blank second disk (systemd-boot, XFCE, Chromium, cua-driver); that disk becomes the image. The verified tarball is cached in <code translate="no">~/.agentpc/cache/alarm</code> for the next build.</li>
               <li><strong>x86apps build.</strong> FEX (pinned by tag and commit) is built from source as a static-pie, with a patch so x86 containers work, plus an x86 root filesystem: Ubuntu's as a squashfs the kernel mounts at boot, Arch Linux's unpacked so <code translate="no">fex-pacman</code> can add to it. QEMU for these VMs turns on the CPU's TSO mode (macOS 15+); agentpc tells FEX after each boot whether it got it.</li>
             </ul>
@@ -260,7 +260,7 @@
                 </tr>
                 <tr>
                   <td>Through a corporate proxy</td>
-                  <td>Guests inherit no proxy. Set <code translate="no">HTTP_PROXY</code>/<code translate="no">HTTPS_PROXY</code> in the guest and import your root CA (<code translate="no">Import-Certificate</code> on Windows, <code translate="no">update-ca-certificates</code> on Ubuntu, <code translate="no">sudo trust anchor --store &lt;cert&gt;</code> on Arch).</td>
+                  <td>Guests inherit no proxy. Set <code translate="no">HTTP_PROXY</code>/<code translate="no">HTTPS_PROXY</code> in the guest and import your root CA (<code translate="no">Import-Certificate</code> on Windows, <code translate="no">update-ca-certificates</code> on Ubuntu, <code translate="no">sudo trust anchor --store &lt;cert&gt;</code> on Arch, <code translate="no">sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain &lt;cert&gt;</code> on macOS).</td>
                 </tr>
               </tbody>
             </table>
@@ -373,7 +373,7 @@ Stop-Service wuauserv; Set-Service wuauserv -StartupType Disabled</code></pre>
               <code translate="no">sudo apt install docker.io</code> on Ubuntu, <code translate="no">sudo pacman -Syu --noconfirm docker &amp;&amp; sudo systemctl start docker</code> on Arch). x86 kernel modules don't run: it's translation, not an x86 machine.
             </p>
             <h3>Hardware limits</h3>
-            <p>Guests have a fixed 1280×800 display, a 2D-only GPU (no 3D acceleration; WebGL is software-rendered or unavailable) and no audio device.</p>
+            <p>Guests have a fixed 1280×800 display, no audio device and a 2D-only GPU (no 3D acceleration; WebGL is software-rendered or unavailable); macOS VMs draw with Apple's paravirtual GPU instead.</p>
           </section>
 
           <section class="doc-section" id="troubleshooting">
@@ -385,7 +385,7 @@ Stop-Service wuauserv; Set-Service wuauserv -StartupType Disabled</code></pre>
               <tbody>
                 <tr><td>Something's off with the setup</td><td><code translate="no">agentpc doctor</code></td></tr>
                 <tr><td>Can't tell what the VM is doing</td><td><code translate="no">agentpc screenshot &lt;name&gt;</code>, or open the viewer URL from <code translate="no">agentpc info &lt;name&gt;</code>.</td></tr>
-                <tr><td>VM won't boot</td><td>Read <code translate="no">qemu.log</code> and <code translate="no">serial.log</code> in <code translate="no">~/.agentpc/instances/&lt;name&gt;/</code> (MCP: <code translate="no">read_vm_log</code>).</td></tr>
+                <tr><td>VM won't boot</td><td>Read <code translate="no">qemu.log</code> and <code translate="no">serial.log</code> in <code translate="no">~/.agentpc/instances/&lt;name&gt;/</code> (MCP: <code translate="no">read_vm_log</code>); macOS VMs only have <code translate="no">qemu.log</code>.</td></tr>
                 <tr><td>VM is in a bad state</td><td><code translate="no">agentpc reset &lt;name&gt;</code></td></tr>
                 <tr><td>SSH dropped after a reboot</td><td><code translate="no">agentpc start &lt;name&gt;</code> waits until the desktop is ready again.</td></tr>
                 <tr><td><code translate="no">image build</code>/<code translate="no">pull</code>/<code translate="no">rm</code> refuses</td><td>VMs still use that image; <code translate="no">agentpc rm</code> them first. Build and rm also refuse while a running build uses the image (an Arch build runs in a clone of the Ubuntu image), and rm while a pull or snapshot of it runs: try again when it finishes. A pinned <code translate="no">…-YYYYMMDD</code> image can only be pulled.</td></tr>
@@ -403,7 +403,7 @@ Stop-Service wuauserv; Set-Service wuauserv -StartupType Disabled</code></pre>
               <li>Before handing out a viewer link, agentpc authenticates the local viewer with a fresh HMAC-SHA256 challenge. The private identity key is not returned over HTTP; a recorded response cannot authenticate a different challenge.</li>
               <li>The desktop-control servers inside VMs are unauthenticated; any process on your Mac can reach them.</li>
               <li>Each VM has its own VNC password. The viewer URL from <code translate="no">agentpc info</code> carries it in the URL fragment, so the browser viewer connects without a prompt. <code translate="no">--open</code> and <code translate="no">open_in_browser: true</code> open that same local viewer. Treat these links as credentials: do not share them, include them in logs, or capture the address bar in screenshots; browsers can retain visited URLs in history.</li>
-              <li>Guests use the fixed login <code translate="no">agent</code> / <code translate="no">agent</code> for the desktop and sudo; SSH takes only agentpc's key. Windows VMs have UAC prompts, SmartScreen and Windows Update turned off; macOS VMs have System Integrity Protection off.</li>
+              <li>Guests use the fixed login <code translate="no">agent</code> / <code translate="no">agent</code> for the desktop and sudo; SSH takes only agentpc's key. Windows VMs have UAC prompts, SmartScreen and Windows Update turned off; macOS VMs have System Integrity Protection, automatic updates (security ones included) and the screen lock off.</li>
               <li>VMs can reach the internet and your Mac through <code translate="no">10.0.2.2</code>. Use <code translate="no">--offline</code> for untrusted software.</li>
               <li>Treat VMs as throwaway sandboxes, not a place for secrets.</li>
             </ul>

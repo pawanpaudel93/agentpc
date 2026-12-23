@@ -195,8 +195,8 @@ enum Cmd {
     },
     /// Free disk space: downloaded ISOs and cloud images, and leftovers of interrupted work
     ///
-    /// Removes downloads fetched again when needed (Windows ISOs, cloud images, virtio drivers,
-    /// the Arch Linux ARM tarball), leftovers of interrupted builds, pulls, pushes and
+    /// Removes downloads fetched again when needed (Windows ISOs, macOS restore images, cloud
+    /// images, virtio drivers, the Arch Linux ARM tarball), leftovers of interrupted builds, pulls, pushes and
     /// checkpoints, and other agentpc versions' TSO libraries. Never touches images or VMs, and
     /// keeps what a running build, pull or push is using; lists images no VM uses.
     Clean {

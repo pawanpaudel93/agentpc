@@ -21,7 +21,7 @@ can run `agentpc mcp-install` (or install first: see README.md).
 | `list_jobs(name, limit?, cursor?)` | Find jobs again, newest id first, when a `job_id` was lost (a cancelled or disconnected `run_command`, a lost reply): per job its id, kind, state, exit code, stop reason and which records exist, never a command or output. `limit` 1 to 100 (default 20); `has_more` with `next_cursor` gives the next page. Read-only. See "Finding jobs again". |
 | `wait_for_service(name, guest_port, protocol?, timeout_seconds?, path?, expected_status?, job_id?)` | Wait until a TCP port accepts a connection, or an HTTP path answers its expected status, on the VM's own `127.0.0.1`. `timeout_seconds` 1 to 120 (default 30). Read-only: it never stops or restarts the service or a job. See "Waiting for a service". |
 | `stop_job(name, id)` | Stop a background job, or a foreground run's `job_id`, and everything it started (on Linux its systemd scope, which processes that detach stay in, when the guest has a user manager, else the processes marked with the job and their descendants, as on macOS; on Windows its process tree). For a job that already exited, it stops only what the job left running. |
-| `upload_file` / `download_file` | Copy files or folders between the Mac and a VM. To and from macOS VMs, folders keep their symbolic links, so an app keeps its signature. |
+| `upload_file` / `download_file` | Copy files or folders between the Mac and a VM. To and from macOS VMs, folders keep their symbolic links, so an app keeps its signature. A download leaves out links that lead out of the folder, and names them. |
 | `forward_port(name, guest_port, host_port?, protocol?)` | Reach a server in the VM from the Mac at `127.0.0.1:<host_port>` (a free port if omitted). TCP (default) is an SSH tunnel: reaches a server on the guest's own `127.0.0.1` (on macOS also `::1`, where `localhost` servers listen). `protocol: "udp"` is a QEMU host forward: the guest server must listen on `0.0.0.0`; not on offline VMs. Lasts until the VM stops. |
 | `list_forwards(name)` / `delete_forward(name, host_port, protocol?)` | List a VM's forwards (with protocol) / stop one. |
 | `read_vm_log(name, which, tail_lines?)` | Tail a VM's `qemu` or `serial` log when it won't boot or the desktop is unreachable. macOS VMs only have `qemu` (their helper's log). |
@@ -151,8 +151,8 @@ timeout does (bounded, identity-checked, never retried) and `request_cancelled` 
   (SIGKILL) of the server nothing is cleaned up; the job records stay in the VM for `list_jobs` and
   `get_job_status`. A disconnect starts cleanup up to about 5 s later (the MCP library drains first).
 
-A foreground command on Linux is limited to 92 KiB (94,208 bytes of UTF-8) of command text: it travels
-base64-encoded in one SSH command line and once more in an environment string, each capped by the kernel
+A foreground command on Linux or macOS is limited to 92 KiB (94,208 bytes of UTF-8) of command text: it travels
+base64-encoded in one SSH command line and once more in an environment string, each capped by Linux's kernel
 at 128 KiB. agentpc checks the size before sending anything: a bigger command comes back `not_started`
 with no `execution_id` and no `recovery_action` (the same command would fail again). For a bigger script,
 `upload_file` it and run the file. Background jobs are not held to this number.
@@ -297,7 +297,8 @@ that act, it is marked destructive, and driver updates inside a VM stay blocked.
   work (UDP forwards don't: its network drops the guest's UDP). Every VM's own address is
   `10.0.2.15`, so a service that advertises its address advertises the same one from each VM;
   peers elsewhere reach it only through a forward. A guest inherits no Mac
-  proxy; set `HTTP(S)_PROXY` and import a corporate CA in the guest itself.
+  proxy; set `HTTP(S)_PROXY` and import a corporate CA in the guest itself (macOS: `sudo
+  security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain <cert>`).
 - **Reboots** (Windows Update, some installers) drop SSH: call `start_vm` (it waits until the
   VM is ready again), then rerun the command. If its reply was `connection_lost` with
   `effect_unknown: true`, check it first with `get_job_status` and its `job_id`.
@@ -329,7 +330,8 @@ that act, it is marked destructive, and driver updates inside a VM stay blocked.
   x86 programs). For a paste block (`curl ... | sudo bash -s`), start `FEXBash` and paste it
   there: FEXBash's `sudo` keeps the command x86.
   `list_vms` shows `x86_tso`: `hardware` (fast; needs macOS 15+) or `emulated`.
-- Guests are 1280x800 with a 2D-only GPU (no acceleration) and no audio device.
+- Guests are 1280x800 with no audio device and a 2D-only GPU (no acceleration), except that macOS
+  draws with Apple's paravirtual GPU.
 
 ### Rules
 
