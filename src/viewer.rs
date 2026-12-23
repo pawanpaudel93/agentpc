@@ -392,7 +392,7 @@ pub fn ensure_running() -> Result<()> {
         ensure_novnc,
         || {
             use std::os::unix::process::CommandExt;
-            Command::new(std::env::current_exe()?)
+            Command::new(crate::host::current_exe()?)
                 .arg("__viewer")
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
