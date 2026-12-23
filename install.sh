@@ -224,7 +224,13 @@ install_qemu_linux() {
     if [ "$1" = sudo ]; then sudo apt-get update; else apt-get update; fi </dev/null ||
       warn "apt-get update failed; trying with the package lists already here."
   fi
-  "$@" </dev/null || warn "that failed; install the packages yourself, then run: agentpc doctor"
+  "$@" </dev/null && return
+  warn "that failed; install the packages yourself, then run: agentpc doctor"
+  if has pacman; then
+    warn "if pacman didn't find them, bring the system up to date first: sudo pacman -Syu"
+  elif has dnf && [ ! -e /etc/fedora-release ]; then
+    warn "RHEL and its rebuilds (Rocky, Alma, CentOS) don't package the QEMU agentpc needs."
+  fi
 }
 
 case "$OS" in

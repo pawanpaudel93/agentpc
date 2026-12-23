@@ -106,14 +106,17 @@ doesn't depend on the distribution.
 - **KVM.** VMs need `/dev/kvm`: virtualization turned on in the computer's firmware settings, or nested
   virtualization in a VM. If you may not use it, `agentpc doctor` says how to join the `kvm` group.
 - **QEMU 8.2 or newer** (Ubuntu 24.04, Debian 13). The installer gets it, with its UEFI firmware, `qemu-img`, the
-  OpenSSH client and `xz`, from `apt`, `dnf`, `pacman` or `zypper`. It prints the command before
+  OpenSSH client and `xz`, from `apt`, `dnf` (Fedora; RHEL and its rebuilds don't package this QEMU), `pacman` or `zypper`. It prints the command before
   running it; without one of these or `sudo` it says what to install.
 - **Claude Desktop** and VS Code are registered in `~/.config` (or `$XDG_CONFIG_HOME`).
 - Tested on x86_64 only so far, on an AMD processor; ARM64 Linux is built but untried.
 - VMs run on the computer's own processor type. The published Ubuntu and Arch images are ARM64;
   on an x86_64 computer, the first `agentpc create ubuntu` or `agentpc create arch` builds an
   x86_64 image instead (Arch is then Arch Linux itself, not Arch Linux ARM). Those run x86
-  programs directly, so they have no `x86apps` variants.
+  programs directly, so they have no `x86apps` variants. On ARM64 those need an ARMv8.4 processor,
+  which a Raspberry Pi or an Ampere Altra isn't.
+- **Disk.** Checkpoints, restores and VMs made from a checkpoint copy the VM's disk. On Btrfs and XFS
+  that is instant and free; on ext4 it takes the disk's size, and a running VM is paused meanwhile.
 - Windows images are built from the ISO for the computer's processor type: `agentpc image build
   windows` downloads Microsoft's x64 or ARM64 one. On x86_64 only 25H2 has a download; other
   releases need `--iso <path>`. Unpacking the drivers needs `xz`.
@@ -399,7 +402,7 @@ doing anything, and carry on past a failure (exit status 1 if any failed). Every
 | `agentpc mcp-install [clients…]` | Register the MCP server with agents (skips Claude Code when the plugin is installed; raises Codex's MCP timeouts so slow builds and boots don't trip it) |
 | `agentpc mcp-uninstall [clients…]` | Remove it from agents again |
 | `agentpc update [--check]` | Update to the latest release (checksum-verified; images and VMs are kept; `agentpc list` then marks images whose guest setup is older, and `agentpc image snapshot <image>` refreshes one). Alias: `upgrade`. If the binary's directory isn't writable, it suggests `sudo agentpc update` or reinstalling with `AGENTPC_INSTALL_DIR` |
-| `agentpc doctor` | Check prerequisites, with the macOS and QEMU versions (warns below macOS 15, where x86apps VMs get emulated TSO, and below QEMU 9.0) |
+| `agentpc doctor` | Check prerequisites, with the macOS and QEMU versions (warns below macOS 15, where x86apps VMs get emulated TSO, and below QEMU 9.0; on Linux QEMU below 8.2 is a failure) |
 | `agentpc clean [-n]` | Free disk space: downloads fetched again when needed (ISOs, cloud images, macOS restore images, the ~830 MB Arch Linux ARM tarball), leftovers of interrupted builds, pulls or checkpoints, and other versions' TSO libraries. Never touches images or VMs, and keeps what a running build, pull or push uses ("kept …"); lists images no VM uses |
 | `agentpc uninstall [--keep-data] [-y]` | Remove agentpc (see [Uninstalling](#uninstalling)) |
 | `agentpc completions <shell>` | Print tab completion for bash, zsh or fish, e.g. `agentpc completions zsh > ~/.zfunc/_agentpc` |
