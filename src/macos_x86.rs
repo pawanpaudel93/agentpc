@@ -464,7 +464,9 @@ fn signed_chunks(list: &[u8], key: &Number) -> Result<Vec<(u32, [u8; 32])>> {
         "the chunklist's signature is wrong"
     );
     Ok(body[HEADER..]
-        .chunks_exact(CHUNK)
+        .as_chunks::<CHUNK>()
+        .0
+        .iter()
         .map(|c| {
             (
                 u32::from_le_bytes(c[..4].try_into().unwrap()),

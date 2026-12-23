@@ -84,7 +84,7 @@ EOF
 
 install() {
   env -i HOME="$C/home" SHELL="${TEST_SHELL:-/bin/bash}" TMPDIR="$C" AGENTPC_VERSION=9.9.9 \
-    PATH="$BIN:$T/base" sh <install.sh >"$C/out" 2>&1
+    NEW="${NEW-}" PATH="$BIN:$T/base" sh <install.sh >"$C/out" 2>&1
 }
 ran() { grep -qxF "$1" "$C/log" || { cat "$C/log" >&2; fail "did not run: $1"; }; }
 installed() { [ -x "$C/home/.local/bin/agentpc" ] || fail "$1: no binary"; }
@@ -144,6 +144,13 @@ manager apt-get
 install || fail "no sudo"
 grep -q 'as root, run: apt-get install' "$C/out" || fail "no sudo: no advice"
 echo "ok   packages left to the user"
+
+# What the user's environment calls NEW isn't the installer's to delete.
+setup Linux x86_64
+mkdir "$C/home/mine"
+! NEW=$C/home/mine install || fail "installed without a release"
+[ -d "$C/home/mine" ] || fail "deleted what \$NEW named"
+echo "ok   a failed download"
 
 # Ctrl-C while sudo asks for the password ends the installer.
 setup Linux x86_64

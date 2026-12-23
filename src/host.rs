@@ -177,7 +177,10 @@ pub fn copies_are_free(dir: &Path) -> bool {
     if MACOS {
         return true;
     }
-    let probe = dir.join(format!(".clone-probe-{}", std::process::id()));
+    // One of its own for each call: calls that overlap would delete each other's.
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let probe = dir.join(format!(".clone-probe-{}-{n}", std::process::id()));
     let copy = probe.with_extension("copy");
     let cloned = std::fs::write(&probe, [1; 4096]).is_ok()
         && std::process::Command::new("cp")

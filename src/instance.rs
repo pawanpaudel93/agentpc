@@ -1161,7 +1161,15 @@ mod tests {
             assert!(e.contains(&format!("port {port} is in use")), "{e}");
             assert!(!super::port_free(port));
             drop(l);
-            super::require_port_free(port).unwrap();
+            // A process another test is just starting can still hold a copy of the socket.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !super::port_free(port) {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "port {port} stays taken"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
         }
     }
 

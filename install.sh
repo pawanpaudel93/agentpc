@@ -75,6 +75,7 @@ URL="https://github.com/$REPO/releases/download/v$VERSION/$ASSET"
 
 # --- download + verify -----------------------------------------------------
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/agentpc-install.XXXXXX")
+NEW= # not one from the user's environment, which the trap would delete
 trap 'rm -rf "$TMP" ${NEW:+"$NEW"}' EXIT
 trap 'exit 130' INT TERM
 

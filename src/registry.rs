@@ -101,6 +101,8 @@ pub fn push(image: &Image) -> Result<()> {
     let mut info = image::read_info(image).with_context(|| {
         format!("{image} has no version info; run: {cmd} image snapshot {image}")
     })?;
+    // The tag names this computer's processor type; a `~/.agentpc` can come from another one.
+    image::require_host_arch(image, &info.arch)?;
     let work = cache_dir().join(format!("push-{image}"));
     let _ = std::fs::remove_dir_all(&work);
     std::fs::create_dir_all(&work)?;

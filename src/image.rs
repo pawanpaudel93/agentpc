@@ -1638,7 +1638,7 @@ pub(crate) fn find_windows_iso(version: &str, iso: Option<PathBuf>) -> Option<Pa
 fn iso_is_for(name: &str, arch: Arch) -> bool {
     match arch {
         Arch::Arm64 => name.contains("a64fre") || name.contains("arm64"),
-        Arch::X86_64 => name.contains("x64"),
+        Arch::X86_64 => ["x64", "amd64", "x86_64"].iter().any(|n| name.contains(n)),
     }
 }
 
@@ -2108,7 +2108,7 @@ fn fat_disk(img: &Path, label: &str, size: usize, files: &[(String, Vec<u8>)]) -
 pub(crate) fn fix_dot_entries(disk: &mut [u8]) {
     // Older kinds of FAT have a size for their tables here, and no cluster for the root.
     let fat32 = disk[22..24] == [0, 0];
-    for sector in disk.chunks_exact_mut(512) {
+    for sector in disk.as_chunks_mut::<512>().0 {
         // A long name's entry (attributes 0x0f), the short one, then the same for `..`.
         if !(sector.starts_with(b"\x41.\0\0")
             && sector[11] == 0x0f
@@ -2471,7 +2471,9 @@ mod tests {
         // A folder starts with itself and its parent, which is 0 for the root.
         let disk = std::fs::read(&img).unwrap();
         let parents: Vec<u8> = disk
-            .chunks_exact(512)
+            .as_chunks::<512>()
+            .0
+            .iter()
             .filter(|s| s.starts_with(b".          ") && s[32..].starts_with(b"..         "))
             .map(|s| s[32 + 26])
             .collect();
@@ -2488,6 +2490,8 @@ mod tests {
             ("26200.6584_client_consumer_x64fre_en-us.iso", Arch::X86_64),
             ("win11_24h2_english_arm64.iso", Arch::Arm64),
             ("win11_25h2_english_x64.iso", Arch::X86_64),
+            ("win11_24h2_amd64.iso", Arch::X86_64),
+            ("win11_24h2_x86_64.iso", Arch::X86_64),
         ] {
             for a in [Arch::Arm64, Arch::X86_64] {
                 assert_eq!(iso_is_for(name, a), a == arch, "{name}");

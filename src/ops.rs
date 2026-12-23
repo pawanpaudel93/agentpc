@@ -1763,6 +1763,13 @@ fn checkpoint_saved_text(label: &str, name: &str, memory: bool, flush: &Flush) -
 pub fn checkpoint(inst: &Instance, label: &str) -> Result<String> {
     let _lock = inst.lock()?;
     let dir = checkpoint_dir(inst, label)?;
+    // Sibling that can't be a valid label (labels never start with a dot), so `v1` and
+    // `v1.2` get distinct temps — `with_extension("partial")` would collide them.
+    let tmp = inst
+        .dir
+        .join("checkpoints")
+        .join(format!(".partial-{label}"));
+    let _ = std::fs::remove_dir_all(&tmp); // before the space check: it can be large
     // A checkpoint clones the disk and, for a running VM, writes a RAM-sized state file.
     let (mem_gb, _) = inst.size();
     ensure_space_to_copy(&inst.disk(), u64::from(mem_gb) + 2, "checkpoint")?;
@@ -1775,13 +1782,6 @@ pub fn checkpoint(inst: &Instance, label: &str) -> Result<String> {
             inst.name
         );
     }
-    // Sibling that can't be a valid label (labels never start with a dot), so `v1` and
-    // `v1.2` get distinct temps — `with_extension("partial")` would collide them.
-    let tmp = inst
-        .dir
-        .join("checkpoints")
-        .join(format!(".partial-{label}"));
-    let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp)?;
     let copy = || -> Result<()> {
         if inst.os.in_vz() && !inst.running() {
@@ -1848,17 +1848,18 @@ pub fn restore(inst: &Instance, label: &str) -> Result<String> {
     if !inst.running() {
         check_may_run(inst)?;
     }
-    // No more than the copy: going back to a checkpoint is also a way to free space.
-    ensure_space_to_copy(&dir.join(inst.os.disk_name()), 0, "restore")?;
-    // Copy into a temp in the same dir (a clone on APFS), then rename over the live files, so an
-    // interrupted restore can't leave a half-written disk. The VM runs on until the copies are
-    // whole: one that fails must not cost the user what was running.
+    // What an interrupted restore left goes first: it can hold the space this one needs.
     let disk_tmp = inst.dir.join(".disk.restore");
     let vars_tmp = inst.dir.join(".vars.restore.fd");
     let _ = std::fs::remove_file(&disk_tmp);
     // An interrupted restore of agentpc 0.1.12 and older left this one.
     let _ = std::fs::remove_file(inst.dir.join(".disk.restore.qcow2"));
     let _ = std::fs::remove_file(&vars_tmp);
+    // No more than the copy: going back to a checkpoint is also a way to free space.
+    ensure_space_to_copy(&dir.join(inst.os.disk_name()), 0, "restore")?;
+    // Copy into a temp in the same dir (a clone on APFS), then rename over the live files, so an
+    // interrupted restore can't leave a half-written disk. The VM runs on until the copies are
+    // whole: one that fails must not cost the user what was running.
     let copied = (|| -> Result<()> {
         std::fs::copy(dir.join(inst.os.disk_name()), &disk_tmp)?;
         std::fs::copy(dir.join("vars.fd"), &vars_tmp)?;
@@ -2709,6 +2710,12 @@ mod tests {
             .spawn()
             .unwrap();
         let pid = vm.id();
+        // Linux shows a process that has just started without its command line for a moment.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !crate::host::command_line(pid as i32).is_ok_and(|c| c.contains("__vz-run")) {
+            assert!(Instant::now() < deadline, "the stand-in did not start");
+            std::thread::sleep(Duration::from_millis(5));
+        }
         std::fs::write(inst.pid_file(), pid.to_string()).unwrap();
         let forwards = dir.join("forwards");
         std::fs::create_dir_all(&forwards).unwrap();
