@@ -121,6 +121,27 @@ const WINDOWS_X86_64_SETUP: &[(&str, &str)] = &[
     ),
 ];
 
+/// What a macOS guest on an x86_64 computer has instead in `setup.sh`: QEMU's name for it, SIP
+/// turned off by the boot loader, which csrutil can call a custom configuration, and cua-driver's
+/// x86_64 build.
+const MACOS_X86_64: &[(&str, &str)] = &[
+    ("sysctl -n hw.model", "sysctl -n kern.hv_vmm_present"),
+    ("VirtualMac*)", "1)"),
+    (
+        r#"*"status: disabled"*)"#,
+        r#"*"status: disabled"* | *"Filesystem Protections: disabled"*)"#,
+    ),
+    ("darwin-arm64", "darwin-x86_64"),
+    (
+        "48bb0dc46477455691a75ecea442ea2b9fb6b65151c93b8aad7ce194b64a8818",
+        "ba2cd2959b79e38bc929cbfffb5858abc5dac0e621abc43f7bdfbe329fba2c93",
+    ),
+];
+
+pub(crate) fn macos_setup(arch: Arch) -> String {
+    for_arch(arch, crate::macos::SETUP, MACOS_X86_64)
+}
+
 fn windows_answers(arch: Arch) -> String {
     for_arch(arch, WIN_AUTOUNATTEND, WINDOWS_X86_64)
 }
@@ -1091,7 +1112,7 @@ pub fn base_setup_id(image: &Image) -> String {
         Os::Ubuntu => h.update(ubuntu_user_data(Arch::HOST)),
         Os::Arch => h.update(arch_build(Arch::HOST)),
         Os::Macos => {
-            h.update(crate::macos::SETUP);
+            h.update(macos_setup(Arch::HOST));
             if !image.os.in_vz() {
                 crate::macos_x86::add_setup_id(&mut h);
             }
@@ -2313,6 +2334,7 @@ mod tests {
         assert_eq!(arch_build(Arch::Arm64), ARCH_BUILD);
         assert_eq!(windows_answers(Arch::Arm64), WIN_AUTOUNATTEND);
         assert_eq!(windows_oem(Arch::Arm64)[1].1, WIN_SETUP);
+        assert_eq!(macos_setup(Arch::Arm64), crate::macos::SETUP);
         for (text, pairs) in [
             (UBUNTU_USER_DATA, UBUNTU_X86_64),
             (UBUNTU_PREPARE, UBUNTU_X86_64_PREPARE),
@@ -2320,6 +2342,7 @@ mod tests {
             (ARCH_BUILD, ARCH_X86_64_BUILD),
             (WIN_AUTOUNATTEND, WINDOWS_X86_64),
             (WIN_SETUP, WINDOWS_X86_64_SETUP),
+            (crate::macos::SETUP, MACOS_X86_64),
         ] {
             let fitted = for_arch(Arch::X86_64, text, pairs);
             for (from, to) in pairs {

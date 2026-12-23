@@ -498,7 +498,12 @@ fn launch(
         .arg("-pidfile")
         .arg(inst.pid_file())
         .args(extra);
-    spawn(inst, cmd, Duration::from_secs(30))
+    let started = spawn(inst, cmd, Duration::from_secs(30));
+    if inst.os == Os::Macos {
+        // QEMU has read it.
+        let _ = std::fs::remove_file(crate::macos_x86::smc_config(inst));
+    }
+    started
 }
 
 /// Run a VM's process in the background, logging to `qemu.log`, and wait up to `limit` for its
@@ -650,8 +655,15 @@ pub fn stop(inst: &Instance) -> Result<()> {
 /// Reserve time for QMP quit and SIGKILL observation rather than timing out a blocking stop.
 pub fn stop_until(inst: &Instance, deadline: Instant) -> Result<()> {
     let Some(pid) = inst.pid() else { return Ok(()) };
+    // Telling macOS over SSH takes a login; a power button only a moment.
+    let ask = Duration::from_secs(if inst.os == Os::Macos && !inst.os.in_vz() {
+        15
+    } else {
+        1
+    });
     if !stop_before(
         deadline,
+        ask,
         || inst.running(),
         |command, deadline| {
             if command == "system_powerdown" {
@@ -673,6 +685,7 @@ pub fn stop_until(inst: &Instance, deadline: Instant) -> Result<()> {
 
 fn stop_before(
     deadline: Instant,
+    ask: Duration,
     running: impl Fn() -> bool,
     mut signal: impl FnMut(&str, Instant) -> Result<()>,
     force: impl FnOnce(),
@@ -684,10 +697,7 @@ fn stop_before(
         .checked_sub(Duration::from_secs(2))
         .unwrap_or(force_at);
     if Instant::now() < quit_at {
-        let _ = signal(
-            "system_powerdown",
-            quit_at.min(Instant::now() + Duration::from_secs(1)),
-        );
+        let _ = signal("system_powerdown", quit_at.min(Instant::now() + ask));
     }
     if wait_until(&running, quit_at) {
         return true;
@@ -975,6 +985,7 @@ mod tests {
         let forced = Cell::new(false);
         let stopped = stop_before(
             deadline,
+            Duration::from_secs(1),
             || up.get(),
             |cmd, _| {
                 sent.borrow_mut().push(cmd.to_string());

@@ -710,8 +710,7 @@ An x86_64 computer needs:
 - KVM set to ignore unknown processor registers: `echo 'options kvm ignore_msrs=1' | sudo tee
   /etc/modprobe.d/agentpc-kvm.conf`, then restart;
 - the 64-character key from your Apple computer's SMC chip, in `~/.agentpc/apple-smc-key` or
-  `$AGENTPC_APPLE_SMC_KEY`. agentpc doesn't include it. It is on QEMU's command line, so other
-  users of the computer can see it while a VM runs.
+  `$AGENTPC_APPLE_SMC_KEY`. agentpc doesn't include it.
 
 ```sh
 agentpc image build macos --accept-apple-license   # macOS 15; macos-26 is the only other release

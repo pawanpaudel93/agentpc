@@ -95,11 +95,11 @@ pub fn smc_key() -> Result<String> {
     valid_smc_key(text.trim()).map(str::to_string)
 }
 
-/// It goes into a QEMU option, where a comma would end it.
+/// It goes into QEMU's configuration, where a quote would end it.
 fn valid_smc_key(key: &str) -> Result<&str> {
     ensure!(
-        key.len() == 64 && key.bytes().all(|b| b.is_ascii_graphic() && b != b','),
-        "the Apple SMC key must be 64 characters without spaces or commas; this one has {}",
+        key.len() == 64 && key.bytes().all(|b| b.is_ascii_graphic() && b != b'"'),
+        "the Apple SMC key must be 64 characters without spaces or quotes; this one has {}",
         key.chars().count()
     );
     Ok(key)
@@ -122,11 +122,17 @@ pub fn claim_run(inst: &Instance) -> Result<std::fs::File> {
     let others: Vec<String> = std::fs::read_dir(crate::instance::instances_dir())?
         .flatten()
         .filter_map(|e| Instance::load(&e.file_name().to_string_lossy()).ok())
-        .filter(|i| i.os == inst.os && i.name != inst.name && i.running())
+        .filter(|i| i.os == inst.os && i.name != inst.name && (i.running() || being_built(i)))
         .map(|i| i.name)
         .collect();
     check_running(&others)?;
     Ok(lock)
+}
+
+/// Whether `inst` is the VM of an image build or snapshot under way, which holds the image's lock.
+/// It restarts several times, and must find its place still free.
+fn being_built(inst: &Instance) -> bool {
+    inst.name.starts_with('_') && crate::instance::try_image_lock(&inst.image).is_none()
 }
 
 fn check_running(others: &[String]) -> Result<()> {
@@ -152,12 +158,24 @@ fn check_msrs(setting: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The SMC in QEMU's configuration format, there only while QEMU starts. On the command line every
+/// user of the computer could read the key, and QEMU repeats a refused option in its log.
+pub fn smc_config(inst: &Instance) -> PathBuf {
+    inst.dir.join("smc.cfg")
+}
+
+fn smc_config_text(key: &str) -> String {
+    format!("[device \"smc\"]\n  driver = \"isa-applesmc\"\n  osk = \"{key}\"\n")
+}
+
 /// QEMU's options for a macOS VM: a processor macOS knows on every host, the SMC, a display its
 /// firmware driver can draw on, and the disk.
 pub fn qemu_args(inst: &Instance) -> Result<Vec<String>> {
+    let smc = smc_config(inst);
+    crate::instance::write_private(&smc, &smc_config_text(&smc_key()?))?;
     Ok(vec![
-        "-device".into(),
-        format!("isa-applesmc,osk={}", smc_key()?),
+        "-readconfig".into(),
+        smc.display().to_string(),
         "-smbios".into(),
         "type=2".into(),
         "-device".into(),
@@ -210,14 +228,33 @@ fn steady_khz(kept: Option<u64>, measured: u64) -> u64 {
         .unwrap_or(measured)
 }
 
+/// A clock that the correction of the computer's time never speeds up or slows down, unlike
+/// `Instant`: a rate measured during one would be off by more than `steady_khz` allows.
+#[cfg(target_arch = "x86_64")]
+fn raw_nanos() -> u128 {
+    #[repr(C)]
+    struct Timespec {
+        sec: i64,
+        nsec: i64,
+    }
+    unsafe extern "C" {
+        fn clock_gettime(clock: i32, time: *mut Timespec) -> i32;
+    }
+    const CLOCK_MONOTONIC_RAW: i32 = 4;
+    let mut t = Timespec { sec: 0, nsec: 0 };
+    // SAFETY: fills in the struct, laid out as x86_64 Linux's `timespec`.
+    unsafe { clock_gettime(CLOCK_MONOTONIC_RAW, &mut t) };
+    t.sec as u128 * 1_000_000_000 + t.nsec as u128
+}
+
 #[cfg(target_arch = "x86_64")]
 fn measure_tsc_khz() -> u64 {
     // SAFETY: RDTSC only reads a counter, and every x86_64 processor has it.
     let ticks = || unsafe { core::arch::x86_64::_rdtsc() };
-    let (from, start) = (Instant::now(), ticks());
+    let (from, start) = (raw_nanos(), ticks());
     std::thread::sleep(Duration::from_millis(500));
-    let (took, end) = (from.elapsed(), ticks());
-    (u128::from(end - start) * 1_000_000 / took.as_nanos()) as u64
+    let (took, end) = (raw_nanos() - from, ticks());
+    (u128::from(end - start) * 1_000_000 / took) as u64
 }
 
 #[cfg(not(target_arch = "x86_64"))]
@@ -841,7 +878,11 @@ pub fn build(inst: &Instance, recovery: &Path) -> Result<()> {
     })?;
     check_version(inst)?;
     log!("installing the desktop driver");
-    crate::image::run_guest_script(inst, crate::macos::SETUP, "setup")?;
+    crate::image::run_guest_script(
+        inst,
+        &crate::image::macos_setup(crate::host::Arch::X86_64),
+        "setup",
+    )?;
     // From a fresh login the driver starts with its permissions, as it will in every VM.
     qemu::stop(inst)?;
     qemu::start(inst, &[])?;
@@ -1120,16 +1161,20 @@ mod tests {
     }
 
     #[test]
-    fn an_smc_key_must_fit_a_qemu_option() {
+    fn an_smc_key_must_fit_qemus_configuration() {
         assert!(valid_smc_key(&"k".repeat(64)).is_ok());
         for bad in [
             "",
             "short",
             &"k".repeat(65),
-            &format!("{},", "k".repeat(63)),
+            &format!("{}\"", "k".repeat(63)),
         ] {
             assert!(valid_smc_key(bad).is_err(), "{bad}");
         }
+        assert_eq!(
+            smc_config_text("k"),
+            "[device \"smc\"]\n  driver = \"isa-applesmc\"\n  osk = \"k\"\n"
+        );
     }
 
     #[test]
