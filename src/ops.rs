@@ -92,7 +92,11 @@ pub fn download(inst: &Instance, guest: &str, host: &Path) -> Result<String> {
     if inst.os == Os::Macos && is_guest_folder(ssh(inst, &crate::guest::is_folder(guest))?)? {
         let dest = folder_target(host, last_component(guest));
         let pack = guest_command(inst, &crate::guest::pack_folder(guest));
-        left_out = left_out_text(&unpack_untrusted(pack, &dest)?);
+        left_out = left_out_text(&unpack_untrusted(
+            pack,
+            &dest,
+            &crate::instance::cache_dir(),
+        )?);
     } else {
         scp(
             inst,
@@ -160,15 +164,16 @@ fn folder_target(to: &Path, name: &str) -> PathBuf {
 /// Unpack the tar of a folder that `pack` writes as the folder `dest`, or into it if it exists.
 /// The guest is untrusted: a link of its that led out of the folder would send a later download
 /// to any file of this Mac's, or a later upload any file to a VM. So everything is unpacked
-/// apart first, and such links are left out. Returns them, with where they led.
-fn unpack_untrusted(pack: Command, dest: &Path) -> Result<Vec<(PathBuf, PathBuf)>> {
-    let into = dest.is_dir();
-    let near = if into {
-        dest
-    } else {
-        dest.parent().context("no folder to copy to")?
-    };
-    let apart = Unpacked::new(near)?;
+/// apart first, in `apart` and never near `dest` (where an interrupted copy would leave such
+/// links), and they are left out. Returns them, with where they led.
+fn unpack_untrusted(pack: Command, dest: &Path, apart: &Path) -> Result<Vec<(PathBuf, PathBuf)>> {
+    if dest.exists() && !dest.is_dir() {
+        bail!("{} is a file, and a folder is copied", dest.display());
+    }
+    if !dest.parent().is_none_or(Path::is_dir) {
+        bail!("no folder to copy to: {}", dest.display());
+    }
+    let apart = Unpacked::new(apart)?;
     let mut unpack = local_tar();
     unpack.arg("-xf").arg("-").arg("-C").arg(&apart.0);
     pipe(pack, unpack)?;
@@ -177,25 +182,33 @@ fn unpack_untrusted(pack: Command, dest: &Path) -> Result<Vec<(PathBuf, PathBuf)
     for (link, _) in &mut out {
         *link = link.strip_prefix(&apart.0).unwrap_or(link).to_path_buf();
     }
-    if into {
+    // Moved if it can be, else copied: into a folder that is there, or to another volume.
+    if dest.is_dir() || std::fs::rename(&apart.0, dest).is_err() {
+        if !dest.is_dir() {
+            std::fs::create_dir(dest).with_context(|| format!("create {}", dest.display()))?;
+        }
         let (mut pack, mut unpack) = (local_tar(), local_tar());
         pack.arg("-cf").arg("-").arg("-C").arg(&apart.0).arg(".");
         unpack.arg("-xf").arg("-").arg("-C").arg(dest);
         pipe(pack, unpack)?;
-    } else {
-        std::fs::rename(&apart.0, dest).with_context(|| format!("create {}", dest.display()))?;
     }
     Ok(out)
 }
 
-/// A new hidden folder in `near`, removed again unless it was moved away.
+/// A new folder `copy-<pid>.<n>`, removed again unless it was moved away.
 struct Unpacked(PathBuf);
 
 impl Unpacked {
-    fn new(near: &Path) -> Result<Self> {
+    fn new(within: &Path) -> Result<Self> {
         static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        std::fs::create_dir_all(within)?;
+        for e in std::fs::read_dir(within)?.flatten() {
+            if unpacked_in_use(&e.file_name().to_string_lossy()) == Some(false) {
+                remove_unpacked(&e.path());
+            }
+        }
         let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let dir = near.join(format!(".agentpc-copy.{}.{n}", std::process::id()));
+        let dir = within.join(format!("copy-{}.{n}", std::process::id()));
         std::fs::create_dir(&dir).with_context(|| format!("create {}", dir.display()))?;
         Ok(Self(dir))
     }
@@ -204,16 +217,26 @@ impl Unpacked {
 impl Drop for Unpacked {
     fn drop(&mut self) {
         if self.0.is_dir() {
-            // A folder that can't be written can't be emptied.
-            let _ = Command::new("/bin/chmod")
-                .arg("-R")
-                .arg("u+rwx")
-                .arg(&self.0)
-                .stderr(std::process::Stdio::null())
-                .status();
-            let _ = std::fs::remove_dir_all(&self.0);
+            remove_unpacked(&self.0);
         }
     }
+}
+
+/// Whether the process that made the folder `name` still runs, if it is one of `Unpacked`'s.
+pub fn unpacked_in_use(name: &str) -> Option<bool> {
+    let (pid, _) = name.strip_prefix("copy-")?.split_once('.')?;
+    Some(pid_alive(pid.parse().ok()?))
+}
+
+/// Delete such a folder, even what the guest made unwritable (which can't be emptied).
+pub fn remove_unpacked(dir: &Path) {
+    let _ = Command::new("/bin/chmod")
+        .arg("-R")
+        .arg("u+rwx")
+        .arg(dir)
+        .stderr(Stdio::null())
+        .status();
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Delete every link in `dir`, a folder `depth` levels into a copied one, that leads (or once
@@ -226,8 +249,9 @@ fn drop_links_out(dir: &Path, depth: usize, out: &mut Vec<(PathBuf, PathBuf)>) -
         let all = std::fs::Permissions::from_mode(mode.mode() | 0o700);
         std::fs::set_permissions(dir, all)?;
     }
-    for e in std::fs::read_dir(dir)? {
-        let e = e?;
+    // Listed whole first: a folder that changes while it is read may skip some.
+    let entries: Vec<_> = std::fs::read_dir(dir)?.collect::<std::io::Result<_>>()?;
+    for e in entries {
         let kind = e.file_type()?;
         if kind.is_dir() {
             drop_links_out(&e.path(), depth + 1, out)?;
@@ -2393,9 +2417,16 @@ mod tests {
         };
         let is_link = |p: PathBuf| p.symlink_metadata().is_ok();
         let dest = mac.join("out");
+        let apart = root.join("cache");
+        // What an interrupted copy of a process that is gone left there.
+        let mut gone = Command::new("true").spawn().unwrap();
+        gone.wait().unwrap();
+        let stale = apart.join(format!("copy-{}.0", gone.id()));
+        std::fs::create_dir_all(&stale).unwrap();
+        symlink(&home, stale.join("abs")).unwrap();
         // As a new folder, then into the one that is there.
         for _ in 0..2 {
-            let mut out = unpack_untrusted(pack(&vm), &dest).unwrap();
+            let mut out = unpack_untrusted(pack(&vm), &dest, &apart).unwrap();
             out.sort();
             let names: Vec<_> = out.iter().map(|(l, _)| l.to_str().unwrap()).collect();
             assert_eq!(names, ["abs", "dir", "fixed/etc", "sub/up"]);
@@ -2414,13 +2445,22 @@ mod tests {
         std::fs::create_dir_all(&second).unwrap();
         std::fs::write(second.join("private"), "EVIL").unwrap();
         let to = folder_target(&dest, "dir");
-        assert!(unpack_untrusted(pack(&second), &to).unwrap().is_empty());
+        assert!(
+            unpack_untrusted(pack(&second), &to, &apart)
+                .unwrap()
+                .is_empty()
+        );
         let kept = std::fs::read_to_string(home.join("private")).unwrap();
         assert_eq!(kept, "original");
         assert!(dest.join("dir/private").is_file());
         // A parent that isn't there, or a failed copy, leaves nothing behind.
-        assert!(unpack_untrusted(pack(&vm), &mac.join("no/such")).is_err());
-        assert!(unpack_untrusted(pack(&mac.join("nothing")), &mac.join("new")).is_err());
+        assert!(unpack_untrusted(pack(&vm), &mac.join("no/such"), &apart).is_err());
+        assert!(unpack_untrusted(pack(&mac.join("nothing")), &mac.join("new"), &apart).is_err());
+        // Nor does it touch a file of the folder's name.
+        let file = dest.join("dir/private");
+        assert!(unpack_untrusted(pack(&second), &file, &apart).is_err());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "EVIL");
+        assert_eq!(std::fs::read_dir(&apart).unwrap().count(), 0);
         let left: Vec<_> = std::fs::read_dir(&mac).unwrap().flatten().collect();
         assert_eq!(left.len(), 1, "{left:?}");
         let _ = std::fs::set_permissions(dest.join("fixed"), PermissionsExt::from_mode(0o755));

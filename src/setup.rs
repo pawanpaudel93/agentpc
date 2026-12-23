@@ -760,9 +760,11 @@ pub fn clean(dry_run: bool) -> Result<String> {
         }
         let pull = name.strip_prefix("pull-").and_then(|i| i.parse().ok());
         let push = name.strip_prefix("push-").and_then(|i| i.parse().ok());
+        let copy = crate::ops::unpacked_in_use(&name);
         let live = match (&pull, &push) {
             (Some(i), _) => held.image_busy(i),
             (_, Some(i)) => held.busy(&crate::registry::push_lock(i)),
+            _ if copy.is_some() => copy == Some(true),
             // Cloud images, ISOs and drivers a running build may be reading.
             _ => building,
         };
@@ -772,6 +774,8 @@ pub fn clean(dry_run: bool) -> Result<String> {
         }
         let why = if pull.is_some() || push.is_some() {
             "leftover from an interrupted pull or push"
+        } else if copy.is_some() {
+            "leftover from an interrupted download from a VM"
         } else if [".iso", ".img", ".ipsw", ".ipsw.part"]
             .iter()
             .any(|e| name.ends_with(e))
