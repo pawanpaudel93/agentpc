@@ -6,12 +6,12 @@
     <title>agentpc — Desktop VMs for AI Agents on Mac and Linux</title>
     <meta
       name="description"
-      content="Run resettable Windows, macOS, Ubuntu and Arch desktop VMs on your Apple Silicon Mac or Linux computer. Connect Claude Code, Codex and other AI agents through MCP."
+      content="Run resettable Windows, Ubuntu and Arch desktop VMs on your Apple Silicon Mac or Linux computer, and macOS VMs on a Mac. Connect Claude Code, Codex and other AI agents through MCP."
     />
     <meta property="og:title" content="agentpc — Desktop VMs for AI Agents on Mac and Linux" />
     <meta
       property="og:description"
-      content="Run resettable Windows, macOS, Ubuntu and Arch desktop VMs on your Apple Silicon Mac or Linux computer. Connect Claude Code, Codex and other AI agents through MCP."
+      content="Run resettable Windows, Ubuntu and Arch desktop VMs on your Apple Silicon Mac or Linux computer, and macOS VMs on a Mac. Connect Claude Code, Codex and other AI agents through MCP."
     />
     <meta property="og:type" content="website" />
     <meta property="og:image" content="https://agentpc.pawanpaudel.com.np/og.png" />
@@ -19,7 +19,7 @@
     <meta property="og:url" content="https://agentpc.pawanpaudel.com.np/" />
     <link rel="canonical" href="https://agentpc.pawanpaudel.com.np/" />
     <meta name="twitter:title" content="agentpc — Desktop VMs for AI Agents on Mac and Linux" />
-    <meta name="twitter:description" content="Run resettable Windows, macOS, Ubuntu and Arch desktop VMs on your Apple Silicon Mac or Linux computer. Connect Claude Code, Codex and other AI agents through MCP." />
+    <meta name="twitter:description" content="Run resettable Windows, Ubuntu and Arch desktop VMs on your Apple Silicon Mac or Linux computer, and macOS VMs on a Mac. Connect Claude Code, Codex and other AI agents through MCP." />
     <meta name="twitter:image" content="https://agentpc.pawanpaudel.com.np/og.png" />
     <meta property="og:image:alt" content="agentpc — desktop VMs for AI agents" />
     <meta name="theme-color" content="#1b1f4b" />
@@ -31,7 +31,7 @@
       "@context": "https://schema.org",
       "@type": "SoftwareSourceCode",
       "name": "agentpc",
-      "description": "Run resettable Windows, macOS, Ubuntu and Arch desktop VMs on your Apple Silicon Mac or Linux computer. Connect Claude Code, Codex and other AI agents through MCP.",
+      "description": "Run resettable Windows, Ubuntu and Arch desktop VMs on your Apple Silicon Mac or Linux computer, and macOS VMs on a Mac. Connect Claude Code, Codex and other AI agents through MCP.",
       "url": "https://agentpc.pawanpaudel.com.np/",
       "codeRepository": "https://github.com/pawanpaudel93/agentpc",
       "license": "https://opensource.org/license/mit",
@@ -71,8 +71,8 @@
           <p class="eyebrow">MCP server · macOS and Linux</p>
           <h1>Windows, macOS and Linux desktop VMs for AI agents</h1>
           <p class="hero-copy">
-            agentpc runs Windows, macOS, Ubuntu and Arch Linux desktop VMs on your Mac or Linux computer and hands them to AI agents
-            over MCP. The agent clicks, types, runs commands and takes screenshots, then resets
+            agentpc runs Windows, Ubuntu and Arch Linux desktop VMs on your Mac or Linux computer, and macOS VMs
+            on a Mac, and hands them to AI agents over MCP. The agent clicks, types, runs commands and takes screenshots, then resets
             the VM to a clean install in seconds.
           </p>
           <div class="actions">
@@ -154,7 +154,7 @@
       <section class="shell section" id="features" aria-labelledby="features-title">
         <div class="section-head">
           <h2 id="features-title">What it does</h2>
-          <p>A single Rust binary that runs VMs with QEMU on Apple's hypervisor and serves them to agents over MCP.</p>
+          <p>A single Rust binary that runs VMs with QEMU on Apple's hypervisor or Linux's KVM (macOS VMs in Apple's Virtualization framework) and serves them to agents over MCP.</p>
         </div>
         <dl class="feature-list">
           <div>
@@ -299,8 +299,8 @@
           <div class="card">
             <p class="card-kicker" translate="no">macos (your Mac's release) · macos-26 · macos-15</p>
             <h3>macOS (experimental)</h3>
-            <p>Built once on your Mac from Apple's own restore image, in Apple's Virtualization framework. Includes Safari and Google Chrome. Apple allows two running macOS VMs per Mac.</p>
-            <pre class="terminal"><code translate="no"><span class="prompt">$ </span>agentpc image build macos  <span class="comment"># once, ~30 min</span>
+            <p>Built once on your Mac from Apple's own restore image, in Apple's Virtualization framework. Includes Safari and Google Chrome. Apple allows two running macOS VMs per Mac. Tested with macOS 15 so far.</p>
+            <pre class="terminal"><code translate="no"><span class="prompt">$ </span>agentpc image build macos  <span class="comment"># once, ~11 min</span>
 <span class="prompt">$ </span>agentpc create macos</code></pre>
             <div class="stat-row">
               <div><strong>2</strong><span>running VMs at most</span></div>

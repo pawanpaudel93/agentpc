@@ -6,7 +6,7 @@
 ![Platform: macOS on Apple Silicon, Linux](https://img.shields.io/badge/platform-Apple%20Silicon%20%7C%20Linux-lightgrey)
 ![MCP server](https://img.shields.io/badge/MCP-server-8A2BE2)
 
-**Instant, resettable Windows, macOS, Ubuntu and Arch Linux ARM desktops for AI agents, on your Mac or Linux computer.**
+**Instant, resettable Windows, Ubuntu and Arch Linux desktops for AI agents on your Mac or Linux computer, and macOS ones on a Mac.**
 
 Website: <https://agentpc.pawanpaudel.com.np>
 
@@ -35,7 +35,7 @@ binary that runs VMs with QEMU on Apple's hypervisor or Linux's KVM (on a Mac, m
 ## Features
 
 - **Instant VMs.** New VMs resume from a saved snapshot of a running desktop: ready in
-  ~1 s (Ubuntu, Arch) or ~4 s (Windows). `reset` returns a VM to a clean state just as fast.
+  ~1 s (Ubuntu, Arch), 1–3 s (macOS) or ~4 s (Windows). `reset` returns a VM to a clean state just as fast.
 - **Checkpoints.** Save a running VM (disk and memory) before a risky step and return to that
   exact state in seconds.
 - **Real desktops.** Windows 11 (ARM), macOS, Ubuntu 24.04 or another release (XFCE), and Arch Linux
@@ -70,7 +70,7 @@ computer agentpc runs on, whichever it is.
 | OS | A macOS version QEMU supports: the current one and, for up to two years, the previous one (tested on macOS 15) |
 | Runtime | [QEMU](https://www.qemu.org) from Homebrew (the installer handles it, installing Homebrew too if needed) |
 | Memory | 4 GB per running Ubuntu or Arch VM, 8 GB per running Windows or macOS VM |
-| Disk | ~10 GB per Ubuntu or Arch image, ~30 GB per Windows image (each including its snapshot); a macOS build needs ~70 GB free, ~18 GB of it for the download, which stays in the cache, on an APFS volume |
+| Disk | ~10 GB per Ubuntu or Arch image, ~30 GB per Windows image, ~23 GB per macOS image (each including its snapshot); a macOS build needs ~70 GB free, ~18 GB of it for the download, which stays in the cache, on an APFS volume |
 
 ## Installation
 
@@ -149,7 +149,7 @@ agentpc create windows         # ~4 s per VM
 **macOS:** built once on your Mac too, from Apple's own restore image (~18 GB):
 
 ```sh
-agentpc image build macos      # once: download + ~30 min; this Mac's own macOS release
+agentpc image build macos      # once: download + ~11 min; this Mac's own macOS release
 agentpc create macos
 ```
 
@@ -387,7 +387,7 @@ doing anything, and carry on past a failure (exit status 1 if any failed). Every
 | Command | Description |
 | --- | --- |
 | `agentpc image pull <image>` | Download a published image, e.g. `ubuntu`, `ubuntu-22.04`, `ubuntu-x86apps`, `arch`, `arch-x86apps` or a pinned `ubuntu-24.04-YYYYMMDD` / `arch-rolling-YYYYMMDD`. Pulling again after a failure resumes, reusing the parts already verified |
-| `agentpc image build <image> [--iso <path>]` | Build an image locally (Ubuntu ~3 min, Arch ~6 min, `ubuntu-x86apps` ~8 min, `arch-x86apps` ~10 min, Windows ~12 min + ISO download, macOS ~30 min + ~18 GB download; for macOS `--iso` takes a restore image, `.ipsw`). macOS on x86_64 Linux needs `--accept-apple-license`, and its `--iso` is a `BaseSystem.dmg` |
+| `agentpc image build <image> [--iso <path>]` | Build an image locally (Ubuntu ~3 min, Arch ~6 min, `ubuntu-x86apps` ~8 min, `arch-x86apps` ~10 min, Windows ~12 min + ISO download, macOS ~11 min + ~18 GB download; for macOS `--iso` takes a restore image, `.ipsw`). macOS on x86_64 Linux needs `--accept-apple-license`, and its `--iso` is a `BaseSystem.dmg` |
 | `agentpc image ls` (`list`) | List local images with their OS versions |
 | `agentpc image info <image>` | Version, source, build date and desktop server of an image |
 | `agentpc image rm <image>…` (`delete`) | Delete local images (refused while VMs, or a build, pull or snapshot, use one) |
@@ -681,6 +681,7 @@ already running — then rerun the command. If its reply was `connection_lost` w
 
 ### macOS guest tips
 
+- **Tested with macOS 15** (15.6.1) so far.
 - **Two at a time.** Apple allows two running macOS VMs per Mac; `create` and `start` refuse a third.
 - **No newer than your Mac.** A Mac can only install its own macOS release or an older one.
 - **On APFS.** `~/.agentpc` (or `AGENTPC_HOME`) must be on an APFS volume: anywhere else each copy of

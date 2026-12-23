@@ -1,6 +1,6 @@
 # agentpc plugin for Claude
 
-Gives Claude instant, resettable Windows, macOS, Ubuntu and Arch Linux ARM desktops on your Mac or Linux computer. Claude can create a VM
+Gives Claude instant, resettable Windows, Ubuntu and Arch Linux desktops on your Mac or Linux computer, and macOS ones on a Mac. Claude can create a VM
 in seconds, click, type, take screenshots and run commands in it, then reset it to a
 clean install.
 

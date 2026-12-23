@@ -1307,7 +1307,7 @@ fn provision_image(image: &Image) -> Result<()> {
             crate::setup::cmd_name()
         ),
         Os::Macos => bail!(
-            "no {image} image yet; build it once (~30 min, downloads macOS from Apple): \
+            "no {image} image yet; build it once (~11 min, downloads macOS from Apple): \
              {} image build {image}",
             crate::setup::cmd_name()
         ),

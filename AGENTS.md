@@ -1,6 +1,6 @@
 # agentpc — instructions for coding agents
 
-This repo runs instant, resettable Windows, macOS, Ubuntu and Arch Linux ARM desktop VMs on an Apple Silicon Mac or a Linux computer and
+This repo runs instant, resettable Windows, Ubuntu and Arch Linux desktop VMs on an Apple Silicon Mac or a Linux computer (and macOS ones on a Mac) and
 exposes them to you through one MCP server, `agentpc` (`agentpc mcp`). It is
 preconfigured for Claude Code (`.mcp.json`), Codex (`.codex/config.toml`), Gemini CLI
 (`.gemini/settings.json`), Cursor (`.cursor/mcp.json`) and VS Code (`.vscode/mcp.json`),
@@ -367,7 +367,7 @@ that act, it is marked destructive, and driver updates inside a VM stay blocked.
   `agentpc image build windows` (downloads the ISO; ~12 min), or another version
   (`windows-11-24h2`, `windows-11-23h2`; `agentpc image build --help` lists them; on x86_64 Linux those need `--iso <path>`).
   So must a macOS image: `agentpc image build macos` (this Mac's own release; downloads ~18 GB
-  from Apple, ~30 min, ~70 GB free disk with the download), or `macos-15`, `macos-26` (no newer than the Mac's).
+  from Apple, ~11 min, ~70 GB free disk with the download), or `macos-15`, `macos-26` (no newer than the Mac's).
   On an x86_64 Linux host it is `agentpc image build macos --accept-apple-license` (macOS 15, or
   `macos-26`; experimental): only the user can accept that license, so never add the flag yourself.
   If `list_vms` shows no windows or macos image, ask the user to run that. Don't start a build

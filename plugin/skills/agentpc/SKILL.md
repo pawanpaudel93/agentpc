@@ -388,7 +388,7 @@ pinned driver's schema). Tools that act still go through `use_desktop_tool`.
   versions: `windows-11-24h2`, `windows-11-23h2` (on x86_64 Linux with `--iso <path>`). Pass `version` (e.g. `"11-24h2"`) when the
   Windows release matters; without it you get 25H2, or the newest Windows 11 image installed.
 - macOS images can't be downloaded either. If there is none, ask the user to build one once with
-  `agentpc image build macos` (~30 min, ~18 GB from Apple, ~70 GB free disk with it); `version` is a major
+  `agentpc image build macos` (~11 min, ~18 GB from Apple, ~70 GB free disk with it); `version` is a major
   release such as `"26"`, no newer than the Mac's own. On an x86_64 Linux host the command also needs
   `--accept-apple-license`: only the user can accept that license, so never run it with the flag yourself.
 - Don't put real credentials or secrets into a VM. The guest login is `agent` / `agent` (desktop

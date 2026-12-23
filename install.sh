@@ -271,7 +271,7 @@ Next steps:
 EOF
 [ "$OS" != Darwin ] || cat <<EOF
   macOS (downloads it from Apple):
-  agentpc image build macos     # once, ~30 min + ~18 GB download
+  agentpc image build macos     # once, ~11 min + ~18 GB download
 EOF
 echo "  Other versions (ubuntu-22.04, ...): agentpc image build --help"
 [ "$TARGET" = x86_64-unknown-linux-musl ] ||

@@ -31,6 +31,9 @@
     { "name": "take_screenshot", "description": "Hypervisor screenshot of an instance" },
     { "name": "run_command", "description": "Run a shell command (PowerShell on Windows, bash on macOS, Ubuntu and Arch); returns the exit code, stdout and stderr, or runs it in the background" },
     { "name": "get_job_status", "description": "State, exit code and log tail of a background run_command job" },
+    { "name": "list_jobs", "description": "Find a VM's job records again when their id was lost (metadata only)" },
+    { "name": "stop_job", "description": "Stop a background job and everything it started" },
+    { "name": "wait_for_service", "description": "Wait until a TCP port or HTTP path inside a VM answers" },
     { "name": "upload_file", "description": "Copy a file or folder from this Mac into a VM" },
     { "name": "download_file", "description": "Copy a file or folder from a VM to this Mac" },
     { "name": "forward_port", "description": "Reach a server running in a VM (even one bound to the VM's localhost) from this Mac" },
@@ -38,7 +41,8 @@
     { "name": "delete_forward", "description": "Stop a port forward" },
     { "name": "read_vm_log", "description": "Tail a VM's QEMU or serial log" },
     { "name": "list_desktop_tools", "description": "List the desktop-control tools inside an instance with their required arguments, or one tool's schema" },
-    { "name": "use_desktop_tool", "description": "Call a desktop-control tool inside an instance; a wrong name or wrong arguments return close matches or the argument list" }
+    { "name": "use_desktop_tool", "description": "Call a desktop-control tool inside an instance; a wrong name or wrong arguments return close matches or the argument list" },
+    { "name": "inspect_desktop", "description": "The read-only twin of use_desktop_tool: runs only tools the VM's driver marks read-only" }
   ],
   "keywords": ["vm", "qemu", "windows", "macos", "ubuntu", "computer-use", "arch", "linux", "x86"],
   "compatibility": { "platforms": ["darwin"] }

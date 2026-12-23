@@ -1,6 +1,6 @@
 # agentpc
 
-agentpc gives AI agents instant, resettable Windows, macOS, Ubuntu and Arch Linux desktop VMs on an Apple Silicon Mac or a Linux computer (x86_64 or ARM64, with KVM), through one MCP server (`agentpc mcp`).
+agentpc gives AI agents instant, resettable Windows, Ubuntu and Arch Linux desktop VMs on an Apple Silicon Mac or a Linux computer (x86_64 or ARM64, with KVM), and macOS VMs on a Mac, through one MCP server (`agentpc mcp`).
 
 VMs have the computer's own processor type. On x86_64 Linux they are x86_64, and x86 programs just run. On a Mac or ARM64 Linux they are ARM64: x64 Windows apps run through Prism; x86_64 and i386 Linux programs and amd64 containers run in the `ubuntu-x86apps` and `arch-x86apps` images, through FEX. Hardware TSO (macOS 15+) is reported as `x86_tso` in `list_vms`; on Arch, `sudo fex-pacman -Sy --noconfirm --needed <pkg>` adds x86 packages. The `arch` guest (Arch Linux ARM) is like Ubuntu, with Chromium as its browser and pacman (`sudo pacman -Syu --noconfirm <pkg>`) for packages. The `macos` guest (experimental) runs in Apple's Virtualization framework with bash, Safari and Google Chrome; the user builds its image once with `agentpc image build macos`, and Apple allows two running macOS VMs per Mac. On x86_64 Linux it runs in QEMU instead, and the build needs `--accept-apple-license` and a key from the user's own Apple computer; ARM64 Linux can't run it.
 

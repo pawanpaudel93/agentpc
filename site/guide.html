@@ -188,7 +188,7 @@
                 </tr>
                 <tr>
                   <td><code translate="no">macos</code>, <code translate="no">macos-26</code>, <code translate="no">macos-15</code></td>
-                  <td>Experimental. Apple's restore image of that macOS release (14 or newer, no newer than your Mac's; a bare <code translate="no">macos</code> is your Mac's own). <code translate="no">image build macos</code>, ~30 min plus the ~18 GB download, or <code translate="no">--iso &lt;file&gt;.ipsw</code>. Can't be redistributed, so there is no pull or push. On x86_64 Linux it is macOS 15 by default, runs in QEMU and also needs <code translate="no">--accept-apple-license</code> and a key from your own Apple computer (see the README); ARM64 Linux can't build it.</td>
+                  <td>Experimental. Apple's restore image of that macOS release (14 or newer, no newer than your Mac's; a bare <code translate="no">macos</code> is your Mac's own). <code translate="no">image build macos</code>, ~11 min plus the ~18 GB download, or <code translate="no">--iso &lt;file&gt;.ipsw</code>. Can't be redistributed, so there is no pull or push. On x86_64 Linux it hasn't been tried with real macOS yet; there it is macOS 15 by default, runs in QEMU and also needs <code translate="no">--accept-apple-license</code> and a key from your own Apple computer (see the README); ARM64 Linux can't build it.</td>
                 </tr>
               </tbody>
             </table>
@@ -332,7 +332,8 @@ Stop-Service wuauserv; Set-Service wuauserv -StartupType Disabled</code></pre>
             </p>
             <h3>macOS guest tips</h3>
             <ul>
-              <li><strong>Two at a time.</strong> Apple allows two running macOS VMs per Mac.</li>
+            <li><strong>Tested with macOS 15</strong> so far.</li>
+            <li><strong>Two at a time.</strong> Apple allows two running macOS VMs per Mac.</li>
               <li><strong>On APFS.</strong> <code translate="no">~/.agentpc</code> (or <code translate="no">AGENTPC_HOME</code>) must be on an APFS volume: anywhere else each copy of a VM's disk would take its full 80 GB, so agentpc refuses.</li>
               <li><strong>On a Mac used only over SSH,</strong> log in once at its screen (Screen Sharing works) and unlock the login keychain (<code translate="no">security unlock-keychain login.keychain</code>). Apple's framework needs both, and its own error may not say so.</li>
               <li><strong>System Integrity Protection is off</strong> in the guest: only then can agentpc give the desktop driver its Accessibility and Screen Recording permissions. Don't test there what depends on it.</li>
