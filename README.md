@@ -613,7 +613,8 @@ Mac's network (a VPN or proxy configured on the Mac applies to a VM's outbound t
   and `HTTPS_PROXY` inside the guest, and import your corporate root CA with
   `Import-Certificate` (Windows), `update-ca-certificates` (Ubuntu),
   `sudo trust anchor --store <cert>` (Arch) or `sudo security add-trusted-cert -d -r trustRoot
-  -k /Library/Keychains/System.keychain <cert>` (macOS).
+  -k /Library/Keychains/System.keychain <cert>` (macOS, in a Terminal on its
+  desktop: its password dialog can't be answered over SSH).
 
 ### Guest reboots
 

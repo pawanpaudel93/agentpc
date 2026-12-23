@@ -316,7 +316,8 @@ pinned driver's schema). Tools that act still go through `use_desktop_tool`.
 - **Proxy / corporate CA.** The guest inherits no Mac proxy; set `HTTP(S)_PROXY` inside it and
   import a corporate root with `Import-Certificate` (Windows), `update-ca-certificates` (Ubuntu),
   `sudo trust anchor --store <cert>` (Arch) or `sudo security add-trusted-cert -d -r trustRoot -k
-  /Library/Keychains/System.keychain <cert>` (macOS).
+  /Library/Keychains/System.keychain <cert>` (macOS, in a Terminal on its desktop: its password dialog
+  can't be answered over SSH).
   Mac VPNs apply automatically (the VM's NAT rides the Mac's network).
 - **No GPU acceleration** (2D virtio GPU: WebGL is software or off; macOS draws with Apple's
   paravirtual GPU), **no audio device**, fixed

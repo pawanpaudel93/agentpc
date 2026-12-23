@@ -297,7 +297,8 @@ that act, it is marked destructive, and driver updates inside a VM stay blocked.
   work (UDP forwards don't: its network drops the guest's UDP). Every VM's own address is
   `10.0.2.15`, so a service that advertises its address advertises the same one from each VM;
   peers elsewhere reach it only through a forward. A guest inherits no Mac
-  proxy; set `HTTP(S)_PROXY` and import a corporate CA in the guest itself (macOS: `sudo
+  proxy; set `HTTP(S)_PROXY` and import a corporate CA in the guest itself (on
+  macOS in a Terminal on its desktop, since the password dialog can't be answered over SSH: `sudo
   security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain <cert>`).
 - **Reboots** (Windows Update, some installers) drop SSH: call `start_vm` (it waits until the
   VM is ready again), then rerun the command. If its reply was `connection_lost` with

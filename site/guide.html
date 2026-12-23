@@ -260,7 +260,7 @@
                 </tr>
                 <tr>
                   <td>Through a corporate proxy</td>
-                  <td>Guests inherit no proxy. Set <code translate="no">HTTP_PROXY</code>/<code translate="no">HTTPS_PROXY</code> in the guest and import your root CA (<code translate="no">Import-Certificate</code> on Windows, <code translate="no">update-ca-certificates</code> on Ubuntu, <code translate="no">sudo trust anchor --store &lt;cert&gt;</code> on Arch, <code translate="no">sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain &lt;cert&gt;</code> on macOS).</td>
+                  <td>Guests inherit no proxy. Set <code translate="no">HTTP_PROXY</code>/<code translate="no">HTTPS_PROXY</code> in the guest and import your root CA (<code translate="no">Import-Certificate</code> on Windows, <code translate="no">update-ca-certificates</code> on Ubuntu, <code translate="no">sudo trust anchor --store &lt;cert&gt;</code> on Arch, <code translate="no">sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain &lt;cert&gt;</code> on macOS, in a Terminal on its desktop: its password dialog can't be answered over SSH).</td>
                 </tr>
               </tbody>
             </table>
