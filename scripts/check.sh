@@ -22,7 +22,7 @@ for f in guests/arch/prepare.sh guests/arch/x86apps.sh guests/macos/*.sh guests/
 done
 say "shellcheck"
 shellcheck -S warning install.sh guests/arch/*.sh guests/macos/*.sh guests/ubuntu/*.sh guests/helpers/* \
-  scripts/check.sh scripts/release.sh scripts/test-guest-helpers.sh \
+  scripts/check.sh scripts/release.sh scripts/test-guest-helpers.sh scripts/test-install.sh \
   scripts/test-arch-power-key.sh
 
 say "guest helpers (bash)"
@@ -33,6 +33,9 @@ if command -v dash >/dev/null 2>&1; then
 else
   echo "    (no dash here; CI's guest-helpers job runs them with it)"
 fi
+
+say "installer"
+sh scripts/test-install.sh >/dev/null
 
 say "Arch power key reaches logind"
 sh scripts/test-arch-power-key.sh >/dev/null

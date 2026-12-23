@@ -3,17 +3,17 @@
 # agentpc
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-![Platform: macOS on Apple Silicon](https://img.shields.io/badge/platform-macOS%20%7C%20Apple%20Silicon-lightgrey)
+![Platform: macOS on Apple Silicon, Linux](https://img.shields.io/badge/platform-Apple%20Silicon%20%7C%20Linux-lightgrey)
 ![MCP server](https://img.shields.io/badge/MCP-server-8A2BE2)
 
-**Instant, resettable Windows, macOS, Ubuntu and Arch Linux ARM desktops for AI agents, on your Mac.**
+**Instant, resettable Windows, macOS, Ubuntu and Arch Linux ARM desktops for AI agents, on your Mac or Linux computer.**
 
 Website: <https://agentpc.pawanpaudel.com.np>
 
 agentpc gives AI agents (Claude Code, Claude Desktop, Codex, Cursor, Gemini CLI, VS Code, or
 any MCP client) real desktop computers to work in: create a VM in seconds, let the agent click,
 type, take screenshots and run commands, then reset it to a clean state. It is a single Rust
-binary that runs VMs with QEMU on Apple's hypervisor (macOS guests in Apple's Virtualization framework) and serves them to agents over MCP.
+binary that runs VMs with QEMU on Apple's hypervisor or Linux's KVM (on a Mac, macOS guests in Apple's Virtualization framework) and serves them to agents over MCP.
 
 ## Contents
 
@@ -61,6 +61,9 @@ binary that runs VMs with QEMU on Apple's hypervisor (macOS guests in Apple's Vi
 
 ## Requirements
 
+This is for a Mac; for Linux, see [Linux hosts](#linux-hosts). Elsewhere in these docs, "the Mac" is the
+computer agentpc runs on, whichever it is.
+
 | Requirement | Details |
 | --- | --- |
 | Hardware | Apple Silicon Mac (M1 or later; tested on M4) |
@@ -79,8 +82,8 @@ The installer:
 
 1. downloads the latest release and verifies its checksum,
 2. installs `agentpc` to `~/.local/bin` (no `sudo`) and adds it to your `PATH`,
-3. installs QEMU with Homebrew if it's missing (installing Homebrew first if needed, which
-   asks for your password once),
+3. installs QEMU if it's missing: with Homebrew on a Mac (installing Homebrew first if needed,
+   which asks for your password once), with `sudo` and the distribution's package manager on Linux,
 4. registers the MCP server with the agents it finds (`agentpc mcp-install`),
 5. checks everything with `agentpc doctor`.
 
@@ -95,13 +98,18 @@ installer works too. Installer options:
 
 To build from source instead, see [Development](#development).
 
-### Linux hosts (in progress)
+### Linux hosts
 
-agentpc builds on ARM64 and x86_64 Linux and starts VMs with KVM there, but isn't ready for use yet:
+The same installer works on x86_64 and ARM64 Linux, and `agentpc update` too. The binary is static, so it
+doesn't depend on the distribution.
 
-- There is no Linux release or installer: build it from source, and install QEMU, its UEFI
-  firmware and `qemu-img` from your distribution (`agentpc doctor` names the packages and checks
-  `/dev/kvm`).
+- **KVM.** VMs need `/dev/kvm`: virtualization turned on in the computer's firmware settings, or nested
+  virtualization in a VM. If you may not use it, `agentpc doctor` says how to join the `kvm` group.
+- **QEMU 8.2 or newer** (Ubuntu 24.04, Debian 13). The installer gets it, with its UEFI firmware, `qemu-img`, the
+  OpenSSH client and `xz`, from `apt`, `dnf`, `pacman` or `zypper`. It prints the command before
+  running it; without one of these or `sudo` it says what to install.
+- **Claude Desktop** and VS Code are registered in `~/.config` (or `$XDG_CONFIG_HOME`).
+- Tested on x86_64 only so far, on an AMD processor; ARM64 Linux is built but untried.
 - VMs run on the computer's own processor type. The published Ubuntu and Arch images are ARM64;
   on an x86_64 computer, the first `agentpc create ubuntu` or `agentpc create arch` builds an
   x86_64 image instead (Arch is then Arch Linux itself, not Arch Linux ARM). Those run x86
@@ -847,8 +855,9 @@ describes the code layout for contributors and coding agents.
 <summary>Releasing (maintainers)</summary>
 
 1. On an up-to-date, clean `main`, run `scripts/release.sh X.Y.Z` (needs `gh` logged in,
-   Node for `npx`, and `jq`). It sets the version everywhere (skipped when `Cargo.toml` is
-   already at X.Y.Z), runs the CI checks, builds `dist/` (binary tarball, MCP bundle
+   Node for `npx`, `jq`, and for the Linux builds `brew install zig cargo-zigbuild` and
+   `rustup target add aarch64-unknown-linux-musl x86_64-unknown-linux-musl`). It sets the version everywhere (skipped when `Cargo.toml` is
+   already at X.Y.Z), runs the CI checks, builds `dist/` (a tarball each for macOS, ARM64 Linux and x86_64 Linux, MCP bundle
    `agentpc-X.Y.Z.mcpb`, their `.sha256` files, a filled-in `server.json` and `NOTES.md`,
    the release notes grouped from the Conventional Commit subjects since the last tag), then
    asks before it commits `chore: release vX.Y.Z`, tags `vX.Y.Z`, pushes `main` and the tag,

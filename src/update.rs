@@ -8,7 +8,12 @@ use anyhow::{Context, Result, bail};
 use crate::log;
 
 const REPO: &str = "pawanpaudel93/agentpc";
-const TARGET: &str = "aarch64-apple-darwin";
+/// The release build for this computer. Linux ones are static, so they run on any distribution.
+const TARGET: &str = match (crate::host::MACOS, crate::host::Arch::HOST) {
+    (true, _) => "aarch64-apple-darwin",
+    (false, crate::host::Arch::Arm64) => "aarch64-unknown-linux-musl",
+    (false, crate::host::Arch::X86_64) => "x86_64-unknown-linux-musl",
+};
 /// The installer the README and `setup::QEMU_HINT` point to.
 const INSTALL_URL: &str = "https://agentpc.pawanpaudel.com.np/install.sh";
 
@@ -36,14 +41,7 @@ async fn run(check: bool) -> Result<()> {
         return Ok(());
     }
 
-    if !crate::host::MACOS {
-        bail!(
-            "releases are for macOS only so far; build agentpc {latest} from source: \
-             cargo install --locked --git https://github.com/{REPO} --tag v{latest}"
-        );
-    }
-
-    let exe = std::env::current_exe()?
+    let exe = crate::host::current_exe()?
         .canonicalize()
         .context("find this binary")?;
     let dir = exe.parent().context("binary has no parent directory")?;
@@ -59,7 +57,9 @@ async fn run(check: bool) -> Result<()> {
     let name = format!("agentpc-{latest}-{TARGET}");
     let base = format!("https://github.com/{REPO}/releases/download/v{latest}");
     log!("downloading agentpc {latest}");
-    let tarball = fetch(&http, &format!("{base}/{name}.tar.gz")).await?;
+    let tarball = fetch(&http, &format!("{base}/{name}.tar.gz"))
+        .await
+        .with_context(|| format!("download agentpc {latest} for this computer ({TARGET})"))?;
     let sums = String::from_utf8(fetch(&http, &format!("{base}/{name}.tar.gz.sha256")).await?)?;
     let want = sums.split_whitespace().next().unwrap_or_default();
     let got = sha256_hex(&tarball);

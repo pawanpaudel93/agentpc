@@ -1,6 +1,6 @@
 # agentpc — instructions for coding agents
 
-This repo runs instant, resettable Windows, macOS, Ubuntu and Arch Linux ARM desktop VMs on an Apple Silicon Mac and
+This repo runs instant, resettable Windows, macOS, Ubuntu and Arch Linux ARM desktop VMs on an Apple Silicon Mac or a Linux computer and
 exposes them to you through one MCP server, `agentpc` (`agentpc mcp`). It is
 preconfigured for Claude Code (`.mcp.json`), Codex (`.codex/config.toml`), Gemini CLI
 (`.gemini/settings.json`), Cursor (`.cursor/mcp.json`) and VS Code (`.vscode/mcp.json`),
@@ -8,6 +8,8 @@ all launching the installed `agentpc` binary. If the `agentpc` tools are missing
 can run `agentpc mcp-install` (or install first: see README.md).
 
 ## Using the VMs
+
+"The Mac" below is the computer agentpc runs on, which can also be a Linux one.
 
 | Tool | Use |
 | --- | --- |
@@ -437,6 +439,9 @@ that act, it is marked destructive, and driver updates inside a VM stay blocked.
   in `image.rs` plus the version and sha256s in each guest's setup (a unit test checks the
   versions); builds and snapshots refuse a guest running another version.
 - Images are `<os>-<version>` (`Image` in `instance.rs`); a bare OS means its default version.
+- Linux releases are static musl binaries, which `release.sh` cross-compiles on the Mac with
+  cargo-zigbuild. `install.sh` and `update.rs` pick a release by its target name, so keep the three
+  in step. After changing `install.sh`, run `sh scripts/test-install.sh` (stubs, installs nothing).
 - State (images, keys, instances) lives in `~/.agentpc` (`AGENTPC_HOME` overrides).
 - `plugin/` is the Claude plugin (MCP server + `skills/agentpc/SKILL.md`), listed by
   `.claude-plugin/marketplace.json`. Keep the skill's tool guidance in sync with the
