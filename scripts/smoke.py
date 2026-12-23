@@ -1055,6 +1055,10 @@ def listing_checks(m, vm, r, windows):
     bg = guest(m, vm, f"'{synthetic}'; exit 7" if windows else f"printf '{synthetic}\\n'; exit 7",
                background=True).get("job_id")
     live = guest(m, vm, "Start-Sleep 900" if windows else "sleep 900", background=True).get("job_id")
+    if windows:
+        poll(lambda: job_state(m, vm, live) == "running", 40, 0.5)
+        seen = guest(m, vm, "Start-Sleep 3; @(Get-Process WindowsTerminal -ErrorAction SilentlyContinue).Count")
+        r.check("a running background job opens no terminal window", seen.get("stdout", "").strip() == "0", brief(seen))
     for _ in range(3):
         guest(m, vm, "'tiny'" if windows else "printf tiny")
     poll(lambda: job_state(m, vm, bg) == "exited", 40, 0.5)
