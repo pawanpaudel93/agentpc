@@ -326,6 +326,10 @@ fn download_recovery(image: &Image) -> Result<PathBuf> {
         "3",
         "--connect-timeout",
         "30",
+        "--speed-limit",
+        "1024",
+        "--speed-time",
+        "120",
         "-A",
         APPLE_AGENT,
     ];
@@ -575,7 +579,17 @@ fn opencore() -> Result<PathBuf> {
         "https://github.com/acidanthera/OpenCorePkg/releases/download/{OPENCORE_VERSION}/{name}"
     );
     let part_name = part.to_string_lossy();
-    quiet("curl", &["-fsSL", "--retry", "3", "-o", &part_name, &url])?;
+    let limits = "--connect-timeout 30 --speed-limit 1024 --speed-time 120";
+    let limits: Vec<&str> = limits.split(' ').collect();
+    quiet(
+        "curl",
+        &[
+            &["-fsSL", "--retry", "3"],
+            &limits[..],
+            &["-o", &part_name, &url],
+        ]
+        .concat(),
+    )?;
     ensure!(intact(&part), "OpenCore's download has the wrong checksum");
     std::fs::rename(&part, &dest)?;
     Ok(dest)

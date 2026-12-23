@@ -2218,7 +2218,8 @@ def macos_lifecycle(m, vm, r):
 
 def macos(m, vm, r):
     ok, out = m.tool("run_command", name=vm, command="uname -sm; sw_vers -productVersion; sudo -n true && echo root-ok")
-    r.check("run_command runs bash on macOS, with sudo", ok and "Darwin arm64" in out and "root-ok" in out, out[:200])
+    kernel = "Darwin x86_64" if platform.system() == "Linux" else "Darwin arm64"
+    r.check("run_command runs bash on macOS, with sudo", ok and kernel in out and "root-ok" in out, out[:200])
     gateway_checks(m, vm, r)
     res = m.call("take_screenshot", name=vm)
     size = max((len(c.get("data", "")) * 3 // 4 for c in res.get("content", []) if c.get("type") == "image"), default=0)

@@ -598,6 +598,9 @@ pub(crate) fn snapshot_locked(image: &Image) -> Result<()> {
         Err(e) if crate::vz::cant_save(&e) || (os == Os::Macos && !os.in_vz()) => {
             let _ = std::fs::remove_file(&state_tmp);
             image.remove_snapshot();
+            qemu::quit(inst);
+            std::fs::remove_dir_all(&inst.dir)?;
+            guard.keep();
             log!("no snapshot for {image} ({e:#}); its VMs will boot instead of resuming");
             return Ok(());
         }
@@ -1639,6 +1642,24 @@ fn iso_is_for(name: &str, arch: Arch) -> bool {
     }
 }
 
+/// Fail if an ISO's file name says it is for the other type of processor only: a VM can't start
+/// from it, which would show only once the build's time is up.
+fn check_iso_processor(name: &str, host: Arch) -> Result<()> {
+    let lower = name.to_ascii_lowercase();
+    let other = match host {
+        Arch::Arm64 => Arch::X86_64,
+        Arch::X86_64 => Arch::Arm64,
+    };
+    if iso_is_for(&lower, other) && !iso_is_for(&lower, host) {
+        bail!(
+            "{name} is for {} computers; this one needs an {} ISO",
+            other.name(),
+            windows_arch(host)
+        );
+    }
+    Ok(())
+}
+
 /// Whether `version` names a Windows release, downloadable on this computer or not, rather than
 /// being the user's own name for an ISO.
 fn is_windows_release(version: &str) -> bool {
@@ -1662,10 +1683,10 @@ fn downloaded_iso_path(w: &WinIso) -> PathBuf {
 fn windows_iso(version: &str, iso: Option<PathBuf>) -> Result<PathBuf> {
     match find_windows_iso(version, iso) {
         Some(p) if p.is_file() => {
+            let name = p.file_name().unwrap_or_default().to_string_lossy();
+            check_iso_processor(&name, Arch::HOST)?;
             // Keep release names honest: windows-11-25h2 must not hold 24H2.
-            let found = p
-                .file_name()
-                .and_then(|n| iso_release(&n.to_string_lossy()));
+            let found = iso_release(&name);
             if is_windows_release(version)
                 && let Some(found) = found.filter(|f| f != version)
             {
@@ -2461,7 +2482,7 @@ mod tests {
 
     #[test]
     fn iso_names_say_the_processor() {
-        use super::{Arch, iso_is_for};
+        use super::{Arch, check_iso_processor, iso_is_for};
         for (name, arch) in [
             ("26200.6584_client_consumer_a64fre_en-us.iso", Arch::Arm64),
             ("26200.6584_client_consumer_x64fre_en-us.iso", Arch::X86_64),
@@ -2470,7 +2491,12 @@ mod tests {
         ] {
             for a in [Arch::Arm64, Arch::X86_64] {
                 assert_eq!(iso_is_for(name, a), a == arch, "{name}");
+                assert_eq!(check_iso_processor(name, a).is_ok(), a == arch, "{name}");
             }
+        }
+        for name in ["Win11.iso", "Win11_x64_and_Arm64.iso"] {
+            assert!(check_iso_processor(name, Arch::Arm64).is_ok(), "{name}");
+            assert!(check_iso_processor(name, Arch::X86_64).is_ok(), "{name}");
         }
     }
 
