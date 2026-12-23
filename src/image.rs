@@ -1889,7 +1889,8 @@ fn build_windows(inst: &Instance, iso: &Path) -> Result<()> {
     qemu::start_windows_installer(inst, &extra)?;
     answer_cd_prompt(inst);
     log!("installing Windows (~12 min)");
-    let took = wait_ready(inst, Duration::from_secs(5400))?;
+    // Under nested virtualization an install can take over 90 minutes.
+    let took = wait_ready(inst, Duration::from_secs(3 * 3600))?;
     log!("{} ready in {}s", inst.name, took.as_secs());
     Ok(())
 }
