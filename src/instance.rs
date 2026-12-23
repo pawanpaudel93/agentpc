@@ -437,13 +437,20 @@ impl FromStr for Os {
     }
 }
 
-/// Per-slot host ports. Kept in an uncommon 47xxx range so they don't collide with the
-/// dev servers people run on 22/8000/5900. Slot n (1..=50) gets `<base>+n` in each band.
-/// (47100+n was Windows-MCP's, for images built by agentpc 0.1.0; left unused so the other
+/// Per-slot host ports. Kept in an uncommon range so they don't collide with the dev servers
+/// people run on 22/8000/5900, and below the range the system gives outgoing connections
+/// (from 49152 on macOS, 32768 on Linux), where any local connection could hold a VM's port
+/// when it starts. Slot n (1..=50) gets `<base>+n` in each band.
+/// (BASE+100+n was Windows-MCP's, for images built by agentpc 0.1.0; left unused so the other
 /// bands keep their numbers.)
-const SSH_BASE: u16 = 47000;
-const WS_BASE: u16 = 47200;
-const VNC_BASE: u16 = 47300;
+const PORT_BASE: u16 = if cfg!(target_os = "macos") {
+    47000
+} else {
+    23000
+};
+const SSH_BASE: u16 = PORT_BASE;
+const WS_BASE: u16 = PORT_BASE + 200;
+const VNC_BASE: u16 = PORT_BASE + 300;
 
 /// The host ports a slot occupies, for slot-selection bind tests.
 fn slot_host_ports(slot: u16) -> [u16; 3] {
@@ -1292,6 +1299,16 @@ mod tests {
         for s in 1..=50 {
             for p in slot_host_ports(s) {
                 assert!(seen.insert(p), "port {p} reused");
+                // Where the system starts picking ports for outgoing connections.
+                let outgoing = if cfg!(target_os = "macos") {
+                    49152
+                } else {
+                    32768
+                };
+                assert!(
+                    p < outgoing,
+                    "port {p} can be taken by any local connection"
+                );
             }
         }
     }

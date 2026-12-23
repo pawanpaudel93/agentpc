@@ -2633,7 +2633,8 @@ mod tests {
         let t = macos_notes_text(&["a".into()], None, &inst);
         assert!(t.contains("note: a runs with the same machine"), "{t}");
         let t = macos_notes_text(&[], Some("192.168.1.5".parse().unwrap()), &inst);
-        assert!(t.contains("192.168.1.5:47301"), "{t}");
+        let open = format!("192.168.1.5:{}", inst.vnc_port());
+        assert!(t.contains(&open), "{t}");
     }
 
     #[test]

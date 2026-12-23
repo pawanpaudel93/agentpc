@@ -287,13 +287,13 @@
             <p>Each VM gets its own ports on <code translate="no">127.0.0.1</code>, derived from its slot number <em>n</em>:</p>
             <table class="data-table">
               <thead>
-                <tr><th>Port</th><th>Use</th></tr>
+                <tr><th>On a Mac</th><th>On Linux</th><th>Use</th></tr>
               </thead>
               <tbody>
-                <tr><td><code translate="no">47000 + n</code></td><td>SSH</td></tr>
-                <tr><td><code translate="no">47200 + n</code></td><td>noVNC WebSocket, for the viewer</td></tr>
-                <tr><td><code translate="no">47300 + n</code></td><td>VNC</td></tr>
-                <tr><td><code translate="no">8100</code></td><td>Browser viewer, shared by all VMs</td></tr>
+                <tr><td><code translate="no">47000 + n</code></td><td><code translate="no">23000 + n</code></td><td>SSH</td></tr>
+                <tr><td><code translate="no">47200 + n</code></td><td><code translate="no">23200 + n</code></td><td>noVNC WebSocket, for the viewer</td></tr>
+                <tr><td><code translate="no">47300 + n</code></td><td><code translate="no">23300 + n</code></td><td>VNC</td></tr>
+                <tr><td><code translate="no">8100</code></td><td><code translate="no">8100</code></td><td>Browser viewer, shared by all VMs</td></tr>
               </tbody>
             </table>
           </section>

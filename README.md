@@ -507,12 +507,12 @@ registry-side immutable tags, a tag check and creation are not atomic.
 Each VM gets its own ports on `127.0.0.1`, derived from its slot number `n` (an existing VM
 moves to its new ports the next time it starts):
 
-| Port | Use |
-| --- | --- |
-| `47000 + n` | SSH |
-| `47200 + n` | noVNC WebSocket (for the viewer) |
-| `47300 + n` | VNC |
-| `8100` | Browser viewer, shared by all VMs |
+| On a Mac | On Linux | Use |
+| --- | --- | --- |
+| `47000 + n` | `23000 + n` | SSH |
+| `47200 + n` | `23200 + n` | noVNC WebSocket (for the viewer) |
+| `47300 + n` | `23300 + n` | VNC |
+| `8100` | `8100` | Browser viewer, shared by all VMs |
 
 The guest login is `agent` / `agent` for the desktop and `sudo`; SSH takes only agentpc's key
 (password logins are off). Each VM also has its own VNC password (see

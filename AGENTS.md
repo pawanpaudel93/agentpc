@@ -412,7 +412,7 @@ that act, it is marked destructive, and driver updates inside a VM stay blocked.
   pin or settings, run its own checker: `AGENTPC_HOME=$(mktemp -d) cargo test opencore_accepts --
   --ignored`. No macOS has been installed this way yet: it needs a real Linux computer.
 - Ports derive from the instance slot n: SSH 47000+n, noVNC websocket 47200+n,
-  VNC 47300+n; the shared browser viewer is on 8100.
+  VNC 47300+n (on Linux 23000+n, 23200+n, 23300+n); the shared browser viewer is on 8100.
 - `src/host.rs` holds what differs between macOS and Linux hosts, and between ARM64 and
   x86_64: the accelerator, UEFI firmware and QEMU machine. VMs run on the host's processor type.
 - `guests/ubuntu/`, `guests/arch/` and `guests/windows/` are written for ARM64; the `*_X86_64*`
