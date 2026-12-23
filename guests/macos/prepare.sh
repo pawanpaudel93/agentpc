@@ -53,7 +53,8 @@ if [ ! -d "$chrome" ]; then
         https://dl.google.com/chrome/mac/universal/stable/GGRO/googlechrome.dmg
     mkdir "$tmp/mnt"
     hdiutil attach -quiet -nobrowse -readonly -mountpoint "$tmp/mnt" "$tmp/chrome.dmg"
-    ditto "$tmp/mnt/Google Chrome.app" "$tmp/Google Chrome.app"
+    # Without the Finder info on the image's files, which `codesign --strict` refuses.
+    ditto --norsrc --noextattr "$tmp/mnt/Google Chrome.app" "$tmp/Google Chrome.app"
     hdiutil detach -quiet "$tmp/mnt" || hdiutil detach -quiet -force "$tmp/mnt"
     if ! codesign --verify --deep --strict \
         -R='anchor apple generic and certificate leaf[subject.OU] = "EQHXZ8M8AV"' \
