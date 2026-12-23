@@ -58,6 +58,32 @@ pub fn command_line(pid: i32) -> std::io::Result<String> {
     }
 }
 
+/// Wait up to `limit` for the `program` that was process `pid` to be gone on Linux. It frees a
+/// process's memory, which takes a while for a large VM, before it closes its files and ports;
+/// by then the process has no command line, and QEMU has removed its pid file.
+pub fn wait_exited(pid: i32, program: &str, limit: std::time::Duration) {
+    let deadline = std::time::Instant::now() + limit;
+    while !MACOS && holds_files(pid, program) && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+fn holds_files(pid: i32, program: &str) -> bool {
+    let threads = std::fs::read_dir(format!("/proc/{pid}/task")).map_or(0, |d| d.count());
+    std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        .is_ok_and(|stat| has_files(&stat, threads, program))
+}
+
+/// `holds_files`, from a `/proc/<pid>/stat` and the number of threads left. A zombie holds
+/// nothing any more, unless it is only the first of several threads.
+fn has_files(stat: &str, threads: usize, program: &str) -> bool {
+    let Some((name, rest)) = stat.rsplit_once(')') else {
+        return false;
+    };
+    let zombie = rest.trim_start().starts_with(['Z', 'X']);
+    name.contains(program) && (!zombie || threads > 1)
+}
+
 /// When process `pid` started, in words that tell it apart from a later process given the same
 /// pid. On Linux not what `ps` prints: that is counted back from the clock, so it changes for a
 /// running process when the clock is set.
@@ -501,6 +527,41 @@ mod tests {
         let stat = "7 (a) b (c) S 1 7 7 0 -1 4194560 1 0 0 0 0 0 0 0 20 0 1 0 12345 99 1";
         assert_eq!(start_ticks(stat), Some("12345"));
         assert_eq!(start_ticks("7 (a) S 1"), None);
+    }
+
+    #[test]
+    fn an_exiting_program_has_its_files_until_its_last_thread_is_done() {
+        let stat = |name: &str, state: &str| format!("7 ({name}) {state} 1 7 7 0");
+        let qemu = |state, threads| has_files(&stat("qemu-system-x86", state), threads, "qemu");
+        assert!(qemu("R", 1));
+        assert!(qemu("D", 1));
+        assert!(qemu("Z", 2));
+        assert!(!qemu("Z", 1));
+        assert!(!has_files(&stat("kworker/0:1", "I"), 1, "qemu"));
+        assert!(!has_files("", 0, "qemu"));
+    }
+
+    #[test]
+    fn waits_for_a_process_to_exit() {
+        use std::time::{Duration, Instant};
+        let mut child = std::process::Command::new("sleep")
+            .arg("1")
+            .spawn()
+            .unwrap();
+        let pid = child.id() as i32;
+        while !MACOS && !holds_files(pid, "sleep") {
+            std::thread::sleep(Duration::from_millis(5)); // not `sleep` yet
+        }
+        let start = Instant::now();
+        wait_exited(pid, "sleep", Duration::from_millis(50));
+        assert!(
+            start.elapsed() < Duration::from_millis(900),
+            "past its limit"
+        );
+        wait_exited(pid, "sleep", Duration::from_secs(20));
+        assert!(start.elapsed() < Duration::from_secs(15));
+        assert!(MACOS || child.try_wait().unwrap().is_some());
+        let _ = child.wait();
     }
 
     #[test]

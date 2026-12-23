@@ -245,6 +245,7 @@ pub fn start_resumed(inst: &Instance, state: &Path) -> Result<()> {
 /// Pause the VM, write its RAM and device state to `out`, then quit QEMU.
 /// Migration flushes the disks, so the disk image matches the saved state.
 pub fn save_state(inst: &Instance, out: &Path) -> Result<()> {
+    let pid = inst.pid();
     let mut q = Qmp::connect(inst)?;
     pause_and_save(inst, &mut q, out)?;
     let _ = q.execute("quit", None);
@@ -252,24 +253,28 @@ pub fn save_state(inst: &Instance, out: &Path) -> Result<()> {
     while inst.running() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(100));
     }
+    if let Some(pid) = pid {
+        wait_released(pid);
+    }
     Ok(())
 }
 
 /// Like `save_state`, but the VM runs on: `copy_disk` runs while it is still paused, so
 /// the disk it copies matches the saved RAM. Where this computer can't save a macOS VM's memory
-/// at all, only the disk is copied and `out` isn't written.
+/// at all, only the disk is copied and `out` isn't written. Returns how long the VM was paused.
 pub fn checkpoint(
     inst: &Instance,
     out: &Path,
     copy_disk: impl FnOnce() -> Result<()>,
-) -> Result<()> {
+) -> Result<Duration> {
     let mut q = Qmp::connect(inst)?;
+    let paused = Instant::now();
     if !can_save_memory(inst) {
         // Pausing also writes what QEMU still holds of the disk.
         q.execute("stop", None)?;
         let saved = copy_disk();
         q.execute("cont", None)?;
-        return saved;
+        return saved.map(|()| paused.elapsed());
     }
     let saved = match pause_and_save(inst, &mut q, out) {
         // Refused before anything was saved, so the VM is still paused.
@@ -280,7 +285,7 @@ pub fn checkpoint(
         saved => saved.and_then(|()| copy_disk()),
     };
     q.execute("cont", None)?;
-    saved
+    saved.map(|()| paused.elapsed())
 }
 
 /// Whether saved memory brings this VM back. For macOS in QEMU that is only known once an image's
@@ -372,6 +377,8 @@ fn ensure_down(inst: &Instance) -> Result<()> {
         bail!("{} is already running", inst.name);
     }
     let _ = std::fs::remove_file(inst.qmp_socket());
+    // A start that was killed can have left it.
+    let _ = std::fs::remove_file(crate::macos_x86::smc_config(inst));
     Ok(())
 }
 
@@ -415,6 +422,8 @@ fn launch(
         };
         (cpu.into(), cpus.to_string())
     };
+    // Before `qemu_args` below writes a file that must not stay behind.
+    let (qemu, firmware) = (qemu_bin()?, edk2()?);
     let mut args: Vec<String> = vec!["-smp".into(), smp, "-m".into(), format!("{mem}G")];
     match inst.os {
         Os::Windows => {
@@ -467,7 +476,7 @@ fn launch(
     if let Some(state) = incoming {
         args.extend(["-incoming".into(), format!("file:{}", state.display())]);
     }
-    let mut cmd = Command::new(qemu_bin()?);
+    let mut cmd = Command::new(qemu);
     if crate::host::MACOS && inst.image.x86_apps() {
         match hvf_tso() {
             Ok(lib) => {
@@ -476,7 +485,6 @@ fn launch(
             Err(e) => log!("{}: no hardware TSO ({e:#})", inst.name),
         }
     }
-    let firmware = edk2()?;
     let host_args = crate::host::machine_args(Arch::HOST, crate::host::MACOS, &machine, &cpu);
     cmd.args(host_args)
         .args(&args)
@@ -626,7 +634,14 @@ pub fn quit(inst: &Instance) {
         kill(pid, 9);
         wait_gone(inst);
     }
+    wait_released(pid);
     crate::vz::settle(inst);
+}
+
+/// Wait until the QEMU that was process `pid` has let go of its disk and ports, which the next
+/// one needs.
+fn wait_released(pid: i32) {
+    crate::host::wait_exited(pid, "qemu-system", Duration::from_secs(15));
 }
 
 /// After a SIGKILL: wait until QEMU is really gone (its disk and sockets released) before a
@@ -664,6 +679,7 @@ pub fn stop(inst: &Instance) -> Result<()> {
     let deadline = Instant::now() + Duration::from_secs(180);
     while Instant::now() < deadline {
         if !inst.running() {
+            wait_released(pid);
             crate::vz::settle(inst);
             return Ok(());
         }
@@ -679,6 +695,7 @@ pub fn stop(inst: &Instance) -> Result<()> {
     if inst.running() {
         bail!("{}: QEMU would not exit", inst.name);
     }
+    wait_released(pid);
     crate::vz::settle(inst);
     Ok(())
 }

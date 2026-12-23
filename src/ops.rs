@@ -1365,10 +1365,19 @@ fn boot_locked(inst: &Instance) -> Result<String> {
     // saved RAM, so later starts are cold boots.
     let mut state = None;
     if !inst.running() && inst.resume_marker().exists() {
+        check_may_run(inst)?;
         let _ = std::fs::remove_file(inst.resume_marker());
         state = Some(inst.image.snapshot_state()).filter(|p| p.is_file());
     }
     boot_from(inst, state.as_deref())
+}
+
+/// Fail if this VM can't start now because of others that run, before anything is changed for it.
+fn check_may_run(inst: &Instance) -> Result<()> {
+    if inst.os == Os::Macos && !inst.os.in_vz() {
+        crate::macos_x86::claim_run(inst)?;
+    }
+    Ok(())
 }
 
 /// Start an instance (resuming `state` if given) and wait until it's usable. Assumes the
@@ -1379,10 +1388,8 @@ fn boot_from(inst: &Instance, state: Option<&Path>) -> Result<String> {
         // Already up: a checkpoint interrupted mid-save can leave it paused. Nudge it on.
         qemu::resume_if_paused(inst);
     } else {
-        if inst.os == Os::Macos && !inst.os.in_vz() {
-            // Booting instead of resuming would not help against this one.
-            crate::macos_x86::claim_run(inst)?;
-        }
+        // Booting instead of resuming would not help against this one.
+        check_may_run(inst)?;
         match state {
             Some(state) => match qemu::start_resumed(inst, state) {
                 Ok(()) => {}
@@ -1787,27 +1794,32 @@ pub fn checkpoint(inst: &Instance, label: &str) -> Result<String> {
     let saved = if inst.running() {
         qemu::checkpoint(inst, &tmp.join("state"), copy)
     } else {
-        copy()
+        copy().map(|()| Duration::ZERO)
     };
-    if let Err(e) = saved {
-        let _ = std::fs::remove_dir_all(&tmp);
-        return Err(if inst.os == Os::Macos {
-            e.context("no checkpoint was made (one of the stopped VM needs no saved memory)")
-        } else {
-            e
-        });
-    }
+    let paused = match saved {
+        Ok(paused) => paused,
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&tmp);
+            return Err(if inst.os == Os::Macos {
+                e.context("no checkpoint was made (one of the stopped VM needs no saved memory)")
+            } else {
+                e
+            });
+        }
+    };
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::rename(&tmp, &dir)?;
     // The guest's clock stood still during the pause, which lasts as long as a full copy of the
-    // disk takes where the file system can't share it. Best-effort, and only for a guest that
-    // answered the flush.
+    // disk takes where the file system can't share it. It is moved on by that much rather than
+    // set, as the guest may have been given another date on purpose. Best-effort, and only for a
+    // guest that answered the flush.
     if flush == Flush::Flushed
-        && !ssh_within(inst, &clock_command(inst.os), FLUSH_LIMIT)
-            .is_some_and(|o| o.status.success())
+        && paused >= Duration::from_secs(1)
+        && let Some(command) = clock_advance_command(inst.os, paused)
+        && !ssh_within(inst, &command, FLUSH_LIMIT).is_some_and(|o| o.status.success())
     {
         log!(
-            "{}: could not set the guest's clock after the pause",
+            "{}: could not move the guest's clock on after the pause",
             inst.name
         );
     }
@@ -1833,7 +1845,11 @@ pub fn restore(inst: &Instance, label: &str) -> Result<String> {
             }
         );
     }
-    ensure_space_to_copy(&dir.join(inst.os.disk_name()), 1, "restore")?;
+    if !inst.running() {
+        check_may_run(inst)?;
+    }
+    // No more than the copy: going back to a checkpoint is also a way to free space.
+    ensure_space_to_copy(&dir.join(inst.os.disk_name()), 0, "restore")?;
     // Copy into a temp in the same dir (a clone on APFS), then rename over the live files, so an
     // interrupted restore can't leave a half-written disk. The VM runs on until the copies are
     // whole: one that fails must not cost the user what was running.
@@ -1901,6 +1917,24 @@ fn clock_command(os: Os) -> String {
         Os::Ubuntu | Os::Arch => format!("sudo date -s @{}.{:03} >/dev/null", ms / 1000, ms % 1000),
         Os::Macos => format!("sudo date -f %s {} >/dev/null", ms / 1000),
     }
+}
+
+/// The command that moves a guest's clock on by `by`, for one whose clock stands still while the
+/// VM is paused. An x86_64 macOS counts the processor's own clock, which doesn't, and whether an
+/// ARM64 one's stops is not known.
+fn clock_advance_command(os: Os, by: Duration) -> Option<String> {
+    let ms = by.as_millis();
+    Some(match os {
+        Os::Windows => {
+            format!("Set-Date -Adjust ([TimeSpan]::FromMilliseconds({ms})) | Out-Null")
+        }
+        Os::Ubuntu | Os::Arch => format!(
+            "sudo date -s '+{}.{:03} seconds' >/dev/null",
+            ms / 1000,
+            ms % 1000
+        ),
+        Os::Macos => return None,
+    })
 }
 
 /// Set the guest's time zone to the host's (from `/etc/localtime`). Best-effort: unknown
@@ -2720,6 +2754,14 @@ mod tests {
             "{t}"
         );
         assert!(!t.contains("image snapshot"), "{t}");
+    }
+
+    #[test]
+    fn a_pause_moves_the_guests_own_clock_on() {
+        let by = |os| clock_advance_command(os, Duration::from_millis(62_050)).unwrap_or_default();
+        assert_eq!(by(Os::Ubuntu), "sudo date -s '+62.050 seconds' >/dev/null");
+        assert!(by(Os::Windows).contains("-Adjust ([TimeSpan]::FromMilliseconds(62050))"));
+        assert_eq!(by(Os::Macos), "");
     }
 
     #[test]
