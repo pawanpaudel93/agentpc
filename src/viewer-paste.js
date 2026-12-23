@@ -10,7 +10,9 @@
 // where Ctrl+V means something else (bash: insert next key literally; vim: block select).
 // The Paste button opens a box that does the same, for when a browser won't hand over a paste.
 //
-// A few Cmd shortcuts act as their Ctrl versions in the VM, so Mac habits work there: Cmd+A,
+// A macOS VM has its own Cmd key: there the paste ends with Cmd+V and no shortcut is changed.
+//
+// In other VMs, a few Cmd shortcuts act as their Ctrl versions in the VM, so Mac habits work there: Cmd+A,
 // X, Z, Shift+Z, F and S. Cmd+C presses Ctrl+Insert, which copies in apps and terminals alike,
 // where Ctrl+C would stop the running program. Other Cmd keys still reach the VM as Windows/
 // Super shortcuts. Cmd+W, T, N, Q and Tab belong to the browser and the Mac and never get here.
@@ -29,6 +31,7 @@ import { isMac } from './core/util/browser.js';
 const params = new URLSearchParams(location.hash.slice(1));
 const port = params.get('port') || '';
 const password = params.get('password') || '';
+const macGuest = params.get('os') === 'macos';
 const LIMIT = 1 << 20; // ops::PASTE_LIMIT
 
 const style = document.createElement('style');
@@ -68,7 +71,7 @@ const button = document.createElement('button');
 button.id = 'agentpc_paste_button';
 button.type = 'button';
 button.textContent = 'Paste';
-button.title = 'Paste text into the VM (or press Cmd+V on its screen)';
+button.title = 'Paste text into the VM' + (isMac() ? ' (or press Cmd+V on its screen)' : '');
 
 const panel = document.createElement('div');
 panel.id = 'agentpc_paste_panel';
@@ -172,6 +175,13 @@ async function pasteIntoVm(text, fromMac = false) {
         return;
     }
     rfb.focus();
+    if (macGuest) {
+        // Cmd as noVNC sends it from a Mac keyboard.
+        rfb.sendKey(KeyTable.XK_Alt_L, 'MetaLeft', true);
+        rfb.sendKey(KeyTable.XK_v, 'KeyV');
+        rfb.sendKey(KeyTable.XK_Alt_L, 'MetaLeft', false);
+        return;
+    }
     rfb.sendKey(KeyTable.XK_Shift_L, 'ShiftLeft', true);
     rfb.sendKey(KeyTable.XK_Insert, 'Insert');
     rfb.sendKey(KeyTable.XK_Shift_L, 'ShiftLeft', false);
@@ -191,10 +201,12 @@ const CMD_AS_CTRL = {
 // and release there opens a menu. A Ctrl tap makes it a combination, and releasing it now
 // keeps what follows free of it. noVNC releases it again when Cmd comes up.
 function releaseCmdInVm(rfb) {
-    rfb.sendKey(KeyTable.XK_Control_L, 'ControlLeft', true);
-    rfb.sendKey(KeyTable.XK_Control_L, 'ControlLeft', false);
+    if (!macGuest) {
+        rfb.sendKey(KeyTable.XK_Control_L, 'ControlLeft', true);
+        rfb.sendKey(KeyTable.XK_Control_L, 'ControlLeft', false);
+    }
     rfb.sendKey(KeyTable.XK_Alt_L, 'MetaLeft', false);
-    rfb.sendKey(KeyTable.XK_Super_L, 'MetaRight', false);
+    rfb.sendKey(macGuest ? KeyTable.XK_Alt_L : KeyTable.XK_Super_L, 'MetaRight', false);
 }
 
 // Whether this Cmd press already ran a paste or a Ctrl shortcut. The VM no longer holds its
@@ -231,7 +243,7 @@ window.addEventListener('keydown', (e) => {
         }, 1000);
         return;
     }
-    const target = CMD_AS_CTRL[e.code];
+    const target = macGuest ? undefined : CMD_AS_CTRL[e.code];
     if (target && (!e.shiftKey || e.code === 'KeyZ')) {
         // The browser's own Cmd shortcut (find, save page, select all) must not run either.
         e.stopImmediatePropagation();

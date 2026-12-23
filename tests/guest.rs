@@ -509,6 +509,7 @@ fn a_windows_guest_looks_its_zone_up_only_when_no_guest_has() {
         run(&windows_settle(1, None, None), ok),
         ["clock 1970-01-01T00:00:00"]
     );
+}
 
 /// `script` under bash with `path` as PATH, `tmp` as TMPDIR, `input` on stdin and `env` set.
 fn bash_fed(script: &str, path: &str, tmp: &Path, input: &[u8], env: &[(&str, &Path)]) -> Output {
@@ -714,4 +715,18 @@ fn windows_paste_reports_a_clipboard_failure_and_still_cleans_up() {
     assert!(out.contains("Set-Clipboard failed"), "{out}");
     assert!(!out.contains("secret"), "{out}");
     assert!(empty(&t.0), "temp files left behind");
+}
+
+#[test]
+fn the_macos_paste_reads_the_text_as_utf8_and_reports_a_failure() {
+    let run = |pbcopy: &str| {
+        let out = Command::new("/bin/sh")
+            .args(["-c", &format!("pbcopy() {{ {pbcopy}; }}\n{MACOS_PASTE}")])
+            .env_remove("LC_CTYPE")
+            .output()
+            .unwrap();
+        (out.status.success(), String::from_utf8(out.stdout).unwrap())
+    };
+    assert_eq!(run("echo \"$LC_CTYPE\""), (true, "UTF-8\n".into()));
+    assert_eq!(run("return 1"), (false, "pbcopy failed\n".into()));
 }

@@ -173,7 +173,8 @@ Otherwise, and in Safari and Firefox, the VM's own paste uses Mac text only afte
 button. Cmd+A, X, Z, Shift+Z, F and S act as their Ctrl versions in the VM, and Cmd+C copies with
 Ctrl+Insert, which also works in terminals (in a Linux terminal, Cmd+Z suspends the running program
 as Ctrl+Z does, `fg` resumes it, and Cmd+S pauses output until Ctrl+Q). Other Cmd keys reach the VM
-as its Windows/Super key; Cmd+W, T, N, Q and Tab stay with the browser and the Mac. Ubuntu and Arch images need
+as its Windows/Super key; Cmd+W, T, N, Q and Tab stay with the browser and the Mac. A macOS VM
+gets every other Cmd key as Cmd, and Cmd+V pastes there too. Ubuntu and Arch images need
 `xclip` for this: an image made by an older agentpc gets it with `agentpc image snapshot ubuntu`
 (Ubuntu) or `agentpc image build arch` (Arch).
 

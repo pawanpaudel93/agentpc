@@ -748,8 +748,8 @@ fn feed_within(cmd: &mut Command, input: Option<&[u8]>, limit: Duration) -> Opti
 /// Most text one paste puts on a VM's clipboard.
 pub const PASTE_LIMIT: usize = 1 << 20;
 
-/// Put `text` on the VM's desktop clipboard, ready for the viewer's Shift+Insert: both X
-/// selections (xclip) on Linux, `Set-Clipboard` in the logged-in session on Windows
+/// Put `text` on the VM's desktop clipboard, ready for the viewer's paste key: both X
+/// selections (xclip) on Linux, `Set-Clipboard` in the logged-in session on Windows, pbcopy on macOS
 /// (`guest::*_PASTE`).
 /// The text travels on SSH's stdin and never appears in an error, a log or a command line.
 pub fn paste(inst: &Instance, text: &str) -> Result<()> {
@@ -771,6 +771,7 @@ pub fn paste(inst: &Instance, text: &str) -> Result<()> {
         Os::Ubuntu | Os::Arch => {
             format!("export {LINUX_SESSION_ENV}; {}", crate::guest::LINUX_PASTE)
         }
+        Os::Macos => crate::guest::MACOS_PASTE.to_string(),
     };
     let out = ssh_feeding(
         inst,
