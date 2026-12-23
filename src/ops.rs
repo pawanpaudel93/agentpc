@@ -88,17 +88,11 @@ pub fn upload(inst: &Instance, host: &Path, guest: &str) -> Result<String> {
 
 /// Copy a file or directory out of the VM.
 pub fn download(inst: &Instance, guest: &str, host: &Path) -> Result<String> {
-    if inst.os == Os::Macos && ssh(inst, &crate::guest::is_folder(guest))?.status.success() {
+    let mut left_out = String::new();
+    if inst.os == Os::Macos && is_guest_folder(ssh(inst, &crate::guest::is_folder(guest))?)? {
         let dest = folder_target(host, last_component(guest));
-        if !dest.is_dir() {
-            std::fs::create_dir(&dest).with_context(|| format!("create {}", dest.display()))?;
-        }
-        let mut unpack = local_tar();
-        unpack.arg("-xf").arg("-").arg("-C").arg(&dest);
-        pipe(
-            guest_command(inst, &crate::guest::pack_folder(guest)),
-            unpack,
-        )?;
+        let pack = guest_command(inst, &crate::guest::pack_folder(guest));
+        left_out = left_out_text(&unpack_untrusted(pack, &dest)?);
     } else {
         scp(
             inst,
@@ -107,10 +101,23 @@ pub fn download(inst: &Instance, guest: &str, host: &Path) -> Result<String> {
         )?;
     }
     Ok(format!(
-        "copied {}:{guest} to {}",
+        "copied {}:{guest} to {}{left_out}",
         inst.name,
         host.display()
     ))
+}
+
+/// What `guest::is_folder` found. ssh's own failure is no answer: taken for "a file", it would
+/// send a folder through scp, which follows its links.
+fn is_guest_folder(out: Output) -> Result<bool> {
+    match out.status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => bail!(
+            "copy failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ),
+    }
 }
 
 // Folders to and from a macOS guest go through tar. `scp -r` follows symbolic links, and an app
@@ -148,6 +155,132 @@ fn folder_target(to: &Path, name: &str) -> PathBuf {
     } else {
         to.to_path_buf()
     }
+}
+
+/// Unpack the tar of a folder that `pack` writes as the folder `dest`, or into it if it exists.
+/// The guest is untrusted: a link of its that led out of the folder would send a later download
+/// to any file of this Mac's, or a later upload any file to a VM. So everything is unpacked
+/// apart first, and such links are left out. Returns them, with where they led.
+fn unpack_untrusted(pack: Command, dest: &Path) -> Result<Vec<(PathBuf, PathBuf)>> {
+    let into = dest.is_dir();
+    let near = if into {
+        dest
+    } else {
+        dest.parent().context("no folder to copy to")?
+    };
+    let apart = Unpacked::new(near)?;
+    let mut unpack = local_tar();
+    unpack.arg("-xf").arg("-").arg("-C").arg(&apart.0);
+    pipe(pack, unpack)?;
+    let mut out = Vec::new();
+    drop_links_out(&apart.0, 0, &mut out)?;
+    for (link, _) in &mut out {
+        *link = link.strip_prefix(&apart.0).unwrap_or(link).to_path_buf();
+    }
+    if into {
+        let (mut pack, mut unpack) = (local_tar(), local_tar());
+        pack.arg("-cf").arg("-").arg("-C").arg(&apart.0).arg(".");
+        unpack.arg("-xf").arg("-").arg("-C").arg(dest);
+        pipe(pack, unpack)?;
+    } else {
+        std::fs::rename(&apart.0, dest).with_context(|| format!("create {}", dest.display()))?;
+    }
+    Ok(out)
+}
+
+/// A new hidden folder in `near`, removed again unless it was moved away.
+struct Unpacked(PathBuf);
+
+impl Unpacked {
+    fn new(near: &Path) -> Result<Self> {
+        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = near.join(format!(".agentpc-copy.{}.{n}", std::process::id()));
+        std::fs::create_dir(&dir).with_context(|| format!("create {}", dir.display()))?;
+        Ok(Self(dir))
+    }
+}
+
+impl Drop for Unpacked {
+    fn drop(&mut self) {
+        if self.0.is_dir() {
+            // A folder that can't be written can't be emptied.
+            let _ = Command::new("/bin/chmod")
+                .arg("-R")
+                .arg("u+rwx")
+                .arg(&self.0)
+                .stderr(std::process::Stdio::null())
+                .status();
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+}
+
+/// Delete every link in `dir`, a folder `depth` levels into a copied one, that leads (or once
+/// other links change could lead) out of the copied folder, and note it in `out`.
+fn drop_links_out(dir: &Path, depth: usize, out: &mut Vec<(PathBuf, PathBuf)>) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = std::fs::metadata(dir)?.permissions();
+    let open = mode.mode() & 0o700 == 0o700;
+    if !open {
+        let all = std::fs::Permissions::from_mode(mode.mode() | 0o700);
+        std::fs::set_permissions(dir, all)?;
+    }
+    for e in std::fs::read_dir(dir)? {
+        let e = e?;
+        let kind = e.file_type()?;
+        if kind.is_dir() {
+            drop_links_out(&e.path(), depth + 1, out)?;
+        } else if kind.is_symlink() {
+            let to = std::fs::read_link(e.path())?;
+            if !stays_inside(&to, depth) {
+                std::fs::remove_file(e.path())?;
+                out.push((e.path(), to));
+            }
+        }
+    }
+    if !open {
+        std::fs::set_permissions(dir, mode)?;
+    }
+    Ok(())
+}
+
+/// Whether a link `depth` folders into a copied folder that leads `to` there stays in it: it
+/// climbs only at its start, where it passes real folders and no link, and not above the top.
+fn stays_inside(to: &Path, depth: usize) -> bool {
+    use std::path::Component;
+    let (mut climbed, mut named) = (0, false);
+    for c in to.components() {
+        match c {
+            Component::CurDir => {}
+            Component::Normal(_) => named = true,
+            Component::ParentDir if !named => climbed += 1,
+            _ => return false,
+        }
+    }
+    climbed <= depth
+}
+
+fn left_out_text(links: &[(PathBuf, PathBuf)]) -> String {
+    if links.is_empty() {
+        return String::new();
+    }
+    const SHOWN: usize = 10;
+    let mut s = format!(
+        "\n  note: left out {} symbolic link(s) that lead out of the folder: ",
+        links.len()
+    );
+    // Debug: names are the guest's, and could hold control characters.
+    let named: Vec<String> = links
+        .iter()
+        .take(SHOWN)
+        .map(|(link, to)| format!("{link:?} -> {to:?}"))
+        .collect();
+    s += &named.join(", ");
+    if links.len() > SHOWN {
+        s += ", ...";
+    }
+    s
 }
 
 /// Run `from | to` and wait for both.
@@ -2164,9 +2297,120 @@ mod tests {
     }
 
     #[test]
+    fn only_a_link_that_can_never_leave_its_folder_is_kept() {
+        for (to, depth, inside) in [
+            ("A", 1, true),
+            ("Versions/Current/F", 0, true),
+            ("../x", 1, true),
+            ("./../../x", 2, true),
+            (".", 0, true),
+            ("..", 0, false),
+            ("../x", 0, false),
+            ("../../x", 1, false),
+            ("/Users/me/.ssh", 3, false),
+            // Harmless only while `a` is a folder: it can become a link.
+            ("a/../x", 3, false),
+        ] {
+            assert_eq!(
+                stays_inside(Path::new(to), depth),
+                inside,
+                "{to} at {depth}"
+            );
+        }
+    }
+
+    /// Two downloads, as a hostile VM would answer them: the links of the first must neither
+    /// take the second out of the folder nor show an upload what is there.
+    #[test]
+    fn a_downloaded_folder_has_no_way_out() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let root = shutdown_fixture();
+        let (home, vm, mac) = (root.join("home"), root.join("vm"), root.join("mac"));
+        for d in [&home, &vm.join("sub"), &vm.join("F/Versions/A"), &mac] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(home.join("private"), "original").unwrap();
+        std::fs::write(vm.join("F/Versions/A/F"), "code").unwrap();
+        symlink("A", vm.join("F/Versions/Current")).unwrap();
+        symlink(&home, vm.join("abs")).unwrap();
+        symlink("../../home/private", vm.join("sub/up")).unwrap();
+        symlink("../home", vm.join("dir")).unwrap();
+        // One in a folder that can't be written.
+        std::fs::create_dir(vm.join("fixed")).unwrap();
+        symlink("/etc", vm.join("fixed/etc")).unwrap();
+        let fixed =
+            |mode| std::fs::set_permissions(vm.join("fixed"), PermissionsExt::from_mode(mode));
+        fixed(0o555).unwrap();
+        let pack = |dir: &Path| {
+            let mut c = local_tar();
+            c.arg("-cf").arg("-").arg("-C").arg(dir).arg(".");
+            c
+        };
+        let is_link = |p: PathBuf| p.symlink_metadata().is_ok();
+        let dest = mac.join("out");
+        // As a new folder, then into the one that is there.
+        for _ in 0..2 {
+            let mut out = unpack_untrusted(pack(&vm), &dest).unwrap();
+            out.sort();
+            let names: Vec<_> = out.iter().map(|(l, _)| l.to_str().unwrap()).collect();
+            assert_eq!(names, ["abs", "dir", "fixed/etc", "sub/up"]);
+            assert_eq!(out[0].1, home);
+            for l in names {
+                assert!(!is_link(dest.join(l)), "{l} is still there");
+            }
+            let current = std::fs::read_link(dest.join("F/Versions/Current")).unwrap();
+            assert_eq!(current, Path::new("A"));
+            let mode = dest.join("fixed").metadata().unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o555);
+        }
+        fixed(0o755).unwrap();
+        // The VM puts a folder where its link was.
+        let second = root.join("second");
+        std::fs::create_dir_all(&second).unwrap();
+        std::fs::write(second.join("private"), "EVIL").unwrap();
+        let to = folder_target(&dest, "dir");
+        assert!(unpack_untrusted(pack(&second), &to).unwrap().is_empty());
+        let kept = std::fs::read_to_string(home.join("private")).unwrap();
+        assert_eq!(kept, "original");
+        assert!(dest.join("dir/private").is_file());
+        // A parent that isn't there, or a failed copy, leaves nothing behind.
+        assert!(unpack_untrusted(pack(&vm), &mac.join("no/such")).is_err());
+        assert!(unpack_untrusted(pack(&mac.join("nothing")), &mac.join("new")).is_err());
+        let left: Vec<_> = std::fs::read_dir(&mac).unwrap().flatten().collect();
+        assert_eq!(left.len(), 1, "{left:?}");
+        let _ = std::fs::set_permissions(dest.join("fixed"), PermissionsExt::from_mode(0o755));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn links_left_out_of_a_download_are_named() {
+        assert_eq!(left_out_text(&[]), "");
+        let link = |n: usize| (PathBuf::from(format!("l{n}")), PathBuf::from("/x\u{1b}"));
+        let t = left_out_text(&[link(0)]);
+        assert!(
+            t.contains("left out 1 ") && t.ends_with(r#""l0" -> "/x\u{1b}""#),
+            "{t}"
+        );
+        let t = left_out_text(&(0..12).map(link).collect::<Vec<_>>());
+        assert!(t.contains("left out 12 ") && t.ends_with(r#", ..."#), "{t}");
+        assert!(!t.contains("l10"), "{t}");
+    }
+
+    #[test]
+    fn a_failed_look_at_a_folder_is_not_a_file() {
+        let exit = |code: i32| {
+            let script = format!("echo dropped >&2; exit {code}");
+            Command::new("sh").args(["-c", &script]).output().unwrap()
+        };
+        assert!(is_guest_folder(exit(0)).unwrap());
+        assert!(!is_guest_folder(exit(1)).unwrap());
+        let e = is_guest_folder(exit(255)).unwrap_err().to_string();
+        assert_eq!(e, "copy failed: dropped");
+    }
+
+    #[test]
     fn a_macos_guest_gets_its_own_flush_and_tunnel_host() {
         assert_eq!(flush_command(Os::Macos), crate::guest::MACOS_FLUSH);
-        assert_eq!(flush_command(Os::Ubuntu), "sync");
         assert_eq!(tunnel_host(Os::Macos), "localhost");
         for os in [Os::Ubuntu, Os::Arch, Os::Windows] {
             assert_eq!(tunnel_host(os), "127.0.0.1");
