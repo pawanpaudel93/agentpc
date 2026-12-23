@@ -89,7 +89,8 @@ ACTUAL=$(sha256 "$TMP/$ASSET" | awk '{print $1}')
 [ -n "$EXPECTED" ] && [ "$EXPECTED" = "$ACTUAL" ] ||
   die "checksum mismatch for $ASSET (expected $EXPECTED, got $ACTUAL)."
 
-tar -xzf "$TMP/$ASSET" -C "$TMP"
+# As root, tar would otherwise give the binary to the archive's owner.
+tar --no-same-owner -xzf "$TMP/$ASSET" -C "$TMP"
 SRC=$(find "$TMP" -type f -name agentpc -perm -u+x | head -n 1)
 [ -n "$SRC" ] || die "the archive does not contain an agentpc binary."
 

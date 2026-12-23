@@ -82,7 +82,8 @@ fn install(tarball: &[u8], tmp: &Path, name: &str, version: &str, exe: &Path) ->
     let archive = tmp.join("agentpc.tar.gz");
     std::fs::write(&archive, tarball)?;
     let st = Command::new("tar")
-        .arg("-xzf")
+        // As root, tar would otherwise give the binary to the archive's owner.
+        .args(["--no-same-owner", "-xzf"])
         .arg(&archive)
         .arg("-C")
         .arg(tmp)
