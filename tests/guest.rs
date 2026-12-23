@@ -593,7 +593,13 @@ fn linux_paste_names_a_missing_xclip_and_fails_when_xclip_does() {
     std::fs::create_dir_all(&tmp).unwrap();
     let store = t.0.join("clipboard");
 
-    let out = bash_fed(LINUX_PASTE, "/usr/bin:/bin", &tmp, b"secret", &[]);
+    // Only what the script needs before it looks for xclip: this computer may have a real one.
+    let few = t.0.join("few");
+    std::fs::create_dir_all(&few).unwrap();
+    for tool in ["bash", "cat"] {
+        std::os::unix::fs::symlink(format!("/bin/{tool}"), few.join(tool)).unwrap();
+    }
+    let out = bash_fed(LINUX_PASTE, few.to_str().unwrap(), &tmp, b"secret", &[]);
     assert_eq!(out.status.code(), Some(3), "{out:?}");
     assert!(String::from_utf8_lossy(&out.stdout).contains(NO_XCLIP));
     assert!(empty(&tmp));
