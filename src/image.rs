@@ -1127,7 +1127,7 @@ pub fn base_setup_id(image: &Image) -> String {
         Os::Macos => {
             h.update(macos_setup(Arch::HOST));
             if !image.os.in_vz() {
-                crate::macos_x86::add_setup_id(&mut h);
+                crate::macos_x86::add_setup_id(&mut h, &image.version);
             }
         }
         Os::Windows => {

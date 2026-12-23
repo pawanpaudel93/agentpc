@@ -22,9 +22,15 @@ const FIRSTBOOT_SCRIPT: &str = include_str!("../guests/macos/firstboot.sh");
 const FIRSTBOOT_DAEMON: &str = include_str!("../guests/macos/firstboot.plist");
 
 /// Add what else a build here puts into an image to `image::base_setup_id`.
-pub fn add_setup_id(h: &mut sha2::Sha256) {
+pub fn add_setup_id(h: &mut sha2::Sha256, version: &str) {
     use sha2::Digest;
-    for part in [OPENCORE_VERSION, FIRSTBOOT_SCRIPT, FIRSTBOOT_DAEMON] {
+    for part in [
+        OPENCORE_VERSION,
+        mac_model(version),
+        RECOVERY_SCRIPT,
+        FIRSTBOOT_SCRIPT,
+        FIRSTBOOT_DAEMON,
+    ] {
         h.update(part);
     }
 }
@@ -46,6 +52,15 @@ const RELEASES: [(&str, &str, &str); 2] = [
     ("15", "Mac-7BA5B2D9E42DDD94", "default"),
     ("26", "Mac-CFF7D910A743CAAF", "latest"),
 ];
+
+/// The Mac that a VM of `version` says it is, one that Apple supports with that release: macOS 26
+/// needs an iMac from 2020 (support.apple.com/122867), and 15 takes OpenCore's sample, from 2019.
+fn mac_model(version: &str) -> &'static str {
+    match version {
+        "15" => "iMac19,1",
+        _ => "iMac20,1",
+    }
+}
 
 /// Fail for a release this can't install.
 pub fn check_release(image: &Image) -> Result<()> {
@@ -609,9 +624,15 @@ enum Start {
     Any,
 }
 
+/// The computer OpenCore presents to macOS.
+struct Mac {
+    model: &'static str,
+    uuid: String,
+}
+
 /// OpenCore's settings for a VM, from the sample its release comes with. What isn't named here
 /// is as in the sample; the choices are those OSX-KVM's VMs have proven.
-fn opencore_config(sample: &[u8], uuid: &str, start: Start) -> Result<Vec<u8>> {
+fn opencore_config(sample: &[u8], mac: &Mac, start: Start) -> Result<Vec<u8>> {
     let mut c = Value::from_reader(std::io::Cursor::new(sample))?
         .into_dictionary()
         .context("OpenCore's sample settings are not a dictionary")?;
@@ -686,7 +707,16 @@ fn opencore_config(sample: &[u8], uuid: &str, start: Start) -> Result<Vec<u8>> {
     let vars = Dictionary::from_iter(vars.map(|(k, v)| (k.to_string(), v)));
     set(&mut c, &format!("NVRAM/Add/{apple}"), vars.into())?;
 
-    set(&mut c, "PlatformInfo/Generic/SystemUUID", uuid.into())?;
+    set(
+        &mut c,
+        "PlatformInfo/Generic/SystemUUID",
+        mac.uuid.as_str().into(),
+    )?;
+    set(
+        &mut c,
+        "PlatformInfo/Generic/SystemProductName",
+        mac.model.into(),
+    )?;
     let driver = |name: &str| {
         Value::Dictionary(Dictionary::from_iter([
             ("Arguments".to_string(), Value::from("")),
@@ -735,7 +765,7 @@ const RUN_SCRIPT: &str = "bash /Volumes/AGENTPC/recovery.sh";
 
 /// Write the disk a build starts from: OpenCore, the scripts and what they need. `stage` is
 /// recovery.sh's.
-fn setup_disk(disk: &Path, archive: &Path, uuid: &str, stage: &str, start: Start) -> Result<()> {
+fn setup_disk(disk: &Path, archive: &Path, mac: &Mac, stage: &str, start: Start) -> Result<()> {
     let mut zip = zip::ZipArchive::new(std::fs::File::open(archive)?)?;
     let mut unpack = |name: &str| -> Result<Vec<u8>> {
         let mut body = Vec::new();
@@ -758,11 +788,11 @@ fn setup_disk(disk: &Path, archive: &Path, uuid: &str, stage: &str, start: Start
         ),
         (
             "EFI/OC/config.plist".into(),
-            opencore_config(&sample, uuid, start)?,
+            opencore_config(&sample, mac, start)?,
         ),
         (
             "final.plist".into(),
-            opencore_config(&sample, uuid, Start::Any)?,
+            opencore_config(&sample, mac, Start::Any)?,
         ),
         ("recovery.sh".into(), RECOVERY_SCRIPT.into()),
         ("firstboot.sh".into(), FIRSTBOOT_SCRIPT.into()),
@@ -845,7 +875,10 @@ fn read_back(disk: &Path, name: &str) -> Option<String> {
 /// `image::prepare_guest`.
 pub fn build(inst: &Instance, recovery: &Path) -> Result<()> {
     let archive = opencore()?;
-    let uuid = crate::macos::random_uuid()?;
+    let mac = Mac {
+        model: mac_model(&inst.image.version),
+        uuid: crate::macos::random_uuid()?,
+    };
     let disk = inst.disk().to_string_lossy().into_owned();
     let size = format!("{DISK_GB}G");
     crate::ops::run("qemu-img", &["create", "-q", "-f", "qcow2", &disk, &size])?;
@@ -853,7 +886,7 @@ pub fn build(inst: &Instance, recovery: &Path) -> Result<()> {
     let setup = inst.dir.join("setup.img");
 
     log!("starting macOS Recovery");
-    setup_disk(&setup, &archive, &uuid, "install", Start::Recovery)?;
+    setup_disk(&setup, &archive, &mac, "install", Start::Recovery)?;
     run_recovery(inst, &setup, recovery, Duration::from_secs(4 * 3600))?;
     // The installer restarts the VM without a word from the script.
     if let Some(why) = read_back(&setup, "result") {
@@ -863,13 +896,13 @@ pub fn build(inst: &Instance, recovery: &Path) -> Result<()> {
     log!("installing macOS (30 min or more)");
     let mut tries = 0;
     loop {
-        setup_disk(&setup, &archive, &uuid, "configure", Start::Any)?;
+        setup_disk(&setup, &archive, &mac, "configure", Start::Any)?;
         qemu::start(inst, &setup_drive(&setup))?;
         wait_installed(inst)?;
         // Setup Assistant waits; nobody is there to ask for a clean shutdown.
         qemu::quit(inst);
         log!("setting up the installed macOS from Recovery");
-        setup_disk(&setup, &archive, &uuid, "configure", Start::Recovery)?;
+        setup_disk(&setup, &archive, &mac, "configure", Start::Recovery)?;
         run_recovery(inst, &setup, recovery, Duration::from_secs(1200))?;
         match read_back(&setup, "result").as_deref() {
             Some("ok") => break,
@@ -1269,16 +1302,29 @@ mod tests {
         drop(f);
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&checker, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let uuid = crate::macos::random_uuid().unwrap();
-        for (name, start) in [("recovery", Start::Recovery), ("any", Start::Any)] {
+        for (name, model, start) in [
+            ("recovery-15", "iMac19,1", Start::Recovery),
+            ("any-15", "iMac19,1", Start::Any),
+            ("recovery-26", "iMac20,1", Start::Recovery),
+            ("any-26", "iMac20,1", Start::Any),
+        ] {
             let disk = home().join(format!("{name}.img"));
-            setup_disk(&disk, &archive, &uuid, "install", start).unwrap();
+            let mac = Mac {
+                model: mac_model(name.rsplit('-').next().unwrap()),
+                uuid: crate::macos::random_uuid().unwrap(),
+            };
+            setup_disk(&disk, &archive, &mac, "install", start).unwrap();
             for file in ["EFI/OC/config.plist", "final.plist"] {
                 let plist = home().join("config.plist");
                 std::fs::write(&plist, read_back(&disk, file).unwrap()).unwrap();
                 let out = Command::new(&checker).arg(&plist).output().unwrap();
                 let text = String::from_utf8_lossy(&out.stdout);
                 assert!(out.status.success(), "{file}: {text}");
+                let settings = Value::from_file(&plist).unwrap();
+                let generic = &settings.as_dictionary().unwrap()["PlatformInfo"];
+                let generic = &generic.as_dictionary().unwrap()["Generic"];
+                let generic = generic.as_dictionary().unwrap();
+                assert_eq!(generic["SystemProductName"].as_string(), Some(model));
             }
             assert_eq!(read_back(&disk, "stage").unwrap(), "install 85899345920");
             assert_eq!(read_back(&disk, "result"), None);
