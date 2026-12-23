@@ -710,7 +710,7 @@ you to know, and the build doesn't start without `--accept-apple-license`.
 
 An x86_64 computer needs:
 
-- a processor with AVX2 (Intel from 2013 on, AMD Ryzen), KVM, and 120 GB of free disk;
+- a processor with AVX2 (Intel from 2013 on, AMD Ryzen), KVM, and 90 GB of free disk;
 - KVM set to ignore unknown processor registers: `echo 'options kvm ignore_msrs=1' | sudo tee
   /etc/modprobe.d/agentpc-kvm.conf`, then restart;
 - the 64-character key from your Apple computer's SMC chip, in `~/.agentpc/apple-smc-key` or

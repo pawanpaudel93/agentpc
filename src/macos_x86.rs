@@ -31,9 +31,11 @@ pub fn add_setup_id(h: &mut sha2::Sha256) {
 
 const DISK_GB: u64 = 80;
 
-/// Free space a build needs: the installed system, the installer's own copy of it, the copies
-/// that become the image and its snapshot, and the snapshot's memory.
-pub const BUILD_GB: u64 = 120;
+/// Free space a build needs. It uses most while the snapshot is written: the image and the
+/// snapshot's disk (an installed macOS takes about 25 GB; 30 GB each here), what each boot adds,
+/// the snapshot's memory (8 GB) and Recovery. An estimate: no real build has been measured. A
+/// step that needs more waits for the space (`image::wait_for_space`).
+pub const BUILD_GB: u64 = 90;
 
 const OPENCORE_VERSION: &str = "1.0.8";
 const OPENCORE_SHA256: &str = "2011e8b7216ecb2645d97ea710df965947edd406846e92050b9bc4190be6d27b";
