@@ -145,6 +145,18 @@ install || fail "no sudo"
 grep -q 'as root, run: apt-get install' "$C/out" || fail "no sudo: no advice"
 echo "ok   packages left to the user"
 
+# Ctrl-C while sudo asks for the password ends the installer.
+setup Linux x86_64
+release x86_64-unknown-linux-musl
+manager apt-get
+stub sudo <<'EOF'
+kill -INT $PPID
+exit 1
+EOF
+! install || fail "went on after Ctrl-C"
+! grep -q mcp-install "$C/log" || fail "Ctrl-C: registered the MCP server"
+echo "ok   Ctrl-C"
+
 setup Darwin arm64
 release aarch64-apple-darwin
 stub qemu-system-aarch64 </dev/null

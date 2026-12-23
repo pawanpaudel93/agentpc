@@ -75,7 +75,8 @@ URL="https://github.com/$REPO/releases/download/v$VERSION/$ASSET"
 
 # --- download + verify -----------------------------------------------------
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/agentpc-install.XXXXXX")
-trap 'rm -rf "$TMP" ${NEW:+"$NEW"}' EXIT INT TERM
+trap 'rm -rf "$TMP" ${NEW:+"$NEW"}' EXIT
+trap 'exit 130' INT TERM
 
 say "Downloading agentpc $VERSION"
 curl -fSL --retry 3 --progress-bar -o "$TMP/$ASSET" "$URL" ||
@@ -271,7 +272,7 @@ EOF
   macOS (downloads it from Apple):
   agentpc image build macos     # once, ~30 min + ~18 GB download
 EOF
-echo "  Other versions (ubuntu-22.04, windows-11-23h2, ...): agentpc image build --help"
+echo "  Other versions (ubuntu-22.04, ...): agentpc image build --help"
 [ "$TARGET" = x86_64-unknown-linux-musl ] ||
   echo "  x86_64 Linux programs and amd64 containers: agentpc create ubuntu-x86apps (or arch-x86apps)"
 cat <<EOF
