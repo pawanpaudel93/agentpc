@@ -670,9 +670,15 @@ fn ensure_space_to_copy(source: &Path, need_gb: u64, action: &str) -> Result<()>
     ensure_free_space(need_gb + copy_gb, action)
 }
 
+/// Bytes in GB, rounded up: Linux leaves out the memory its kernel keeps, so an 8 GB computer
+/// reports 7.7.
+fn whole_gb(bytes: u64) -> u64 {
+    bytes.div_ceil(1 << 30)
+}
+
 /// Refuse a VM whose RAM exceeds the Mac's, and warn if running VMs would oversubscribe it.
 fn check_memory(want_gb: u32) -> Result<()> {
-    let Some(total_gb) = crate::instance::host_mem_bytes().map(|b| b >> 30) else {
+    let Some(total_gb) = crate::instance::host_mem_bytes().map(whole_gb) else {
         return Ok(());
     };
     if u64::from(want_gb) > total_gb {
@@ -2224,6 +2230,12 @@ mod tests {
             let e = precheck(Os::Macos, None, memory, cpus).unwrap_err();
             assert!(e.to_string().contains("at least 4 GB"), "{e}");
         }
+    }
+
+    #[test]
+    fn memory_short_of_a_whole_gb_counts_as_it() {
+        assert_eq!(whole_gb(8 << 30), 8);
+        assert_eq!(whole_gb(8_160_000 * 1024), 8);
     }
 
     #[test]
