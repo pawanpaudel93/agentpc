@@ -315,6 +315,14 @@ impl Drop for BuildGuard {
         if !self.armed {
             return;
         }
+        // The VM's logs go with it, and nothing else says why a guest didn't come up.
+        for which in ["qemu", "serial"] {
+            if let Ok(tail) = crate::ops::read_log(&self.inst, which, 15)
+                && !tail.trim().is_empty()
+            {
+                log!("{}: end of its {which} log:\n{tail}", self.inst.name);
+            }
+        }
         qemu::quit(&self.inst);
         let _ = std::fs::remove_dir_all(&self.inst.dir);
         remove_image_tmp(&self.image);
@@ -1631,6 +1639,15 @@ fn iso_is_for(name: &str, arch: Arch) -> bool {
     }
 }
 
+/// Whether `version` names a Windows release, downloadable on this computer or not, rather than
+/// being the user's own name for an ISO.
+fn is_windows_release(version: &str) -> bool {
+    ARM64_WINDOWS_ISOS
+        .iter()
+        .chain(X86_64_WINDOWS_ISOS)
+        .any(|w| w.version == version)
+}
+
 pub(crate) fn windows_iso_entry(version: &str) -> Option<&'static WinIso> {
     windows_isos(Arch::HOST)
         .iter()
@@ -1649,7 +1666,7 @@ fn windows_iso(version: &str, iso: Option<PathBuf>) -> Result<PathBuf> {
             let found = p
                 .file_name()
                 .and_then(|n| iso_release(&n.to_string_lossy()));
-            if windows_iso_entry(version).is_some()
+            if is_windows_release(version)
                 && let Some(found) = found.filter(|f| f != version)
             {
                 bail!(
@@ -2455,6 +2472,23 @@ mod tests {
                 assert_eq!(iso_is_for(name, a), a == arch, "{name}");
             }
         }
+    }
+
+    /// On every computer, also for a release it has no download for.
+    #[test]
+    fn refuses_an_iso_of_another_release() {
+        let dir = std::env::temp_dir().join(format!("agentpc-iso-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let iso = dir.join("Win11_24H2_English.iso");
+        std::fs::write(&iso, "").unwrap();
+        for other in ["11-23h2", "11-25h2"] {
+            let e = super::windows_iso(other, Some(iso.clone())).unwrap_err();
+            assert!(e.to_string().contains("is a Windows 11 24H2 ISO"), "{e}");
+        }
+        for fits in ["11-24h2", "custom"] {
+            assert_eq!(super::windows_iso(fits, Some(iso.clone())).unwrap(), iso);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

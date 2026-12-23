@@ -68,6 +68,18 @@ fn fit_vars(inst: &Instance) -> Result<()> {
     Ok(())
 }
 
+/// The display device VMs use.
+pub const DISPLAY_DEVICE: &str = "virtio-gpu-pci";
+
+/// Whether QEMU has it: some distributions package it apart, and no VM starts without it.
+pub fn has_display_device() -> bool {
+    qemu_bin()
+        .and_then(|bin| Ok(Command::new(bin).args(["-device", "help"]).output()?))
+        .is_ok_and(|out| {
+            String::from_utf8_lossy(&out.stdout).contains(&format!("\"{DISPLAY_DEVICE}\""))
+        })
+}
+
 pub fn which(cmd: &str) -> Option<PathBuf> {
     std::env::var_os("PATH")?
         .to_str()?
@@ -443,7 +455,7 @@ fn launch(
                 "type=11,value=agentpc-ssh-key={}",
                 key.trim().replace(',', ",,")
             ));
-            args.extend(["-device", "virtio-gpu-pci"].map(String::from));
+            args.extend(["-device", DISPLAY_DEVICE].map(String::from));
             args.push("-drive".into());
             args.push(format!(
                 "file={},if=virtio,format=qcow2,discard=unmap,cache=writeback",
