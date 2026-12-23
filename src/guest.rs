@@ -1,5 +1,6 @@
 //! Guest-side scripts for checkpoint_vm's flush, for create_vm(from_checkpoint)'s job-record
-//! cleanup and for copying folders to and from macOS. No `crate::` dependencies, so tests/guest.rs runs them for real (bash, and pwsh when
+//! cleanup, for copying folders to and from macOS, and for what every start sets in the guest
+//! (clock, time zone, FEX). No `crate::` dependencies, so tests/guest.rs runs them for real (bash, and pwsh when
 //! this machine has it). The Windows ones are raw PowerShell 5.1: `ops::windows_command` wraps
 //! them for the guest's SSH shell.
 
@@ -105,3 +106,90 @@ try {
   if ((AgentpcJobTasks).Count) { exit 1 }
 } catch { exit 1 }
 'AGENTPC_CLEARED'"#;
+
+/// Printed by the settle scripts, one per line, for a step that failed.
+pub const CLOCK_FAILED: &str = "agentpc-failed: clock";
+pub const ZONE_FAILED: &str = "agentpc-failed: zone";
+pub const FEX_FAILED: &str = "agentpc-failed: fex";
+
+/// Printed before the Windows name the guest found for the Mac's time zone.
+pub const ZONE_NAME: &str = "agentpc-zone: ";
+
+/// A guest reply's lines (Windows PowerShell may start its output with a UTF-8 BOM).
+pub fn said_lines(said: &str) -> impl Iterator<Item = &str> {
+    said.lines()
+        .map(|l| l.trim_start_matches('\u{feff}').trim())
+}
+
+/// `ops::settle_guest`'s script for a Linux guest. Every step runs, and the exit code is 0.
+pub fn linux_settle(ms: u128, zone: Option<&str>, fex: Option<&str>) -> String {
+    let mut s = format!(
+        "sudo date -s @{}.{:03} >/dev/null || echo '{CLOCK_FAILED}'",
+        ms / 1000,
+        ms % 1000
+    );
+    if let Some(mode) = fex {
+        s += &format!("; sudo /usr/local/sbin/agentpc-fex-tso {mode} >&2 || echo '{FEX_FAILED}'");
+    }
+    if let Some(tz) = zone {
+        s += &format!("; sudo timedatectl set-timezone {tz} || echo '{ZONE_FAILED}'");
+    }
+    s
+}
+
+/// The same for a macOS guest.
+pub fn macos_settle(ms: u128, zone: Option<&str>) -> String {
+    let mut s = format!(
+        "sudo date -f %s {} >/dev/null || echo '{CLOCK_FAILED}'",
+        ms / 1000
+    );
+    if let Some(tz) = zone {
+        s += &format!(
+            "; sudo systemsetup -settimezone {tz} >/dev/null 2>&1 || echo '{ZONE_FAILED}'"
+        );
+    }
+    s
+}
+
+/// `ops::settle_guest`'s script for Windows. `known` is the zone's Windows name when an earlier
+/// guest looked it up.
+pub fn windows_settle(ms: u128, zone: Option<&str>, known: Option<&str>) -> String {
+    let mut s = format!(
+        "try {{ Set-Date -Date ([DateTimeOffset]::FromUnixTimeMilliseconds({ms}).LocalDateTime) \
+         -ErrorAction Stop | Out-Null }} catch {{ [Console]::Error.WriteLine($_); '{CLOCK_FAILED}' }}\n"
+    );
+    match (zone, known) {
+        (None, _) => {}
+        (Some(_), Some(name)) => s += &format!("$w = '{name}'\n"),
+        // Windows PowerShell 5.1 (.NET Framework) can't map IANA ids, but Windows ships ICU.
+        (Some(tz), None) => {
+            s += &format!(
+                r#"$w = $null
+try {{
+Add-Type -ErrorAction Stop -TypeDefinition @"
+using System; using System.Runtime.InteropServices; using System.Text;
+public static class AgentpcIcu {{
+  [DllImport("icu.dll", CharSet = CharSet.Unicode)]
+  static extern int ucal_getWindowsTimeZoneID(string id, int len, StringBuilder w, int cap, ref int st);
+  public static string Win(string iana) {{
+    var sb = new StringBuilder(128); int st = 0;
+    int n = ucal_getWindowsTimeZoneID(iana, iana.Length, sb, sb.Capacity, ref st);
+    return (st > 0 || n <= 0) ? null : sb.ToString(0, n);
+  }}
+}}
+"@
+$w = [AgentpcIcu]::Win('{tz}')
+if ($w) {{ '{ZONE_NAME}' + $w }}
+}} catch {{ [Console]::Error.WriteLine($_) }}
+"#
+            );
+        }
+    }
+    if zone.is_some() {
+        s += &format!(
+            "if ($w) {{ tzutil /s $w }}\n\
+             if (-not $w -or $LASTEXITCODE) {{ '{ZONE_FAILED}' }}\n"
+        );
+    }
+    s + "exit 0"
+}

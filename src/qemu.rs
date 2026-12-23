@@ -11,7 +11,7 @@ use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 
 use crate::host::Arch;
-use crate::instance::{Instance, Os, kill};
+use crate::instance::{Instance, Os, kill, pid_alive};
 use crate::log;
 
 pub fn qemu_bin() -> Result<PathBuf> {
@@ -249,9 +249,8 @@ pub fn save_state(inst: &Instance, out: &Path) -> Result<()> {
     let mut q = Qmp::connect(inst)?;
     pause_and_save(inst, &mut q, out)?;
     let _ = q.execute("quit", None);
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while inst.running() && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(100));
+    if let Some(pid) = pid {
+        wait_exit(inst, pid, Instant::now() + Duration::from_secs(30));
     }
     if let Some(pid) = pid {
         wait_released(pid);
@@ -310,7 +309,8 @@ fn pause_and_save(inst: &Instance, q: &mut Qmp, out: &Path) -> Result<()> {
         q,
         "saving",
         Duration::from_secs(600),
-        Duration::from_millis(100),
+        // The guest is paused until this notices the end.
+        Duration::from_millis(10),
     )?;
     // Record the machine type so this state resumes on the same machine: the one this VM
     // runs on, not the current default.
@@ -626,16 +626,41 @@ pub fn quit(inst: &Instance) {
         return crate::vz::settle(inst);
     };
     let _ = Qmp::connect(inst).and_then(|mut q| q.execute("quit", None));
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while inst.running() && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    if inst.running() {
+    if !wait_exit(inst, pid, Instant::now() + Duration::from_secs(5)) {
         kill(pid, 9);
-        wait_gone(inst);
+        wait_gone(inst, pid);
     }
     wait_released(pid);
     crate::vz::settle(inst);
+}
+
+/// Wait until our QEMU `pid` (from `inst.pid()`, which proved it ours) exits; false if it
+/// hasn't by `deadline`.
+fn wait_exit(inst: &Instance, pid: i32, deadline: Instant) -> bool {
+    wait_until(&watch(pid, || inst.running()), deadline)
+}
+
+/// A check, cheap enough to repeat every few ms, that the process `pid` still runs. A pid that
+/// is gone is noticed at once. One that exists is confirmed with `running`
+/// (`Instance::running`, which starts a `ps`) less and less often, twice a second at the least:
+/// an exited QEMU keeps its pid until its parent reaps it.
+pub fn watch(pid: i32, running: impl Fn() -> bool) -> impl Fn() -> bool {
+    use std::cell::Cell;
+    let pause = Cell::new(Duration::from_millis(50));
+    let next = Cell::new(Instant::now() + pause.get());
+    move || {
+        if !pid_alive(pid) {
+            // Clears the stale pid file.
+            return running();
+        }
+        if Instant::now() < next.get() {
+            return true;
+        }
+        let up = running();
+        pause.set((pause.get() * 2).min(Duration::from_millis(500)));
+        next.set(Instant::now() + pause.get());
+        up
+    }
 }
 
 /// Wait until the QEMU that was process `pid` has let go of its disk and ports, which the next
@@ -646,12 +671,8 @@ fn wait_released(pid: i32) {
 
 /// After a SIGKILL: wait until QEMU is really gone (its disk and sockets released) before a
 /// caller replaces or deletes them.
-fn wait_gone(inst: &Instance) {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while inst.running() && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    if inst.running() {
+fn wait_gone(inst: &Instance, pid: i32) {
+    if !wait_exit(inst, pid, Instant::now() + Duration::from_secs(10)) {
         log!("{}: QEMU still hasn't exited after SIGKILL", inst.name);
     }
 }
@@ -676,21 +697,16 @@ pub fn stop(inst: &Instance) -> Result<()> {
         return Ok(());
     };
     ask_to_shut_down(inst, Instant::now() + Duration::from_secs(20));
-    let deadline = Instant::now() + Duration::from_secs(180);
-    while Instant::now() < deadline {
-        if !inst.running() {
-            wait_released(pid);
-            crate::vz::settle(inst);
-            return Ok(());
-        }
-        std::thread::sleep(Duration::from_millis(500));
+    if wait_exit(inst, pid, Instant::now() + Duration::from_secs(180)) {
+        wait_released(pid);
+        crate::vz::settle(inst);
+        return Ok(());
     }
     log!("{}: no clean shutdown after 180s, forcing", inst.name);
     let _ = Qmp::connect(inst).and_then(|mut q| q.execute("quit", None));
-    std::thread::sleep(Duration::from_secs(2));
-    if inst.running() {
+    if !wait_exit(inst, pid, Instant::now() + Duration::from_secs(2)) {
         kill(pid, 9);
-        wait_gone(inst);
+        wait_gone(inst, pid);
     }
     if inst.running() {
         bail!("{}: QEMU would not exit", inst.name);
@@ -713,7 +729,7 @@ pub fn stop_until(inst: &Instance, deadline: Instant) -> Result<()> {
     if !stop_before(
         deadline,
         ask,
-        || inst.running(),
+        watch(pid, || inst.running()),
         |command, deadline| {
             if command == "system_powerdown" {
                 ask_to_shut_down(inst, deadline);
@@ -770,7 +786,7 @@ fn wait_until(running: &impl Fn() -> bool, deadline: Instant) -> bool {
         if remaining.is_zero() {
             return false;
         }
-        std::thread::sleep(remaining.min(Duration::from_millis(50)));
+        std::thread::sleep(remaining.min(Duration::from_millis(20)));
     }
     true
 }
@@ -1019,8 +1035,8 @@ mod tests {
         assert_eq!(RunState::Running.as_str(), "running");
     }
     use super::{
-        Migration, RunState, check_same_cpu, machine_sidecar, resume_machine, sidecar_text,
-        stop_before, tso_on_every_vcpu,
+        Command, Migration, RunState, check_same_cpu, machine_sidecar, resume_machine,
+        sidecar_text, stop_before, tso_on_every_vcpu, wait_until, watch,
     };
     use serde_json::{Value, json};
     use std::cell::{Cell, RefCell};
@@ -1094,6 +1110,36 @@ mod tests {
         check_same_cpu(&state, Some("Intel 6")).unwrap();
         std::fs::remove_file(&sidecar).unwrap();
         check_same_cpu(&state, Some("Intel 6")).unwrap();
+    }
+
+    #[test]
+    fn watching_a_process_notices_its_end_and_an_unreaped_one() {
+        use std::cell::Cell;
+        let mut child = Command::new("sleep").arg("30").spawn().unwrap();
+        let asked = Cell::new(0);
+        let defunct = Cell::new(false);
+        let up = watch(child.id() as i32, || {
+            asked.set(asked.get() + 1);
+            !defunct.get()
+        });
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_millis(400) {
+            assert!(up());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            (1..=4).contains(&asked.get()),
+            "{} full checks",
+            asked.get()
+        );
+        // Exited but not reaped: its pid still exists, and only the full check can tell.
+        child.kill().unwrap();
+        defunct.set(true);
+        assert!(wait_until(&up, Instant::now() + Duration::from_secs(5)));
+        assert!(start.elapsed() < Duration::from_secs(2));
+        // Reaped: the pid is gone, which needs no waiting for the next full check.
+        child.wait().unwrap();
+        assert!(!up());
     }
 
     #[test]

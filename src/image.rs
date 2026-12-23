@@ -444,8 +444,9 @@ pub(crate) fn pinned_build_error(image: &Image) -> String {
 }
 
 /// Capture the image's snapshot: boot the image once, let the desktop
-/// settle, then save RAM and flatten the disk as it was at that instant. Clones of it
-/// resume in seconds instead of booting.
+/// settle, then save RAM and the disk as it was at that instant (see `write_snapshot_disk`:
+/// normally only its difference from the image's, which has to stay). Clones of it resume in
+/// seconds instead of booting.
 pub fn snapshot(image: &Image) -> Result<()> {
     crate::setup::check_qemu_version()?;
     let _lock = crate::instance::image_lock(image)?;
@@ -483,9 +484,8 @@ fn bake_base(image: &Image) -> Result<()> {
     );
     flatten(inst, &disk_tmp)?;
     std::fs::copy(inst.vars(), &vars_tmp)?;
-    // The old snapshot was captured from the old base; it is recaptured next.
-    image.remove_snapshot();
-    promote_files(&disk_tmp, &vars_tmp, &disk, &vars)?;
+    // Takes the old snapshot too; it is recaptured next.
+    promote_files(&disk_tmp, &vars_tmp, &disk, &vars, &image.snapshot_files())?;
     // Recorded only once the baked disk is in place: an interrupted bake bakes again.
     let mut info = read_info(image).unwrap_or_default();
     info.base_guest_scripts = guest_scripts_id(image);
@@ -587,9 +587,15 @@ pub(crate) fn snapshot_locked(image: &Image) -> Result<()> {
     }
     let state_tmp = state.with_extension("state.tmp");
     let mem = u64::from(inst.size().0) << 30;
-    // The flattened convert writes the image's data plus the overlay's in full.
+    // A whole snapshot disk is the image's data plus the overlay's; a difference, the overlay's.
+    let whole = !os.in_vz() && has_compressed_clusters(&image.disk());
+    let base = if whole {
+        copy_size(os, &image.disk())
+    } else {
+        0
+    };
     wait_for_space(
-        copy_size(os, &image.disk()) + copy_size(os, &inst.disk()) + mem + (1 << 30),
+        base + copy_size(os, &inst.disk()) + mem + (1 << 30),
         &format!("save the {} snapshot", inst.image),
     )?;
     match qemu::save_state(inst, &state_tmp) {
@@ -616,7 +622,11 @@ pub(crate) fn snapshot_locked(image: &Image) -> Result<()> {
     }
     image.remove_snapshot();
     let disk_tmp = disk.with_extension(format!("{}.tmp", image.os.disk_ext()));
-    flatten(inst, &disk_tmp)?;
+    if os.in_vz() {
+        flatten(inst, &disk_tmp)?;
+    } else {
+        write_snapshot_disk(&inst.disk(), &image.disk(), whole, &disk_tmp)?;
+    }
     std::fs::rename(&disk_tmp, &disk)?;
     std::fs::copy(inst.vars(), &vars)?;
     // Move the machine-type sidecar save_state wrote next to the temp state alongside it.
@@ -693,6 +703,38 @@ fn flatten(inst: &Instance, to: &Path) -> Result<()> {
             &to.to_string_lossy(),
         ],
     )
+}
+
+/// Write a scratch VM's disk, an overlay on the image disk `base`, to `out` beside `base`.
+/// Normally only what differs from `base`, which stays its backing file: a whole copy would
+/// take the image's space twice, on disk and in the Mac's file cache. `whole` copies
+/// everything, for a compressed base (a pulled image's), whose data VMs would otherwise
+/// decompress on every read.
+fn write_snapshot_disk(overlay: &Path, base: &Path, whole: bool, out: &Path) -> Result<()> {
+    // By name, resolved beside `out`, so $AGENTPC_HOME can move.
+    let name = base.file_name().context("image disk has no name")?;
+    let name = name.to_string_lossy();
+    let (overlay, out) = (overlay.to_string_lossy(), out.to_string_lossy());
+    let mut args = vec!["convert", "-O", "qcow2"];
+    if !whole {
+        args.extend(["-B", &*name, "-F", "qcow2"]);
+    }
+    args.extend([&*overlay, &*out]);
+    run("qemu-img", &args)
+}
+
+/// Whether a qcow2 stores any data compressed. True when that can't be told, for the caller's
+/// slower but always good choice.
+fn has_compressed_clusters(disk: &Path) -> bool {
+    let out = Command::new("qemu-img")
+        .args(["check", "--output=json", "-f", "qcow2"])
+        .arg(disk)
+        .output();
+    out.ok()
+        .and_then(|o| serde_json::from_slice::<serde_json::Value>(&o.stdout).ok())
+        // qemu-img leaves the count out when it is 0.
+        .filter(|v| v["allocated-clusters"].is_u64())
+        .is_none_or(|v| v["compressed-clusters"].as_u64().unwrap_or(0) > 0)
 }
 
 /// Give a scratch VM a disk on top of `image`'s (a qcow2 overlay) and a copy of its vars.
@@ -802,13 +844,11 @@ fn build_arch(image: &Image, name: &str) -> Result<()> {
             &tmp.to_string_lossy(),
         ],
     )?;
-    // Only now, with the new disk written whole, does the old image go: an old snapshot
-    // would resume the previous build.
-    image.remove_snapshot();
     // Blank vars: edk2 initializes them at first boot and finds systemd-boot on the disk.
     let vars_tmp = vars.with_extension("fd.tmp");
     qemu::create_vars(&vars_tmp)?;
-    promote_files(&tmp, &vars_tmp, &disk, &vars)?;
+    // Only now, with the new disk written whole, does the old image go.
+    promote_files(&tmp, &vars_tmp, &disk, &vars, &image.snapshot_files())?;
     std::fs::remove_dir_all(&inst.dir)?;
     // The image is in place and the helper VM gone; snapshot_locked guards its own VM.
     guard.keep();
@@ -1557,8 +1597,23 @@ pub fn remove(image: &Image) -> Result<String> {
 
 /// Swap a new disk and vars in for an image's current ones. The image exists while its disk
 /// does, so the old disk goes first: an interruption leaves no image (fetched or built again
-/// on next use), never a new firmware file beside the old disk or the reverse.
-fn promote_files(disk_tmp: &Path, vars_tmp: &Path, disk: &Path, vars: &Path) -> Result<()> {
+/// on next use), never a new firmware file beside the old disk or the reverse. The image's
+/// `snapshot` files go before that: they are of the old disk, and useless without it.
+pub(crate) fn promote_files(
+    disk_tmp: &Path,
+    vars_tmp: &Path,
+    disk: &Path,
+    vars: &Path,
+    snapshot: &[PathBuf],
+) -> Result<()> {
+    for p in snapshot {
+        match std::fs::remove_file(p) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                return Err(e).with_context(|| format!("remove {}", p.display()));
+            }
+            _ => {}
+        }
+    }
     match std::fs::remove_file(disk) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
         _ => {}
@@ -2278,17 +2333,17 @@ fn promote_image(inst: &Instance) -> Result<()> {
     )?;
     // The old image stays usable until the new one is written whole.
     flatten(inst, &tmp)?;
-    // An old snapshot would resume the previous build.
-    image.remove_snapshot();
     let vars_tmp = vars.with_extension("fd.tmp");
     std::fs::copy(inst.vars(), &vars_tmp)?;
     if image.os.in_vz() {
-        // Belongs to the new disk only, so the old one goes first (see promote_files).
+        // Belongs to the new disk only, so the old one goes first (see promote_files),
+        // and before it its snapshot, which would resume the previous build.
+        image.remove_snapshot();
         let _ = std::fs::remove_file(&disk);
         let _ = std::fs::remove_file(image.identity());
         std::fs::copy(inst.identity(), image.identity())?;
     }
-    promote_files(&tmp, &vars_tmp, &disk, &vars)?;
+    promote_files(&tmp, &vars_tmp, &disk, &vars, &image.snapshot_files())?;
     std::fs::remove_dir_all(&inst.dir)?;
     let size = std::fs::metadata(&disk)?.len() as f64 / 1e9;
     log!("{image} image ready ({size:.1} GB)");
@@ -2310,6 +2365,80 @@ mod tests {
         assert_eq!(copy_size(Os::Macos, &file), macos);
         assert_eq!(copy_size(Os::Windows, &file), allocated(&file));
         std::fs::remove_file(&file).unwrap();
+    }
+
+    #[test]
+    fn a_snapshot_disk_holds_only_what_differs_from_an_uncompressed_image() {
+        use super::{allocated, has_compressed_clusters, write_snapshot_disk};
+        let tool = |cmd: &str, args: &[&str]| {
+            let out = std::process::Command::new(cmd).args(args).output().ok()?;
+            assert!(out.status.success(), "{cmd} {args:?}: {out:?}");
+            Some(String::from_utf8_lossy(&out.stdout).into_owned())
+        };
+        if tool("qemu-img", &["--version"]).is_none() || tool("qemu-io", &["--version"]).is_none() {
+            eprintln!("no qemu-img and qemu-io here; skipped");
+            return;
+        }
+        let home = std::env::temp_dir().join(format!("agentpc-delta-{}", std::process::id()));
+        let (images, vm) = (home.join("images"), home.join("instances/_snap-x"));
+        std::fs::create_dir_all(&images).unwrap();
+        std::fs::create_dir_all(&vm).unwrap();
+        let at = |p: &std::path::Path| p.to_string_lossy().into_owned();
+        let (plain, packed) = (images.join("plain.qcow2"), images.join("packed.qcow2"));
+        tool(
+            "qemu-img",
+            &["create", "-q", "-f", "qcow2", &at(&plain), "64M"],
+        );
+        tool("qemu-io", &["-c", "write -P 5 0 32M", &at(&plain)]);
+        tool(
+            "qemu-img",
+            &["convert", "-c", "-O", "qcow2", &at(&plain), &at(&packed)],
+        );
+        assert!(!has_compressed_clusters(&plain) && has_compressed_clusters(&packed));
+        assert!(has_compressed_clusters(&images.join("missing.qcow2")));
+
+        for base in [&plain, &packed] {
+            let name = base.file_name().unwrap().to_string_lossy().into_owned();
+            let (overlay, out) = (
+                vm.join(format!("over-{name}")),
+                images.join(format!("snap-{name}")),
+            );
+            let rel = format!("../../images/{name}");
+            tool(
+                "qemu-img",
+                &[
+                    "create",
+                    "-q",
+                    "-f",
+                    "qcow2",
+                    "-b",
+                    &rel,
+                    "-F",
+                    "qcow2",
+                    &at(&overlay),
+                ],
+            );
+            // New data, and zeros where the image has data: both must carry over.
+            let io = ["-c", "write -P 9 1M 2M", "-c", "write -z 8M 1M"];
+            tool("qemu-io", &[&io[..], &[&at(&overlay)]].concat());
+            let whole = has_compressed_clusters(base);
+            write_snapshot_disk(&overlay, base, whole, &out).unwrap();
+            tool("qemu-img", &["compare", &at(&overlay), &at(&out)]);
+            let info = tool("qemu-img", &["info", "--output=json", &at(&out)]).unwrap();
+            let info: serde_json::Value = serde_json::from_str(&info).unwrap();
+            if whole {
+                assert!(info["backing-filename"].is_null());
+                assert!(!has_compressed_clusters(&out), "VMs read it uncompressed");
+            } else {
+                assert_eq!(
+                    info["backing-filename"],
+                    name.as_str(),
+                    "relative, so it can move"
+                );
+                assert!(allocated(&out) < 8 << 20, "{}", allocated(&out));
+            }
+        }
+        std::fs::remove_dir_all(home).unwrap();
     }
 
     #[test]
@@ -2345,16 +2474,29 @@ mod tests {
         let (disk_tmp, vars_tmp) = (dir.join("img.qcow2.tmp"), dir.join("img.vars.fd.tmp"));
         std::fs::write(&disk, "old disk").unwrap();
         std::fs::write(&vars, "old vars").unwrap();
+        let snapshot = [
+            dir.join("img.snapshot.qcow2"),
+            dir.join("img.snapshot.state"),
+        ];
+        // A snapshot that can't be removed stops it: the old disk must stay under it.
+        std::fs::create_dir(&snapshot[0]).unwrap();
+        assert!(super::promote_files(&disk_tmp, &vars_tmp, &disk, &vars, &snapshot).is_err());
+        assert_eq!(std::fs::read_to_string(&disk).unwrap(), "old disk");
+        std::fs::remove_dir(&snapshot[0]).unwrap();
+        for p in &snapshot {
+            std::fs::write(p, "of the old disk").unwrap();
+        }
         // Interrupted before the vars could go in: no image at all, not the old disk.
         std::fs::write(&disk_tmp, "new disk").unwrap();
-        assert!(super::promote_files(&disk_tmp, &vars_tmp, &disk, &vars).is_err());
+        assert!(super::promote_files(&disk_tmp, &vars_tmp, &disk, &vars, &snapshot).is_err());
+        assert!(snapshot.iter().all(|p| !p.exists()));
         assert!(
             !disk.exists(),
             "an image must not exist with mismatched files"
         );
         // A whole promotion swaps both and leaves them read-only.
         std::fs::write(&vars_tmp, "new vars").unwrap();
-        super::promote_files(&disk_tmp, &vars_tmp, &disk, &vars).unwrap();
+        super::promote_files(&disk_tmp, &vars_tmp, &disk, &vars, &snapshot).unwrap();
         assert_eq!(std::fs::read_to_string(&disk).unwrap(), "new disk");
         assert_eq!(std::fs::read_to_string(&vars).unwrap(), "new vars");
         assert!(std::fs::metadata(&disk).unwrap().permissions().readonly());

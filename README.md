@@ -70,7 +70,7 @@ computer agentpc runs on, whichever it is.
 | OS | A macOS version QEMU supports: the current one and, for up to two years, the previous one (tested on macOS 15) |
 | Runtime | [QEMU](https://www.qemu.org) from Homebrew (the installer handles it, installing Homebrew too if needed) |
 | Memory | 4 GB per running Ubuntu or Arch VM, 8 GB per running Windows or macOS VM |
-| Disk | ~10 GB per Ubuntu or Arch image, ~30 GB per Windows image, ~23 GB per macOS image (each including its snapshot); a macOS build needs ~70 GB free, ~18 GB of it for the download, which stays in the cache, on an APFS volume |
+| Disk | up to ~10 GB per Ubuntu or Arch image, ~30 GB per Windows image, ~23 GB per macOS image (each including its snapshot); a macOS build needs ~70 GB free, ~18 GB of it for the download, which stays in the cache, on an APFS volume |
 
 ## Installation
 
@@ -544,7 +544,10 @@ The guest login is `agent` / `agent` for the desktop and `sudo`; SSH takes only 
   first has the guest flush its writes, so the copied disk holds them.
 - **Snapshots stay local.** A memory snapshot depends on the Mac's chip and QEMU version, so
   only the disk is published; the snapshot is recaptured after each pull (about a minute). Each
-  snapshot records the QEMU machine type, so it still resumes after a QEMU upgrade.
+  snapshot records the QEMU machine type, so it still resumes after a QEMU upgrade. The snapshot's
+  disk holds only what differs from the image's. While the image's own disk is compressed, as a
+  download is, it's a full, uncompressed copy instead, which VMs read faster. A snapshot from an
+  older agentpc is a full copy until `agentpc image snapshot <image>` takes it again.
 - **Robustness.** `create` checks free disk and RAM up front and `checkpoint` checks disk;
   restore is atomic (a failed one leaves the VM as it was) and resumes a VM that was left paused;
   operations on one VM are serialized, and a stale pid file from a crash is detected rather than

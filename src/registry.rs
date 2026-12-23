@@ -29,6 +29,8 @@ const VARS_TYPE: &str = "application/vnd.agentpc.efi-vars";
 const PART_SIZE: &str = "64m";
 const PUSH_ATTEMPTS: u32 = 5;
 const PARALLEL_DOWNLOADS: usize = 6;
+/// How much of a download is gathered before it is written to disk.
+const WRITE_BLOCK: usize = 1 << 20;
 /// Pushed parts are 64 MB and vars.fd is 64 MB; anything far larger is not an agentpc layer.
 const MAX_LAYER: u64 = 512 << 20;
 /// The image config is a small JSON document.
@@ -444,13 +446,8 @@ async fn download(image: &Image) -> Result<()> {
     }
     std::fs::create_dir_all(images_dir())?;
     let disk_tmp = image.disk().with_extension("qcow2.tmp");
-    let mut out = tokio::fs::File::create(&disk_tmp).await?;
-    for p in &parts {
-        let mut f = tokio::fs::File::open(p).await?;
-        tokio::io::copy(&mut f, &mut out).await?;
-    }
-    out.flush().await?;
-    drop(out);
+    let joined = disk_tmp.clone();
+    tokio::task::spawn_blocking(move || join_parts(&parts, &joined)).await??;
     // The header first, before qemu-img opens the file (it would follow a backing file);
     // then the whole structure, so a corrupt download never replaces a working image.
     if let Err(e) = check_downloaded(&disk_tmp, &work.join("vars.fd")).and_then(|()| {
@@ -464,16 +461,33 @@ async fn download(image: &Image) -> Result<()> {
         return Err(e);
     }
 
-    // The old snapshot goes with the old disk: it would resume that one's RAM.
-    image.remove_snapshot();
-    // The image exists once its disk does: take the old disk away, put the vars in, then the
-    // new disk, so an interruption never leaves a disk beside the wrong or no vars.
-    let _ = std::fs::remove_file(image.disk());
-    replace_readonly(&work.join("vars.fd"), &image.vars())?;
-    replace_readonly(&disk_tmp, &image.disk())?;
+    image::promote_files(
+        &disk_tmp,
+        &work.join("vars.fd"),
+        &image.disk(),
+        &image.vars(),
+        &image.snapshot_files(),
+    )?;
     image::write_info(image, &info)?;
     std::fs::remove_dir_all(&work)?;
     log!("{image} downloaded");
+    Ok(())
+}
+
+/// Concatenate `parts` into `out`, in large blocks.
+fn join_parts(parts: &[PathBuf], out: &Path) -> Result<()> {
+    use std::io::{Read, Write};
+    let mut to = std::fs::File::create(out)?;
+    let mut buf = vec![0u8; WRITE_BLOCK];
+    for p in parts {
+        let mut from = std::fs::File::open(p)?;
+        loop {
+            match from.read(&mut buf)? {
+                0 => break,
+                n => to.write_all(&buf[..n])?,
+            }
+        }
+    }
     Ok(())
 }
 
@@ -657,7 +671,9 @@ async fn fetch_blob(
     let resp = req.send().await?.error_for_status()?;
     let mut stream = resp.bytes_stream();
     let part = dest.with_file_name(format!("{}.part", blob.title));
-    let mut file = tokio::fs::File::create(&part).await?;
+    // Network chunks are a few KB, and each write to a tokio file is a trip to another thread.
+    let mut file =
+        tokio::io::BufWriter::with_capacity(WRITE_BLOCK, tokio::fs::File::create(&part).await?);
     let mut hasher = Sha256::new();
     let mut got_bytes: u64 = 0;
     while let Some(chunk) = stream.next().await {
@@ -732,15 +748,6 @@ fn check_qcow2_header(h: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn replace_readonly(from: &Path, to: &Path) -> Result<()> {
-    let _ = std::fs::remove_file(to);
-    std::fs::rename(from, to)?;
-    let mut perm = std::fs::metadata(to)?.permissions();
-    perm.set_readonly(true);
-    std::fs::set_permissions(to, perm)?;
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -749,6 +756,26 @@ mod tests {
     fn images_of_the_two_processor_types_have_their_own_tags() {
         assert_eq!(tag(Arch::Arm64, "ubuntu-24.04"), "ubuntu-24.04");
         assert_eq!(tag(Arch::X86_64, "ubuntu-24.04"), "amd64-ubuntu-24.04");
+    }
+
+    #[test]
+    fn parts_join_in_order_across_block_boundaries() {
+        let dir = std::env::temp_dir().join(format!("agentpc-join-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sizes = [WRITE_BLOCK + 7, 1, 2 * WRITE_BLOCK, 0, 3];
+        let mut want = Vec::new();
+        let parts: Vec<PathBuf> = (0u8..)
+            .zip(sizes)
+            .map(|(i, n)| {
+                let p = dir.join(format!("part-{i}"));
+                std::fs::write(&p, vec![i + 1; n]).unwrap();
+                want.extend(vec![i + 1; n]);
+                p
+            })
+            .collect();
+        join_parts(&parts, &dir.join("out")).unwrap();
+        assert!(std::fs::read(dir.join("out")).unwrap() == want);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

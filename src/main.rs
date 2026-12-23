@@ -10,6 +10,7 @@ mod macos;
 mod macos_x86;
 mod mcp;
 mod ops;
+mod poll_ssh;
 mod qemu;
 mod readiness;
 mod registry;

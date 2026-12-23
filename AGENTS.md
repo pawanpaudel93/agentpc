@@ -396,7 +396,9 @@ that act, it is marked destructive, and driver updates inside a VM stay blocked.
   `ci:` or `chore:`, then a short imperative subject; add a brief bullet body only if needed.
 - Rust, single binary `agentpc` (CLI + MCP server). `src/main.rs` is the CLI; modules:
   `instance` (VMs, images, on-disk layout), `qemu`, `vz` (macOS VMs, see below), `ops` (lifecycle),
-  `guest` (guest scripts for the checkpoint flush and job-record cleanup),
+  `guest` (guest scripts for the checkpoint flush, job-record cleanup and each start's settings),
+  `poll_ssh` (the SSH connection a wait's repeated polls share; user commands always get their own,
+  so a group added by one is visible to the next),
   `viewer` (browser viewer), `image` (build/snapshot), `macos` (the macOS build), `registry` (pull/push), `setup` (`doctor`, `mcp-install`, `clean`, `uninstall`), `update` (self-update), `mcp` (the server).
 - macOS guests run in Apple's Virtualization framework, not QEMU: `qemu::launch` starts a hidden
   helper (`agentpc __vz-run <instance dir>/`, a copy of the binary signed ad hoc with the
