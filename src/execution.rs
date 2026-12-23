@@ -1870,7 +1870,8 @@ members() {{
     fi
   }} | grep -vx -e '' -e "$$" | sort -un
 }}
-first=$(for q in $(members); do echo "$q:$(st $q)"; done)
+# (One that has ended since has no start time, and would never be seen to end.)
+first=$(for q in $(members); do s=$(st $q); [ -n "$s" ] && echo "$q:$s"; done)
 # The first scan's processes stay targets while they live (pid and start time unchanged),
 # even once the wrapper is gone: one that ignores TERM still gets KILL.
 targets() {{

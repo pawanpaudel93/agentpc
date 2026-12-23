@@ -820,6 +820,40 @@ fn linux_stop_reports_the_recorded_exit_and_tombstones_unknown_ids() {
     assert!(d.join("33.cancel").exists());
 }
 
+/// A job whose loop keeps starting short processes: those that end between being listed and
+/// being looked at must not be waited for, as "would not stop".
+#[test]
+#[cfg(target_os = "linux")]
+fn linux_stop_of_a_job_that_keeps_starting_short_processes_is_confirmed() {
+    use std::os::unix::process::CommandExt;
+    let home = tempdir();
+    let d = home.join("agentpc-bg");
+    std::fs::create_dir_all(&d).unwrap();
+    // Its mark is looked for in the whole system, so no other test's number.
+    let id = 7_000_000_000 + u64::from(std::process::id());
+    std::fs::write(d.join(format!("{id}.log")), "").unwrap();
+    let mut job = std::process::Command::new("bash")
+        .args([
+            "-c",
+            "for i in 1 2 3 4; do (while :; do sleep 0.02; done) & done; wait",
+        ])
+        .env("AGENTPC_JOB", id.to_string())
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let group = job.id().to_string();
+    // As init does for a real job: until it is reaped, a dead process still counts.
+    let reaped = std::thread::spawn(move || job.wait());
+    std::thread::sleep(Duration::from_millis(300));
+    let out = bash_in(&home, &linux_stop_script(id, false));
+    // Whatever happened, leave nothing behind.
+    let _ = bash_kill("KILL", &group).status();
+    let _ = reaped.join();
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{said}");
+    assert!(said.contains(&format!("stopped job {id}")), "{said}");
+}
+
 /// Review finding 6: the Linux foreground wrapper, run for real by local bash with HOME at a
 /// temp dir (no systemd or /proc here, so it takes the plain path and its proof stays
 /// empty): the payload never lands on disk or in the payload's environment, keeps `$0`

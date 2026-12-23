@@ -227,6 +227,22 @@ fn a_background_job_runs_on_and_is_stopped_with_all_it_started() {
     assert_eq!(mac.status(9).state, JobState::Stopped);
 }
 
+/// Processes that end between being listed and being looked at were waited for in vain.
+#[test]
+fn a_job_that_keeps_starting_short_processes_is_stopped() {
+    let mac = Mac::new("busy");
+    mac.start(
+        13,
+        "for i in 1 2 3 4; do (while :; do sleep 0.02; done) & done; echo up; wait",
+    );
+    wait_until("its output", || {
+        std::fs::read_to_string(mac.file("13.log")).is_ok_and(|l| l.contains("up"))
+    });
+    let out = mac.run(&macos_stop_script(13, false));
+    assert!(out.status.success(), "{}{}", stdout(&out), stderr(&out));
+    assert_eq!(mac.status(13).state, JobState::Stopped);
+}
+
 #[test]
 fn a_finished_job_reports_its_code_and_log() {
     let mac = Mac::new("done");
