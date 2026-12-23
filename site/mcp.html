@@ -6,12 +6,12 @@
     <title>Desktop MCP Server Setup and Tools | agentpc</title>
     <meta
       name="description"
-      content="Connect Claude Code, Codex, Cursor and other MCP clients to agentpc. Create, control, screenshot and reset Windows, macOS and Linux desktop VMs on Apple Silicon."
+      content="Connect Claude Code, Codex, Cursor and other MCP clients to agentpc. Create, control, screenshot and reset Windows, macOS and Linux desktop VMs on a Mac or Linux."
     />
     <meta property="og:title" content="Desktop MCP Server Setup and Tools | agentpc" />
     <meta
       property="og:description"
-      content="Connect Claude Code, Codex, Cursor and other MCP clients to agentpc. Create, control, screenshot and reset Windows, macOS and Linux desktop VMs on Apple Silicon."
+      content="Connect Claude Code, Codex, Cursor and other MCP clients to agentpc. Create, control, screenshot and reset Windows, macOS and Linux desktop VMs on a Mac or Linux."
     />
     <meta property="og:type" content="website" />
     <meta property="og:image" content="https://agentpc.pawanpaudel.com.np/og.png" />
@@ -19,7 +19,7 @@
     <meta property="og:url" content="https://agentpc.pawanpaudel.com.np/mcp" />
     <link rel="canonical" href="https://agentpc.pawanpaudel.com.np/mcp" />
     <meta name="twitter:title" content="Desktop MCP Server Setup and Tools | agentpc" />
-    <meta name="twitter:description" content="Connect Claude Code, Codex, Cursor and other MCP clients to agentpc. Create, control, screenshot and reset Windows, macOS and Linux desktop VMs on Apple Silicon." />
+    <meta name="twitter:description" content="Connect Claude Code, Codex, Cursor and other MCP clients to agentpc. Create, control, screenshot and reset Windows, macOS and Linux desktop VMs on a Mac or Linux." />
     <meta name="twitter:image" content="https://agentpc.pawanpaudel.com.np/og.png" />
     <meta property="og:image:alt" content="agentpc — desktop VMs for AI agents" />
     <meta name="theme-color" content="#1b1f4b" />
@@ -626,7 +626,7 @@ get_job_status  { "name": "ubuntu-1", "id": 1, "cursor": "&lt;next_cursor&gt;", 
             </table>
             <p>
               That approves every agentpc tool, including <code translate="no">upload_file</code> and
-              <code translate="no">download_file</code>, which read and write files on your Mac. The VMs
+              <code translate="no">download_file</code>, which read and write files on your computer. The VMs
               themselves are throwaway: <code translate="no">reset_vm</code> undoes anything done inside one.
             </p>
             <p>
@@ -637,7 +637,7 @@ get_job_status  { "name": "ubuntu-1", "id": 1, "cursor": "&lt;next_cursor&gt;", 
               <code translate="no">wait_for_service</code>,
               <code translate="no">list_forwards</code> and <code translate="no">read_vm_log</code> are read-only.
               Tools that discard or overwrite state are marked destructive, including
-              <code translate="no">download_file</code>, which writes to your Mac.
+              <code translate="no">download_file</code>, which writes to your computer.
               <code translate="no">start_vm</code>, <code translate="no">stop_vm</code> and <code translate="no">stop_job</code> are idempotent.
             </p>
           </section>
