@@ -9,8 +9,9 @@ pub const LINUX_FLUSH: &str = "sync";
 /// The same on macOS, whose `sync` only starts the writes: `fsctl` (system call 242) on the
 /// volume all of the user's data is on, with FSIOC_SYNC_VOLUME and
 /// FSCTL_SYNC_FULLSYNC | FSCTL_SYNC_WAIT (xnu's bsd/sys/fsctl.h). No command of macOS's does it,
-/// but its perl can. Exits nonzero if it could not.
-pub const MACOS_FLUSH: &str = r#"sudo -n /usr/bin/perl -e 'my $how = pack("L", 3); exit(syscall(242, "/System/Volumes/Data", 0x80044101, $how, 0) == 0 ? 0 : 1)'"#;
+/// but its perl can (whose `syscall` takes strings from variables only). Exits nonzero if it
+/// could not.
+pub const MACOS_FLUSH: &str = r#"sudo -n /usr/bin/perl -e 'my ($vol, $how) = ("/System/Volumes/Data", pack("L", 3)); syscall(242, $vol, 0x80044101, $how, 0) == 0 or die "sync: $!\n"'"#;
 
 /// `s` as one word of bash.
 fn quote(s: &str) -> String {

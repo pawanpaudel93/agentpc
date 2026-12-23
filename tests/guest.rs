@@ -116,6 +116,17 @@ fn the_macos_flush_waits_for_the_data_volume() {
     let sync_volume = 0x8000_0000u32 | 4 << 16 | u32::from(b'A') << 8 | 1;
     assert!(MACOS_FLUSH.contains(&format!("{sync_volume:#x}")));
     assert!(MACOS_FLUSH.contains(r#""/System/Volumes/Data""#));
+    // Its perl really runs, up to the kernel's answer: the number is another call here, whose
+    // failure perl reports as its own only if it got that far. On a Mac it needs root.
+    if Command::new("perl").arg("-v").output().is_ok() {
+        let home = tempdir();
+        let script = MACOS_FLUSH
+            .strip_prefix("sudo -n /usr/bin/")
+            .expect("sudo runs perl");
+        let out = bash(&home.0, script);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success() || err.starts_with("sync: "), "{out:?}");
+    }
 }
 
 /// A framework as an app holds it: its links are what its signature covers.
