@@ -2032,6 +2032,9 @@ pub fn stop(inst: &Instance) -> Result<String> {
 // reset and delete discard the disk, so a clean guest shutdown would be wasted time.
 pub fn reset(inst: &Instance) -> Result<String> {
     let _lock = inst.lock()?;
+    if !inst.running() {
+        check_may_run(inst)?;
+    }
     stop_forwards(inst);
     qemu::quit(inst);
     clone_image_disk(inst)?;
