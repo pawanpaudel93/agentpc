@@ -1554,7 +1554,8 @@ pub(crate) const LINUX_GC: &str = r#"find $d -maxdepth 1 \( -name '*.fg' -o -nam
 
 /// The bash a macOS foreground command runs as: `linux_foreground`'s records and order, without
 /// /proc or systemd. Job control (`set -m`) gives the wrapper a process group of its own, which
-/// `macos_stop_for` finds what it started by. Runs under macOS's bash 3.2.
+/// `macos_stop_for` finds what it started by. Runs under macOS's bash 3.2. With job control on, bash
+/// also reports a background job's end on stderr, so the clean-up is a subshell's job instead.
 ///
 /// The marker's value is quoted wherever these scripts set it: the shells running them have
 /// the script itself on their command line, where `ps -E` would show it like the variable.
@@ -1575,7 +1576,7 @@ exit $c"#
         r#"export {session_env}
 d=~/agentpc-bg; i='{inner}'
 cmd=$(echo {b64} | base64 -d && echo .) && cmd=${{cmd%.}} && {{ [ -d $d ] || mkdir -p $d; }} && : > $d/{id}.fg || exit {WRAPPER_SETUP_FAILED}
-if [ $((RANDOM % 32)) = 0 ]; then ( exec >/dev/null 2>&1 </dev/null; {LINUX_GC} ) & fi
+if [ $((RANDOM % 32)) = 0 ]; then ( exec >/dev/null 2>&1 </dev/null; {LINUX_GC} & ) fi
 set -m
 AGENTPC_JOB="{id}" AGENTPC_CMD="$cmd" bash -c "$i" agentpc-job-{id} $d; c=$?
 exit $c"#
@@ -1817,9 +1818,10 @@ pub fn macos_stop_for(id: u64, cause: Option<StopCause>) -> String {
         &macos_own_by(&id.to_string()),
         "cg=",
         "pgrep -g",
-        // `m=` before the marker keeps this awk (and this script) from matching.
+        // The marker comes in two parts, so that this awk (and this script) doesn't match: macOS 15's
+        // awk cuts its own arguments at the first `=`, and ps then shows `m=X` as `m X`.
         &format!(
-            r#"$S ps -axEww -o pid=,command= 2>/dev/null | LC_ALL=C awk -v m=AGENTPC_JOB={id} 'index($0 " ", " " m " ") {{ print $1 }}'"#
+            r#"$S ps -axEww -o pid=,command= 2>/dev/null | LC_ALL=C awk -v k=AGENTPC_JOB -v i={id} 'index($0 " ", " " k "=" i " ") {{ print $1 }}'"#
         ),
     )
 }

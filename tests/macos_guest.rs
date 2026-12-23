@@ -209,6 +209,18 @@ fn a_foreground_run_keeps_its_streams_and_records_its_code() {
     assert_eq!(stdout(&out), "");
 }
 
+/// One run in 32 also clears old records in the background; bash reported that job's end, too.
+#[test]
+fn clearing_old_records_adds_nothing_to_a_runs_output() {
+    let mac = Mac::new("clear");
+    let script = macos_foreground(14, "sleep 0.5; echo out", "A=1");
+    let always = script.replace("$((RANDOM % 32))", "0");
+    assert_ne!(script, always);
+    let out = mac.run(&always);
+    assert_eq!(stdout(&out), "out\n");
+    assert_eq!(stderr(&out), "\u{1e}agentpc-started:14\n");
+}
+
 #[test]
 fn a_background_job_runs_on_and_is_stopped_with_all_it_started() {
     let mac = Mac::new("bg");
