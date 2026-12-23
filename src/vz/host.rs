@@ -18,8 +18,8 @@ use base64::engine::general_purpose::STANDARD;
 use block2::{DynBlock, RcBlock};
 use dispatch2::DispatchQueue;
 use objc2::rc::{Allocated, Retained};
-use objc2::runtime::{AnyClass, AnyObject};
-use objc2::{AnyThread, MainThreadMarker, msg_send};
+use objc2::runtime::{AnyClass, AnyObject, NSObject, NSObjectProtocol, ProtocolObject};
+use objc2::{AnyThread, MainThreadMarker, define_class, msg_send};
 use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
 use objc2_foundation::{
     NSActivityOptions, NSArray, NSData, NSError, NSFileHandle, NSProcessInfo, NSString, NSURL,
@@ -33,6 +33,8 @@ use crate::log;
 thread_local! {
     /// The VM, which only the main thread may touch.
     static VM: RefCell<Option<Retained<VZVirtualMachine>>> = const { RefCell::new(None) };
+    /// Its delegate, which it doesn't keep alive itself.
+    static WATCHER: RefCell<Option<Retained<Watcher>>> = const { RefCell::new(None) };
     /// Apple's VNC server for it, kept alive.
     static VNC: RefCell<Option<Retained<AnyObject>>> = const { RefCell::new(None) };
     /// Why Apple's framework can't save this VM's memory, if it can't.
@@ -40,6 +42,25 @@ thread_local! {
     /// The installer, during an install.
     static INSTALLER: RefCell<Option<Retained<VZMacOSInstaller>>> = const { RefCell::new(None) };
 }
+
+define_class!(
+    /// Logs why the VM stopped, which the framework tells only its delegate.
+    // SAFETY: NSObject has no rules for subclasses, and this one has no Drop.
+    #[unsafe(super(NSObject))]
+    #[name = "AgentpcWatcher"]
+    struct Watcher;
+
+    // SAFETY: NSObject provides it all.
+    unsafe impl NSObjectProtocol for Watcher {}
+
+    // SAFETY: the method has the protocol's signature.
+    unsafe impl VZVirtualMachineDelegate for Watcher {
+        #[unsafe(method(virtualMachine:didStopWithError:))]
+        fn did_stop(&self, _vm: &VZVirtualMachine, error: &NSError) {
+            log!("the VM stopped with an error: {}", describe(error));
+        }
+    }
+);
 
 /// How long the main queue may take to run something that doesn't wait.
 const PROMPT: Duration = Duration::from_secs(30);
@@ -460,6 +481,12 @@ fn make_vm(inst: &Instance, build: bool) -> Result<net::Network> {
     // SAFETY: the configuration was validated; the VM belongs to the main queue, which this
     // thread runs.
     let vm = unsafe { VZVirtualMachine::initWithConfiguration(VZVirtualMachine::alloc(), &config) };
+    // SAFETY: a new object of a class without state; then set on the thread the VM belongs to.
+    unsafe {
+        let watcher: Retained<Watcher> = msg_send![Watcher::alloc(), init];
+        vm.setDelegate(Some(ProtocolObject::from_ref(&*watcher)));
+        WATCHER.set(Some(watcher));
+    }
     VM.set(Some(vm));
     Ok(network)
 }
@@ -514,6 +541,8 @@ pub fn run_main(dir: &Path, state_file: Option<&Path>, boot: Boot) -> Result<()>
                     machine.exit(0);
                 }
                 Ok(VZVirtualMachineState::Error) => {
+                    // The watcher logs why, if it hasn't yet.
+                    std::thread::sleep(Duration::from_secs(1));
                     log!("the VM stopped with an error");
                     machine.exit(1);
                 }

@@ -142,6 +142,17 @@ fn download(url: &str) -> Result<PathBuf> {
 
 /// Install `ipsw` into the scratch VM and leave it running, ready for `image::prepare_guest`.
 pub fn build(inst: &Instance, ipsw: &Path, release: &vz::RestoreImage) -> Result<()> {
+    // The scratch VM's log is deleted with it, so its end goes into the error.
+    build_in(inst, ipsw, release).map_err(|e| match crate::ops::read_log(inst, "qemu", 15) {
+        Ok(log) if !log.trim().is_empty() => e.context(format!(
+            "the build failed; the VM's log ended:\n{}\n",
+            log.trim_end()
+        )),
+        _ => e,
+    })
+}
+
+fn build_in(inst: &Instance, ipsw: &Path, release: &vz::RestoreImage) -> Result<()> {
     log!("installing macOS {} ({})", release.version, release.build);
     vz::install(inst, ipsw, DISK_GB)?;
     let both = |v: Option<u32>| v.is_some_and(|v| v >= PROVISIONS);
@@ -181,10 +192,7 @@ fn first_boot(inst: &Instance) -> Result<()> {
         .is_ok_and(|t| guest_talks(&t))
     {
         if !inst.running() {
-            bail!(
-                "the VM stopped during its first boot (see {}/qemu.log)",
-                inst.dir.display()
-            );
+            bail!("the VM stopped during its first boot");
         }
         if Instant::now() > deadline {
             bail!("the new macOS did not come up within 15 min");
@@ -662,10 +670,7 @@ fn wait_password_login(inst: &Instance, limit: Duration) -> Result<()> {
             return Ok(());
         }
         if !inst.running() {
-            bail!(
-                "the VM stopped while its user was set up (see {}/qemu.log)",
-                inst.dir.display()
-            );
+            bail!("the VM stopped while its user was set up");
         }
         if Instant::now() > deadline {
             bail!(
@@ -678,7 +683,8 @@ fn wait_password_login(inst: &Instance, limit: Duration) -> Result<()> {
     }
 }
 
-/// The root script that lets agentpc in: its SSH key and sudo without a password. `offline`
+/// The root script that lets agentpc in: its SSH key, for SSH the only way in from here on (the
+/// other VMs reach this port, and know the password), and sudo without a password. `offline`
 /// finishes what writing to the disk from outside couldn't: owners, and the user's record in
 /// the Preboot volume, which Recovery asks for the password.
 fn bootstrap_script(public_key: &str, offline: bool) -> String {
@@ -690,6 +696,9 @@ fn bootstrap_script(public_key: &str, offline: bool) -> String {
          echo \"{}\" > /Users/agent/.ssh/authorized_keys\n\
          chmod 700 /Users/agent/.ssh; chmod 600 /Users/agent/.ssh/authorized_keys\n\
          chown -R agent:staff /Users/agent/.ssh\n\
+         mkdir -p /etc/ssh/sshd_config.d\n\
+         printf \"%s\\n\" \"PasswordAuthentication no\" \"KbdInteractiveAuthentication no\" \
+         > /etc/ssh/sshd_config.d/00-agentpc.conf\n\
          dscl . -create /Users/agent UserShell /bin/bash\n",
         public_key.trim()
     );
@@ -858,10 +867,7 @@ fn wait_key_login(inst: &Instance, limit: Duration) -> Result<()> {
     let deadline = Instant::now() + limit;
     while !crate::ops::ssh(inst, "true")?.status.success() {
         if !inst.running() {
-            bail!(
-                "the VM stopped while booting (see {}/qemu.log)",
-                inst.dir.display()
-            );
+            bail!("the VM stopped while booting");
         }
         if Instant::now() > deadline {
             bail!("no SSH within {} min", limit.as_secs() / 60);
@@ -1077,6 +1083,11 @@ mod tests {
             let s = bootstrap_script("ssh-ed25519 AAAA agentpc\n", offline);
             assert!(!s.contains('\''), "{s}");
             assert_eq!(s.contains("updatePreboot"), offline);
+            // No password logins from the key on, in the file prepare.sh writes later.
+            let file = "/etc/ssh/sshd_config.d/00-agentpc.conf";
+            assert!(s.find("authorized_keys") < s.find(file), "{s}");
+            assert!(include_str!("../guests/macos/prepare.sh").contains(file));
+            assert!(s.contains("PasswordAuthentication no"));
             let out = Command::new("bash")
                 .args(["-n", "-c", &s])
                 .output()

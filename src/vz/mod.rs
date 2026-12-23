@@ -27,7 +27,8 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
-use crate::instance::Instance;
+use crate::instance::{Instance, Os};
+use crate::log;
 
 /// The hidden subcommand a VM's helper runs as. `ps` output with it and the instance's
 /// directory identifies the helper (`Instance::pid`).
@@ -153,7 +154,21 @@ impl RestoreImage {
 /// or copied. Before macOS 27 a VM can count as stopped while Apple's service, a process of its
 /// own, still writes them; its lock on them says when it is done.
 pub fn wait_released(inst: &Instance) -> Result<()> {
-    let limit = Duration::from_secs(60);
+    wait_released_within(inst, Duration::from_secs(60))
+}
+
+/// The same after a stop, while the files are still the ones that VM had: a caller may replace
+/// or delete them next, or start another VM, and until then the stopped one can count towards
+/// Apple's limit of two.
+pub fn settle(inst: &Instance) {
+    if inst.os == Os::Macos
+        && let Err(e) = wait_released_within(inst, Duration::from_secs(15))
+    {
+        log!("{}: {e:#}", inst.name);
+    }
+}
+
+fn wait_released_within(inst: &Instance, limit: Duration) -> Result<()> {
     for path in [inst.disk(), inst.vars()] {
         if path.exists() && !crate::instance::wait_unlocked(&path, limit)? {
             bail!(

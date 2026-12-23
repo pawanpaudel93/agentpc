@@ -699,11 +699,34 @@ pub fn wait_ready(inst: &Instance, timeout: Duration) -> Result<Duration> {
             );
         }
         if start.elapsed() > timeout {
-            bail!("{}: not ready after {}s", inst.name, timeout.as_secs());
+            bail!(
+                "{}: not ready after {}s{}",
+                inst.name,
+                timeout.as_secs(),
+                why_not_ready(inst)
+            );
         }
         std::thread::sleep(Duration::from_secs(2));
     }
     Ok(start.elapsed())
+}
+
+/// Which of a macOS VM's signs of being up (see `ready`) is missing, for an error.
+fn why_not_ready(inst: &Instance) -> String {
+    if inst.os != Os::Macos {
+        return String::new();
+    }
+    let look = format!(
+        "test -f /var/db/agentpc-ready || echo 'it is still starting up'; \
+         {MACOS_CUA_DRIVER} status 2>&1 || echo \"(exit code $?)\""
+    );
+    match ssh_within(inst, &look, Duration::from_secs(20)) {
+        Some(o) if o.status.success() => format!(
+            "; its desktop driver says: {}",
+            String::from_utf8_lossy(&o.stdout).trim()
+        ),
+        _ => "; it doesn't answer SSH".into(),
+    }
 }
 
 /// Copy-on-write clone of the image, preferring its snapshot disk so the first
@@ -1282,6 +1305,7 @@ fn boot_locked(inst: &Instance) -> Result<String> {
 /// Start an instance (resuming `state` if given) and wait until it's usable. Assumes the
 /// caller holds this instance's lock.
 fn boot_from(inst: &Instance, state: Option<&Path>) -> Result<String> {
+    let mut note = String::new();
     if inst.running() {
         // Already up: a checkpoint interrupted mid-save can leave it paused. Nudge it on.
         qemu::resume_if_paused(inst);
@@ -1291,6 +1315,7 @@ fn boot_from(inst: &Instance, state: Option<&Path>) -> Result<String> {
                 Ok(()) => {}
                 Err(e) => {
                     log!("{}: resume failed ({e:#}); booting instead", inst.name);
+                    note = resume_failed_text(&e, state == inst.image.snapshot_state(), inst);
                     qemu::quit(inst);
                     qemu::start(inst, &[])?;
                 }
@@ -1309,7 +1334,25 @@ fn boot_from(inst: &Instance, state: Option<&Path>) -> Result<String> {
         set_fex_memory_model(inst);
     }
     log!("{} ready in {:.1}s", inst.name, took.as_secs_f32());
-    Ok(info(inst) + &macos_notes(inst))
+    Ok(info(inst) + &note + &macos_notes(inst))
+}
+
+/// What the reply says when a saved memory couldn't be used: of an image's snapshot only the
+/// time is lost, of a checkpoint what ran in it.
+fn resume_failed_text(why: &anyhow::Error, snapshot: bool, inst: &Instance) -> String {
+    if snapshot {
+        format!(
+            "\n  note: the image's saved memory could not be resumed, so this VM booted instead \
+             ({why:#}). If that keeps happening, make it anew: {} image snapshot {}",
+            crate::setup::cmd_name(),
+            inst.image
+        )
+    } else {
+        format!(
+            "\n  note: the checkpoint's memory could not be restored, so the VM booted from its \
+             disk; what was running in it is gone ({why:#})"
+        )
+    }
 }
 
 /// What the user of a macOS VM that is up should know about this run: that another running VM
@@ -1699,6 +1742,8 @@ pub fn restore(inst: &Instance, label: &str) -> Result<String> {
     let disk_tmp = inst.dir.join(".disk.restore");
     let vars_tmp = inst.dir.join(".vars.restore.fd");
     let _ = std::fs::remove_file(&disk_tmp);
+    // An interrupted restore of agentpc 0.1.12 and older left this one.
+    let _ = std::fs::remove_file(inst.dir.join(".disk.restore.qcow2"));
     let _ = std::fs::remove_file(&vars_tmp);
     std::fs::copy(dir.join(inst.os.disk_name()), &disk_tmp)?;
     std::fs::copy(dir.join("vars.fd"), &vars_tmp)?;
@@ -2490,11 +2535,8 @@ mod tests {
     }
 
     #[test]
-    fn a_restarted_network_skips_forwards_of_an_earlier_run() {
-        // A record counts only while the VM it was made in runs, and none does here.
+    fn a_restarted_network_gets_this_runs_udp_forwards_again() {
         let dir = shutdown_fixture();
-        std::fs::create_dir_all(dir.join("forwards")).unwrap();
-        std::fs::write(dir.join("forwards/5000.udp"), "1\n53\n").unwrap();
         let image: Image = "macos-26".parse().unwrap();
         let inst = Instance {
             name: "m".into(),
@@ -2503,8 +2545,62 @@ mod tests {
             slot: 1,
             dir: dir.clone(),
         };
-        add_udp_forwards_again(&inst, |c| panic!("a stopped VM's forward was made: {c}"));
+        // Stands for the VM's helper: a process that names its folder as the helper does.
+        let mut vm = Command::new("sh")
+            .args(["-c", "read _", "agentpc-vz-1", "__vz-run"])
+            .arg(format!("{}/", dir.display()))
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pid = vm.id();
+        std::fs::write(inst.pid_file(), pid.to_string()).unwrap();
+        let forwards = dir.join("forwards");
+        std::fs::create_dir_all(&forwards).unwrap();
+        for (port, run) in [(5000, pid), (5001, pid), (5002, pid), (5003, 1)] {
+            let record = forwards.join(format!("{port}.udp"));
+            std::fs::write(record, format!("{run}\n53\n")).unwrap();
+        }
+        let asked = std::cell::RefCell::new(Vec::new());
+        add_udp_forwards_again(&inst, |c| {
+            asked.borrow_mut().push(c.to_string());
+            if c.contains("5001") {
+                Ok("could not set up host forwarding rule".into())
+            } else if c.contains("5002") {
+                bail!("no monitor")
+            } else {
+                Ok(String::new())
+            }
+        });
+        let _ = vm.kill();
+        let _ = vm.wait();
+        // 5003 is of an earlier run of the VM. The refused ones are no longer listed.
+        let want: Vec<String> = (5000..5003).map(|p| hostfwd_add_cmd(p, 53)).collect();
+        assert_eq!(asked.into_inner(), want);
+        let kept = |p: u16| forwards.join(format!("{p}.udp")).exists();
+        assert!(kept(5000) && !kept(5001) && !kept(5002));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_memory_that_could_not_be_used_is_told() {
+        let image: Image = "macos-26".parse().unwrap();
+        let inst = Instance {
+            name: "m".into(),
+            os: image.os,
+            image,
+            slot: 1,
+            dir: "/h/m".into(),
+        };
+        let why = anyhow::anyhow!("of another macOS").context("restore the VM's memory");
+        let t = resume_failed_text(&why, true, &inst);
+        assert!(t.contains("image snapshot macos-26"), "{t}");
+        assert!(t.contains("memory: of another macOS"), "{t}");
+        let t = resume_failed_text(&why, false, &inst);
+        assert!(
+            t.contains("checkpoint's memory") && t.contains("is gone"),
+            "{t}"
+        );
+        assert!(!t.contains("image snapshot"), "{t}");
     }
 
     #[test]

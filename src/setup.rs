@@ -772,7 +772,10 @@ pub fn clean(dry_run: bool) -> Result<String> {
         }
         let why = if pull.is_some() || push.is_some() {
             "leftover from an interrupted pull or push"
-        } else if name.ends_with(".iso") || name.ends_with(".img") {
+        } else if [".iso", ".img", ".ipsw", ".ipsw.part"]
+            .iter()
+            .any(|e| name.ends_with(e))
+        {
             "download; fetched again when a build needs it"
         } else if name.starts_with("virtio-win") {
             "Windows drivers; fetched again when a build needs them"

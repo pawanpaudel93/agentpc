@@ -520,6 +520,7 @@ pub fn quit(inst: &Instance) {
         kill(pid, 9);
         wait_gone(inst);
     }
+    crate::vz::settle(inst);
 }
 
 /// After a SIGKILL: wait until QEMU is really gone (its disk and sockets released) before a
@@ -541,6 +542,7 @@ pub fn stop(inst: &Instance) -> Result<()> {
     let deadline = Instant::now() + Duration::from_secs(180);
     while Instant::now() < deadline {
         if !inst.running() {
+            crate::vz::settle(inst);
             return Ok(());
         }
         std::thread::sleep(Duration::from_millis(500));
@@ -555,6 +557,7 @@ pub fn stop(inst: &Instance) -> Result<()> {
     if inst.running() {
         bail!("{}: QEMU would not exit", inst.name);
     }
+    crate::vz::settle(inst);
     Ok(())
 }
 
