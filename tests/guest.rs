@@ -411,3 +411,100 @@ fn windows_cleanup_fails_when_a_task_will_not_unregister() {
     assert!(!ok, "{out}");
     assert!(!cleared(&out), "{out}");
 }
+
+/// Run a Linux settle script with a `sudo` that records its arguments and fails for
+/// commands starting with one of `fail`. Returns (stdout, recorded calls).
+fn run_linux_settle(script: &str, fail: &str) -> (String, String) {
+    let dir = tempdir();
+    let sudo = "sudo() { echo \"$*\" >> \"$CALLS\"; echo noise; \
+                case \" $FAIL \" in *\" $1 \"*) return 1;; esac; }";
+    // An empty PATH besides: the script must never reach a real sudo, which would set this
+    // machine's clock.
+    let out = Command::new("/bin/sh")
+        .args(["-c", &format!("{sudo}\n{script}")])
+        .env("PATH", &dir.0)
+        .env("CALLS", dir.0.join("calls"))
+        .env("FAIL", fail)
+        .output()
+        .unwrap();
+    let calls = std::fs::read_to_string(dir.0.join("calls")).unwrap();
+    assert!(out.status.success(), "{out:?}");
+    (String::from_utf8(out.stdout).unwrap(), calls)
+}
+
+#[test]
+fn a_linux_guest_is_settled_in_one_script_and_each_step_reports_its_own_failure() {
+    let script = linux_settle(1_700_000_000_042, Some("Asia/Kathmandu"), Some("hardware"));
+    let calls = "date -s @1700000000.042\n\
+                 /usr/local/sbin/agentpc-fex-tso hardware\n\
+                 timedatectl set-timezone Asia/Kathmandu\n";
+    let failures = |said: &str| {
+        said_lines(said)
+            .filter(|l| l.starts_with("agentpc-failed"))
+            .map(String::from)
+            .collect::<Vec<_>>()
+    };
+    let (said, did) = run_linux_settle(&script, "");
+    assert_eq!((failures(&said), did.as_str()), (vec![], calls));
+    // One step failing stops no other.
+    let (said, did) = run_linux_settle(&script, "date timedatectl");
+    assert_eq!(failures(&said), [CLOCK_FAILED, ZONE_FAILED]);
+    assert_eq!(did, calls);
+    let (said, _) = run_linux_settle(&script, "/usr/local/sbin/agentpc-fex-tso");
+    assert_eq!(failures(&said), [FEX_FAILED]);
+    // Zone already applied, not an x86apps guest: only the clock.
+    let (_, did) = run_linux_settle(&linux_settle(5, None, None), "");
+    assert_eq!(did, "date -s @0.005\n");
+}
+
+#[test]
+fn a_macos_guest_is_settled_the_same_way() {
+    let script = macos_settle(1_700_000_000_042, Some("Asia/Kathmandu"));
+    let calls = "date -f %s 1700000000\nsystemsetup -settimezone Asia/Kathmandu\n";
+    let (said, did) = run_linux_settle(&script, "");
+    assert_eq!((said.as_str(), did.as_str()), ("", calls));
+    let (said, did) = run_linux_settle(&script, "date systemsetup");
+    assert_eq!(said, format!("{CLOCK_FAILED}\n{ZONE_FAILED}\n"));
+    assert_eq!(did, calls);
+    let (_, did) = run_linux_settle(&macos_settle(5_000, None), "");
+    assert_eq!(did, "date -f %s 5\n");
+}
+
+#[test]
+fn a_windows_guest_looks_its_zone_up_only_when_no_guest_has() {
+    let lookup = windows_settle(1, Some("Asia/Kathmandu"), None);
+    assert!(lookup.contains("AgentpcIcu]::Win('Asia/Kathmandu')"));
+    let known = windows_settle(
+        1_700_000_000_000,
+        Some("Asia/Kathmandu"),
+        Some("Nepal Standard Time"),
+    );
+    assert!(known.contains("$w = 'Nepal Standard Time'") && !known.contains("Add-Type"));
+    assert!(!windows_settle(1, None, None).contains("tzutil"));
+
+    if !have_pwsh() {
+        return;
+    }
+    let run = |script: &str, stubs: &str| {
+        let (ok, said) = pwsh_run(stubs, script, "", None);
+        assert!(ok, "{said}");
+        said_lines(&said).map(String::from).collect::<Vec<_>>()
+    };
+    // Stand-ins for the commands only Windows has.
+    let ok = "function Set-Date { [CmdletBinding()] param($Date) \
+              [Console]::WriteLine('clock ' + $Date.ToUniversalTime().ToString('s')) }\n\
+              function tzutil { \"set $($args[1])\"; $global:LASTEXITCODE = 0 }";
+    let bad = "function Set-Date { [CmdletBinding()] param($Date) throw 'no' }\n\
+               function tzutil { $global:LASTEXITCODE = 1 }";
+    assert_eq!(
+        run(&known, ok),
+        ["clock 2023-11-14T22:13:20", "set Nepal Standard Time"]
+    );
+    assert_eq!(run(&known, bad), [CLOCK_FAILED, ZONE_FAILED]);
+    // No icu.dll off Windows, so the lookup fails; the clock and the reply survive it.
+    assert_eq!(run(&lookup, ok), ["clock 1970-01-01T00:00:00", ZONE_FAILED]);
+    assert_eq!(
+        run(&windows_settle(1, None, None), ok),
+        ["clock 1970-01-01T00:00:00"]
+    );
+}

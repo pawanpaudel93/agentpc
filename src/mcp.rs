@@ -31,6 +31,7 @@ use crate::execution::{self, Cancel, Captured, Mode, Probe, RecoveryAction, Repl
 use crate::execution::{CAPTURE_KEEP, clip};
 use crate::host::Arch;
 use crate::instance::{Image, Instance, Os};
+use crate::poll_ssh::PollSsh;
 use crate::{jobs, ops, qemu, readiness};
 
 /// What `INSTRUCTIONS` says about programs for other processors, from its first words to its last.
@@ -2045,8 +2046,38 @@ impl Raw {
 }
 
 async fn ssh_raw(inst: &Instance, remote: &str, timeout: u64) -> Result<Raw> {
+    ssh_raw_with(ops::ssh_args(inst, remote), timeout).await
+}
+
+/// `ssh_raw` for a script a wait runs again and again (see `poll_ssh`).
+async fn ssh_poll(link: &PollSsh, remote: &str, timeout: u64) -> Result<Raw> {
+    let mut poll = link.poll(remote);
+    let raw = ssh_raw_with(std::mem::take(&mut poll.args), timeout).await;
+    poll.answered = raw
+        .as_ref()
+        .is_ok_and(|r| !r.timed_out && !matches!(r.code, Some(255) | None));
+    raw
+}
+
+fn poll_link(inst: &Instance) -> PollSsh {
+    let at = inst.clone();
+    PollSsh::new(inst.os, move |remote| ops::ssh_args(&at, remote))
+}
+
+/// What `task` returns, or nothing if it takes longer than `limit`.
+async fn within<T: Default>(mut task: tokio::task::JoinHandle<T>, limit: Duration) -> T {
+    match tokio::time::timeout(limit, &mut task).await {
+        Ok(done) => done.unwrap_or_default(),
+        Err(_) => {
+            task.abort();
+            T::default()
+        }
+    }
+}
+
+async fn ssh_raw_with(args: Vec<String>, timeout: u64) -> Result<Raw> {
     let mut child = tokio::process::Command::new("ssh")
-        .args(ops::ssh_args(inst, remote))
+        .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -2063,8 +2094,14 @@ async fn ssh_raw(inst: &Instance, remote: &str, timeout: u64) -> Result<Raw> {
     if timed_out {
         let _ = child.kill().await;
     }
-    let stdout = read_out.await.unwrap_or_default();
-    let stderr = read_err.await.unwrap_or_default();
+    // Killing `ssh` ends its output, unless another process holds the pipes too: a shared
+    // connection's master does, until the guest's script ends. Don't wait for that.
+    let left = if timed_out {
+        Duration::from_millis(200)
+    } else {
+        Duration::MAX
+    };
+    let (stdout, stderr) = tokio::join!(within(read_out, left), within(read_err, left));
     let code = match &status {
         Ok(Ok(s)) => s.code(),
         _ => None,
@@ -2352,7 +2389,8 @@ async fn wait_for_service(
         req.host = "localhost";
     }
     let generation = jobs::vm_generation(&inst.dir, inst.slot);
-    let (inst, name, generation) = (&inst, &req.name, &generation);
+    let link = poll_link(&inst);
+    let (inst, link, name, generation) = (&inst, &link, &req.name, &generation);
     readiness::wait(
         &req,
         readiness::Pacing::DEFAULT,
@@ -2361,8 +2399,8 @@ async fn wait_for_service(
             async move {
                 let job = q
                     .job_id
-                    .map(|id| guest_job_now(inst, name, id, generation, budget));
-                readiness::attempt(guest_probe(inst, &q, budget), job).await
+                    .map(|id| guest_job_now(inst, link, name, id, generation, budget));
+                readiness::attempt(guest_probe(inst, link, &q, budget), job).await
             }
         },
         cancelled,
@@ -2376,6 +2414,7 @@ async fn wait_for_service(
 /// it printed outside that vocabulary, is dropped, so the failures here are fixed phrases.
 async fn guest_probe(
     inst: &Instance,
+    link: &PollSsh,
     q: &readiness::Query,
     budget: Duration,
 ) -> Result<readiness::GuestProbe, readiness::ProbeFailure> {
@@ -2388,7 +2427,7 @@ async fn guest_probe(
     let secs = (budget + readiness::Pacing::DEFAULT.transport)
         .as_secs_f64()
         .ceil() as u64;
-    let raw = ssh_raw(inst, &script, secs)
+    let raw = ssh_poll(link, &script, secs)
         .await
         .map_err(|_| ProbeFailure::unreachable("ssh could not be run"))?;
     if raw.timed_out {
@@ -2417,6 +2456,7 @@ async fn guest_probe(
 /// A failed read is a status with `error`, never a guess.
 async fn guest_job_now(
     inst: &Instance,
+    link: &PollSsh,
     name: &str,
     id: u64,
     generation: &str,
@@ -2429,7 +2469,7 @@ async fn guest_job_now(
         ..jobs::Pacing::DEFAULT
     };
     jobs::observe(&req, pacing, |q, timeout| {
-        guest_status(inst, id, q.clone(), timeout)
+        guest_status(inst, link, id, q.clone(), timeout)
     })
     .await
 }
@@ -2465,9 +2505,10 @@ async fn job_status(a: JobArgs) -> CallToolResult {
     }
     let generation = jobs::vm_generation(&inst.dir, inst.slot);
     let req = jobs::Request::new(&a.name, a.id, a.tail_lines, wait, resume, generation);
-    let inst = &inst;
+    let link = poll_link(&inst);
+    let (inst, link) = (&inst, &link);
     jobs::observe(&req, jobs::Pacing::DEFAULT, |q, timeout| {
-        guest_status(inst, a.id, q.clone(), timeout)
+        guest_status(inst, link, a.id, q.clone(), timeout)
     })
     .await
     .into_result()
@@ -2564,6 +2605,7 @@ async fn guest_list(
 /// One status check: the read-only script over SSH, within `timeout`.
 async fn guest_status(
     inst: &Instance,
+    link: &PollSsh,
     id: u64,
     query: jobs::Query,
     timeout: Duration,
@@ -2574,7 +2616,7 @@ async fn guest_status(
         Os::Windows => ops::windows_command(&jobs::windows_script(id, &query)),
     };
     let secs = timeout.as_secs_f64().ceil().max(1.0) as u64;
-    let raw = ssh_raw(inst, &script, secs)
+    let raw = ssh_poll(link, &script, secs)
         .await
         .map_err(|e| jobs::Failure::unreachable(&format!("{e:#}")))?;
     let why = |what: &str| {
@@ -2864,6 +2906,103 @@ fn reply(r: Result<Vec<ContentBlock>>) -> CallToolResult {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn a_timed_out_ssh_is_not_waited_for_while_another_process_holds_its_output() {
+        // The proxy command keeps ssh's stderr open after ssh is killed, like a master would.
+        let args = ["-F", "none", "-o", "ProxyCommand=sleep 10", "x@y", "true"];
+        let start = std::time::Instant::now();
+        let raw = super::ssh_raw_with(args.map(String::from).to_vec(), 1)
+            .await
+            .unwrap();
+        assert!(raw.timed_out && raw.code.is_none());
+        assert!(start.elapsed() < std::time::Duration::from_secs(6));
+    }
+
+    #[tokio::test]
+    async fn a_poll_its_caller_gives_up_on_drops_the_shared_connection() {
+        use super::{Os, PollSsh, ssh_poll};
+        use std::time::Duration;
+        // A guest that takes the connection and never says a word.
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = silent.local_addr().unwrap().port().to_string();
+        let link = PollSsh::new(Os::Ubuntu, move |remote| {
+            ["-F", "none", "-p", &port, "x@127.0.0.1", remote]
+                .map(String::from)
+                .to_vec()
+        });
+        link.poll("true").answered = true;
+        let gave_up = tokio::time::timeout(Duration::from_millis(500), async {
+            tokio::join!(ssh_poll(&link, "true", 60), async {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                assert!(link.has_master(), "the second poll opens one");
+            })
+        })
+        .await;
+        assert!(gave_up.is_err(), "nothing answers");
+        assert!(!link.has_master(), "the next poll connects by itself");
+    }
+
+    #[tokio::test]
+    async fn a_waits_polls_settle_on_one_connection() {
+        use super::{Os, PollSsh, ssh_poll};
+        // A real sshd for each connection, over a pipe instead of a port, with throwaway keys.
+        let dir = std::env::temp_dir().join(format!("agentpc-sshd-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let at = |file: &str| dir.join(file).display().to_string();
+        for key in ["host", "user"] {
+            let made = std::process::Command::new("ssh-keygen")
+                .args(["-q", "-t", "ed25519", "-N", "", "-f", &at(key)])
+                .status();
+            assert!(made.is_ok_and(|s| s.success()));
+        }
+        let sshd = format!(
+            "ProxyCommand=/usr/sbin/sshd -i -f /dev/null -h {} -o AuthorizedKeysFile={} \
+             -o StrictModes=no -o PermitUserRC=no",
+            at("host"),
+            at("user.pub")
+        );
+        let me = std::process::Command::new("id")
+            .arg("-un")
+            .output()
+            .unwrap();
+        let me = format!("{}@guest", String::from_utf8_lossy(&me.stdout).trim());
+        let user = at("user");
+        let link = PollSsh::new(Os::Ubuntu, move |remote| {
+            let mut args = vec!["-F", "none", "-i", &user, "-o", &sshd];
+            args.extend(["-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes"]);
+            args.extend(["-o", "StrictHostKeyChecking=no"]);
+            args.extend(["-o", "UserKnownHostsFile=/dev/null", "-o", "LogLevel=ERROR"]);
+            args.extend([me.as_str(), remote]);
+            args.into_iter().map(String::from).collect()
+        });
+        // The parent of the poll's shell is the sshd that serves its connection.
+        let mut served_by = Vec::new();
+        for _ in 0..40 {
+            let raw = ssh_poll(&link, "exec sh -c 'echo $PPID'", 10)
+                .await
+                .unwrap();
+            if served_by.is_empty() && raw.code != Some(0) {
+                eprintln!("no sshd to log in to here; skipped: {}", raw.stderr.text());
+                break;
+            }
+            assert_eq!(raw.code, Some(0), "{}", raw.stderr.text());
+            served_by.push(raw.stdout.text());
+            if let [.., a, b, c] = &served_by[..]
+                && a == b
+                && b == c
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        drop(link);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(
+            served_by.len() < 40,
+            "each poll logged in by itself: {served_by:?}"
+        );
+    }
+
     #[test]
     fn instructions_describe_guests_of_this_computers_processor() {
         use crate::host::Arch;

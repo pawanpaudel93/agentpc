@@ -467,7 +467,7 @@ async fn unconfirmed_cancel_is_bounded_even_with_pipes_held_open() {
     let elapsed = started.elapsed();
     // The orphaned sleeps still hold the pipes; clean them up (their process group).
     let pgid = std::fs::read_to_string(&pidfile).unwrap();
-    let _ = bash_kill("-9", pgid.trim()).status();
+    let _ = bash_kill("KILL", pgid.trim()).status();
     assert!(
         elapsed < FAST.session_grace + FAST.drain_grace + Duration::from_secs(3),
         "{elapsed:?}"
@@ -504,7 +504,7 @@ async fn a_cancel_that_hangs_is_cut_off_at_its_deadline() {
     .await
     .unwrap();
     let pgid = std::fs::read_to_string(&pidfile).unwrap();
-    let _ = bash_kill("-9", pgid.trim()).status();
+    let _ = bash_kill("KILL", pgid.trim()).status();
     assert!(
         matches!(f.cancel, Some(Cancel::Unconfirmed(_))),
         "{:?}",
@@ -1156,13 +1156,14 @@ fn group(pidfile: &std::path::Path) -> Option<String> {
     std::fs::read_to_string(pidfile)
         .ok()
         .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+        // 0 and 1 would address this test's own group, and every process there is.
+        .filter(|s| s.parse::<u32>().is_ok_and(|g| g > 1))
 }
 
 /// bash's own `kill`: procps 4.0.4's takes `-TERM -<group>` for a signal to every process.
 fn bash_kill(sig: &str, group: &str) -> std::process::Command {
     let mut c = std::process::Command::new("bash");
-    c.args(["-c", r#"kill "$1" -- "-$2""#, "kill", sig, group]);
+    c.args(["-c", r#"kill -s "$1" -- "-$2""#, "kill", sig, group]);
     c
 }
 
@@ -1174,7 +1175,7 @@ fn kill_group(pidfile: &std::path::Path, sig: &str) {
 
 fn group_alive(pidfile: &std::path::Path) -> bool {
     group(pidfile).is_some_and(|g| {
-        bash_kill("-0", &g)
+        bash_kill("0", &g)
             .stderr(std::process::Stdio::null())
             .status()
             .is_ok_and(|s| s.success())
@@ -1209,7 +1210,16 @@ fn stopper(
         Box::pin(async move {
             cleanups.0.lock().unwrap().push(cause);
             tokio::time::sleep(delay).await;
-            kill_group(&pidfile, "-TERM");
+            kill_group(&pidfile, "TERM");
+            // Then KILL, like the real stop: a shell signalled between its fork and its exec
+            // loses the TERM.
+            for _ in 0..30 {
+                if !group_alive(&pidfile) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            kill_group(&pidfile, "KILL");
             answer
         })
     }
@@ -1426,7 +1436,7 @@ async fn a_run_that_ended_is_never_cancelled_even_when_its_token_fires_at_the_en
         );
         assert!(!r.outcome.request_cancelled);
         drained(&sup).await;
-        kill_group(&leftover, "-KILL");
+        kill_group(&leftover, "KILL");
     }
     // The ordinary case: done, then whatever fires is ignored.
     let sup = Supervisors::new();
@@ -1579,7 +1589,7 @@ async fn an_unconfirmed_or_hanging_cleanup_is_bounded_and_honest() {
             )
             .await;
         let elapsed = started.elapsed();
-        kill_group(&pidfile, "-KILL");
+        kill_group(&pidfile, "KILL");
         let Supervision::Done(r) = s else {
             panic!("{s:?}")
         };
@@ -1865,7 +1875,7 @@ async fn a_cancellation_after_a_lost_connection_still_stops_the_command() {
         .await
         .unwrap();
         let alive = group_survives(&pidfile).await;
-        kill_group(&pidfile, "-KILL");
+        kill_group(&pidfile, "KILL");
         assert_eq!(cleanups.calls(), [StopCause::RequestCancelled], "{n}");
         assert!(!alive, "{n}: the command was left running");
         assert_eq!(f.request_cancelled, Some(CancelSource::Request), "{n}");
@@ -1913,7 +1923,7 @@ async fn a_cancellation_after_a_lost_connection_still_stops_the_command() {
     .unwrap();
     // The member is in the run's group.
     let member_alive = group_survives(&pidfile).await;
-    kill_group(&pidfile, "-KILL");
+    kill_group(&pidfile, "KILL");
     assert_eq!(cleanups.calls(), [StopCause::RequestCancelled]);
     assert!(!member_alive, "the nohup'd member was left running");
     assert_eq!(f.request_cancelled, Some(CancelSource::Request));
@@ -1961,7 +1971,7 @@ async fn a_cancellation_after_a_lost_connection_still_stops_the_command() {
     .unwrap();
     let took = started.elapsed();
     let alive = group_survives(&pidfile).await;
-    kill_group(&pidfile, "-KILL");
+    kill_group(&pidfile, "KILL");
     assert!(took < Duration::from_secs(5), "{took:?}");
     assert_eq!(cleanups.calls(), [StopCause::RequestCancelled]);
     assert!(!alive);
@@ -1988,7 +1998,7 @@ async fn a_cancellation_after_a_lost_connection_still_stops_the_command() {
     )
     .await
     .unwrap();
-    kill_group(&pidfile, "-KILL");
+    kill_group(&pidfile, "KILL");
     assert_eq!(f.request_cancelled, None);
     let o = conclude(f, 54, "vm", 30).outcome;
     assert_eq!(o.exit_code, Some(0));
@@ -2348,7 +2358,7 @@ mod rpc {
         until("the job recorded itself", || group(&srv.pidfile).is_some()).await;
         tokio::time::sleep(Duration::from_millis(500)).await;
         let alive = group_alive(&srv.pidfile);
-        kill_group(&srv.pidfile, "-KILL");
+        kill_group(&srv.pidfile, "KILL");
         assert!(alive, "the background job was killed with its request");
         drained(&srv.sup).await;
         assert!(srv.returned.lock().unwrap()[0].starts_with("Done"));

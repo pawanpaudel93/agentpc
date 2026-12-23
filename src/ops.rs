@@ -1,5 +1,9 @@
 //! Instance lifecycle shared by the CLI and the MCP gateway.
 
+use crate::guest::{
+    CLOCK_FAILED, FEX_FAILED, ZONE_FAILED, ZONE_NAME, linux_settle, macos_settle, said_lines,
+    windows_settle,
+};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -8,7 +12,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 
 use crate::host::Arch;
-use crate::instance::{Image, Instance, Os, ssh_key};
+use crate::instance::{Image, Instance, Os, pid_alive, ssh_key};
 use crate::{log, qemu, viewer};
 
 /// Session env for cua-driver: the Linux guests' autologin X session (the `agent` user,
@@ -16,7 +20,7 @@ use crate::{log, qemu, viewer};
 pub const LINUX_SESSION_ENV: &str = "DISPLAY=:0 XAUTHORITY=/home/agent/.Xauthority \
      XDG_RUNTIME_DIR=/run/user/1000 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus";
 
-pub const SSH_OPTS: [&str; 24] = [
+pub const SSH_OPTS: [&str; 26] = [
     "-o",
     "StrictHostKeyChecking=no",
     "-o",
@@ -46,6 +50,10 @@ pub const SSH_OPTS: [&str; 24] = [
     "ControlMaster=no",
     "-o",
     "ControlPath=none",
+    // The link never leaves this Mac (127.0.0.1 to a VM on it), so the slower post-quantum
+    // exchanges newer clients prefer protect nothing here; they stay on offer as a fallback.
+    "-o",
+    "KexAlgorithms=^curve25519-sha256",
 ];
 
 /// `ssh` argv (without the program) that runs `remote` in the instance.
@@ -683,18 +691,24 @@ else {{ 'missing' }}"#
 
 /// `ssh` that gives up after `limit`: a wedged guest command would otherwise block forever.
 pub(crate) fn ssh_within(inst: &Instance, remote: &str, limit: Duration) -> Option<Output> {
-    let mut child = Command::new("ssh")
-        .args(ssh_args(inst, remote))
+    let mut ssh = Command::new("ssh");
+    ssh.args(ssh_args(inst, remote)).stderr(Stdio::null());
+    run_within(&mut ssh, limit)
+}
+
+/// Run `cmd`, killing it at `limit`; None if it didn't finish. For short replies: output is read
+/// only once it has exited, so a guest that never stops talking fills a pipe, not our memory.
+fn run_within(cmd: &mut Command, limit: Duration) -> Option<Output> {
+    let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
         .spawn()
         .ok()?;
     let start = Instant::now();
     loop {
         match child.try_wait() {
             Ok(Some(_)) => return child.wait_with_output().ok(),
-            Ok(None) if start.elapsed() < limit => std::thread::sleep(Duration::from_millis(100)),
+            Ok(None) if start.elapsed() < limit => std::thread::sleep(Duration::from_millis(10)),
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -714,27 +728,101 @@ pub fn old_windows_image(inst: &Instance) -> String {
     )
 }
 
+/// Wait for a VM that was just booted (cold) to become usable.
 pub fn wait_ready(inst: &Instance, timeout: Duration) -> Result<Duration> {
+    wait_usable(inst, timeout, false)
+}
+
+/// `wait_ready`; `warm` says the guest should answer already (it was resumed, or was up).
+fn wait_usable(inst: &Instance, timeout: Duration, warm: bool) -> Result<Duration> {
     let start = Instant::now();
-    while !ready(inst)? {
-        if !inst.running() {
-            bail!(
-                "{}: the VM's process exited (see {})",
-                inst.name,
-                inst.dir.join("qemu.log").display()
-            );
+    let watched = inst.pid().map(|pid| qemu::watch(pid, || inst.running()));
+    let took = poll_ready(
+        timeout,
+        warm,
+        |limit| ssh_greets(inst.ssh_port(), limit),
+        || ready(inst),
+        || watched.as_ref().map_or_else(|| inst.running(), |up| up()),
+    )?;
+    match took {
+        Waited::Ready => Ok(start.elapsed()),
+        Waited::Exited => bail!(
+            "{}: the VM's process exited (see {})",
+            inst.name,
+            inst.dir.join("qemu.log").display()
+        ),
+        Waited::TimedOut => bail!(
+            "{}: not ready after {}s{}",
+            inst.name,
+            timeout.as_secs(),
+            why_not_ready(inst)
+        ),
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Waited {
+    Ready,
+    Exited,
+    TimedOut,
+}
+
+/// `wait_usable`'s loop. Until the guest's SSH server has greeted once, only that is checked
+/// (`greets`): an `ssh` started too early sits out its whole ConnectTimeout, since QEMU accepts
+/// the connection long before the guest does. From then on `ready` is asked, over SSH.
+/// A `warm` guest is asked straight away, once.
+fn poll_ready(
+    timeout: Duration,
+    warm: bool,
+    mut greets: impl FnMut(Duration) -> bool,
+    mut ready: impl FnMut() -> Result<bool>,
+    mut running: impl FnMut() -> bool,
+) -> Result<Waited> {
+    let start = Instant::now();
+    if warm && ready()? {
+        return Ok(Waited::Ready);
+    }
+    // A guest that should have answered but didn't may be booting after all.
+    let mut up = false;
+    loop {
+        up = up || greets(greet_limit(start.elapsed()));
+        if up && ready()? {
+            return Ok(Waited::Ready);
+        }
+        if !running() {
+            return Ok(Waited::Exited);
         }
         if start.elapsed() > timeout {
-            bail!(
-                "{}: not ready after {}s{}",
-                inst.name,
-                timeout.as_secs(),
-                why_not_ready(inst)
-            );
+            return Ok(Waited::TimedOut);
         }
-        std::thread::sleep(Duration::from_secs(2));
+        std::thread::sleep(ready_pause(start.elapsed()));
     }
-    Ok(start.elapsed())
+}
+
+/// The pause between readiness checks: a tenth of the time waited so far, so a VM is noticed
+/// soon after it's ready without a long image build being asked several times a second.
+fn ready_pause(waited: Duration) -> Duration {
+    (waited / 10).clamp(Duration::from_millis(200), Duration::from_secs(2))
+}
+
+/// How long to wait for the guest's SSH greeting. Short at first, since a connection made before
+/// the guest is up can sit there unanswered; up to `ssh`'s own ConnectTimeout later, so a guest
+/// that is only slow to greet is still found.
+fn greet_limit(waited: Duration) -> Duration {
+    (waited / 10).clamp(Duration::from_secs(1), Duration::from_secs(5))
+}
+
+/// Whether an SSH server answers on this Mac's `port` with its banner within `limit`.
+fn ssh_greets(port: u16, limit: Duration) -> bool {
+    use std::io::Read;
+    let Ok(mut s) = std::net::TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), limit)
+    else {
+        return false;
+    };
+    let mut banner = [0u8; 4];
+    s.set_read_timeout(Some(limit)).is_ok()
+        && s.read_exact(&mut banner).is_ok()
+        && banner == *b"SSH-"
 }
 
 /// Which of a macOS VM's signs of being up (see `ready`) is missing, for an error.
@@ -773,7 +861,7 @@ pub fn clone_disk(inst: &Instance) -> Result<()> {
     };
     let base_name = base.file_name().unwrap().to_string_lossy();
     let _ = std::fs::remove_file(inst.disk());
-    let _ = std::fs::remove_file(inst.dir.join("tz"));
+    let _ = std::fs::remove_file(inst.dir.join(ZONE_MARKER));
     forget_checkpoint_origin(inst);
     if inst.os.in_vz() {
         // Apple's framework takes only whole disks; `fs::copy` onto a new file is an APFS
@@ -1384,7 +1472,10 @@ fn check_may_run(inst: &Instance) -> Result<()> {
 /// caller holds this instance's lock.
 fn boot_from(inst: &Instance, state: Option<&Path>) -> Result<String> {
     let mut note = String::new();
-    if inst.running() {
+    let mut warm = true;
+    let running = inst.running();
+    let untouched = !running && claim_first_boot(&inst.dir);
+    if running {
         // Already up: a checkpoint interrupted mid-save can leave it paused. Nudge it on.
         qemu::resume_if_paused(inst);
     } else {
@@ -1398,21 +1489,21 @@ fn boot_from(inst: &Instance, state: Option<&Path>) -> Result<String> {
                     note = resume_failed_text(&e, state == inst.image.snapshot_state(), inst);
                     qemu::quit(inst);
                     qemu::start(inst, &[])?;
+                    warm = false;
                 }
             },
-            None => qemu::start(inst, &[])?,
+            None => {
+                qemu::start(inst, &[])?;
+                warm = false;
+            }
         }
     }
     // The viewer is a convenience; a download or start failure must not fail the boot.
     if let Err(e) = viewer::ensure_running() {
         log!("{}: viewer unavailable ({e:#})", inst.name);
     }
-    let took = wait_ready(inst, Duration::from_secs(inst.os.boot_timeout()))?;
-    // Set the clock (a resumed guest keeps its stale snapshot clock) and time zone.
-    sync_clock(inst);
-    if inst.image.x86_apps() {
-        set_fex_memory_model(inst);
-    }
+    let took = wait_usable(inst, Duration::from_secs(inst.os.boot_timeout()), warm)?;
+    settle_guest(inst, untouched);
     log!("{} ready in {:.1}s", inst.name, took.as_secs_f32());
     Ok(info(inst) + &note + &macos_notes(inst))
 }
@@ -1488,25 +1579,6 @@ fn macos_notes_text(same: &[String], open: Option<std::net::IpAddr>, inst: &Inst
         );
     }
     s
-}
-
-/// Tell FEX in an x86apps guest whether this run's CPU is in TSO mode (qemu::hardware_tso),
-/// so it stops emulating x86 memory ordering only when that's safe. Every boot, since a
-/// snapshot or checkpoint may come from a run in the other mode.
-fn set_fex_memory_model(inst: &Instance) {
-    let mode = x86_tso(inst);
-    match ssh(
-        inst,
-        &format!("sudo /usr/local/sbin/agentpc-fex-tso {mode}"),
-    ) {
-        Ok(out) if out.status.success() => {}
-        Ok(out) => log!(
-            "{}: setting FEX's memory model failed: {}",
-            inst.name,
-            String::from_utf8_lossy(&out.stderr).trim()
-        ),
-        Err(e) => log!("{}: setting FEX's memory model failed: {e:#}", inst.name),
-    }
 }
 
 /// A checkpoint label: letters, digits, `.` `-` `_`, not starting with a dot (in-progress
@@ -1616,7 +1688,7 @@ fn clone_checkpoint_files(cp: &Path, inst: &Instance) -> Result<()> {
         bail!("no_such_checkpoint: the checkpoint was deleted before it could be copied");
     }
     let _ = std::fs::remove_file(inst.resume_marker());
-    let _ = std::fs::remove_file(inst.dir.join("tz"));
+    let _ = std::fs::remove_file(inst.dir.join(ZONE_MARKER));
     std::fs::copy(&disk, inst.disk()).context("copy the checkpoint's disk")?;
     set_writable(&inst.disk())?;
     std::fs::copy(&vars, inst.vars()).context("copy the checkpoint's firmware vars")?;
@@ -1890,33 +1962,74 @@ pub fn delete_checkpoint(inst: &Instance, label: &str) -> Result<String> {
     Ok(format!("deleted checkpoint {label} of {}", inst.name))
 }
 
-/// A resumed guest keeps the clock it had when the snapshot was taken, so HTTPS fails
-/// ("certificate is not yet valid") until its own time sync catches up, ~20 s later on
-/// Ubuntu. Set it from the host's clock straight away.
-fn sync_clock(inst: &Instance) {
-    if let Err(e) = ssh(inst, &clock_command(inst.os)).and_then(|o| {
-        o.status
-            .success()
-            .then_some(())
-            .ok_or_else(|| anyhow::anyhow!(String::from_utf8_lossy(&o.stderr).trim().to_string()))
-    }) {
-        log!("{}: clock sync failed: {e:#}", inst.name);
-    }
-    sync_timezone(inst);
-}
+/// More than the slowest settle takes (Windows looking its zone up), and an end for a guest that
+/// never answers: the VM's lock is held meanwhile, and stopping or deleting it needs that.
+const SETTLE_LIMIT: Duration = Duration::from_secs(60);
 
-/// The command that sets a guest's clock to the host's time now.
-fn clock_command(os: Os) -> String {
+/// What a booted or resumed guest needs from this Mac, in one SSH call (each one costs a
+/// handshake and a login):
+/// - the clock: a resumed guest keeps the one it had when the snapshot was taken, so HTTPS
+///   fails ("certificate is not yet valid") until its own time sync catches up, ~20 s later on
+///   Ubuntu;
+/// - the time zone (`/etc/localtime`'s), unless the instance dir records it as applied: a
+///   resume skips it, and a fresh disk clears the record;
+/// - in an x86apps guest, whether this run's CPU is in TSO mode (qemu::hardware_tso), so FEX
+///   stops emulating x86 memory ordering only when that's safe. Every boot, since a snapshot
+///   or checkpoint may come from a run in the other mode.
+///
+/// Best-effort: a step that fails is logged (an unknown zone is ignored) and stops no other.
+/// `untouched` (see `claim_first_boot`) says the guest's answers can be kept for other VMs.
+fn settle_guest(inst: &Instance, untouched: bool) {
+    let marker = inst.dir.join(ZONE_MARKER);
+    let zone = crate::instance::mac_timezone()
+        .filter(|tz| plain_zone(tz))
+        .filter(|tz| !std::fs::read_to_string(&marker).is_ok_and(|t| t == *tz));
+    let windows_zone = zone.as_deref().and_then(known_windows_zone);
+    let fex = inst.image.x86_apps().then(|| x86_tso(inst));
     let ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis();
-    match os {
-        Os::Windows => format!(
-            "Set-Date -Date ([DateTimeOffset]::FromUnixTimeMilliseconds({ms}).LocalDateTime) | Out-Null"
-        ),
-        Os::Ubuntu | Os::Arch => format!("sudo date -s @{}.{:03} >/dev/null", ms / 1000, ms % 1000),
-        Os::Macos => format!("sudo date -f %s {} >/dev/null", ms / 1000),
+    let cmd = match inst.os {
+        Os::Ubuntu | Os::Arch => linux_settle(ms, zone.as_deref(), fex),
+        Os::Macos => macos_settle(ms, zone.as_deref()),
+        Os::Windows => windows_command(&windows_settle(
+            ms,
+            zone.as_deref(),
+            windows_zone.as_deref(),
+        )),
+    };
+    let mut ssh = Command::new("ssh");
+    ssh.args(ssh_args(inst, &cmd)).stderr(Stdio::piped());
+    let reply = run_within(&mut ssh, SETTLE_LIMIT);
+    let why = reply.as_ref().map_or_else(
+        || format!("no answer (limit {} s)", SETTLE_LIMIT.as_secs()),
+        |out| plain_text(&out.stderr),
+    );
+    let Some(out) = reply.filter(|out| out.status.success()) else {
+        let what = match fex {
+            Some(_) => "the clock, time zone and FEX's memory model",
+            None => "the clock and time zone",
+        };
+        log!("{}: setting {what} failed: {why}", inst.name);
+        return;
+    };
+    let said = String::from_utf8_lossy(&out.stdout);
+    for (failed, what) in [
+        (CLOCK_FAILED, "the clock"),
+        (FEX_FAILED, "FEX's memory model"),
+    ] {
+        if said_lines(&said).any(|l| l == failed) {
+            log!("{}: setting {what} failed: {why}", inst.name);
+        }
+    }
+    if let Some(zone) = zone {
+        let name = match (inst.os, windows_zone) {
+            (Os::Windows, Some(_)) => ZoneName::Remembered,
+            (Os::Windows, None) if untouched => ZoneName::Trusted,
+            _ => ZoneName::Ignored,
+        };
+        record_zone(&said, &zone, &marker, &windows_zone_file(), name);
     }
 }
 
@@ -1938,43 +2051,95 @@ fn clock_advance_command(os: Os, by: Duration) -> Option<String> {
     })
 }
 
-/// Set the guest's time zone to the host's (from `/etc/localtime`). Best-effort: unknown
-/// zones or an offline guest are ignored. The zone last applied is recorded in the instance
-/// dir so a resume skips it (the Windows lookup compiles a helper and costs ~1.5 s); a fresh
-/// disk clears the record.
-fn sync_timezone(inst: &Instance) {
-    let Some(tz) = crate::instance::mac_timezone() else {
-        return;
-    };
-    let marker = inst.dir.join("tz");
-    if std::fs::read_to_string(&marker).is_ok_and(|t| t == tz) {
+/// A guest's error text for the log: on one line, short, and with no control characters, which
+/// could forge log lines or drive the user's terminal.
+fn plain_text(said: &[u8]) -> String {
+    let said = String::from_utf8_lossy(said);
+    let words = said.split(|c: char| c.is_whitespace() || c.is_control());
+    let line = words
+        .filter(|w| !w.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    line.chars().take(300).collect()
+}
+
+/// What to make of the Windows name for the zone in a settle reply.
+enum ZoneName {
+    /// The guest was given the remembered one. If it didn't work, forget it, so that the next
+    /// guest looks it up.
+    Remembered,
+    /// The guest looked it up and can be believed (see `claim_first_boot`): remember it.
+    Trusted,
+    /// Anything else, a Linux guest's word included.
+    Ignored,
+}
+
+/// Record what the settle reply `said` about applying `zone`: in the VM's `marker` if it was
+/// applied, and its Windows name in `cache`, for other VMs.
+fn record_zone(said: &str, zone: &str, marker: &Path, cache: &Path, name: ZoneName) {
+    if said_lines(said).any(|l| l == ZONE_FAILED) {
+        if matches!(name, ZoneName::Remembered) {
+            let _ = std::fs::remove_file(cache);
+        }
         return;
     }
-    let cmd = match inst.os {
-        Os::Ubuntu | Os::Arch => format!("sudo timedatectl set-timezone {tz}"),
-        Os::Macos => format!("sudo systemsetup -settimezone {tz} >/dev/null 2>&1"),
-        // Windows PowerShell 5.1 (.NET Framework) can't map IANA ids, but Windows ships ICU.
-        Os::Windows => windows_command(&format!(
-            r#"Add-Type -TypeDefinition @"
-using System; using System.Runtime.InteropServices; using System.Text;
-public static class AgentpcIcu {{
-  [DllImport("icu.dll", CharSet = CharSet.Unicode)]
-  static extern int ucal_getWindowsTimeZoneID(string id, int len, StringBuilder w, int cap, ref int st);
-  public static string Win(string iana) {{
-    var sb = new StringBuilder(128); int st = 0;
-    int n = ucal_getWindowsTimeZoneID(iana, iana.Length, sb, sb.Capacity, ref st);
-    return (st > 0 || n <= 0) ? null : sb.ToString(0, n);
-  }}
-}}
-"@
-$w = [AgentpcIcu]::Win('{tz}')
-if (-not $w) {{ exit 1 }}
-tzutil /s $w"#
-        )),
-    };
-    if ssh(inst, &cmd).is_ok_and(|o| o.status.success()) {
-        let _ = std::fs::write(&marker, &tz);
+    let _ = std::fs::write(marker, zone);
+    if matches!(name, ZoneName::Trusted)
+        && let Some(found) = said_lines(said).find_map(|l| l.strip_prefix(ZONE_NAME))
+        && plain_windows_zone(found)
+    {
+        let _ = cache.parent().map(std::fs::create_dir_all);
+        let _ = std::fs::write(cache, format!("{zone}\n{found}\n"));
     }
+}
+
+/// The time zone last applied to an instance's disk; empty when none has been yet. That it
+/// exists also says the VM has been started (see `claim_first_boot`), so remove it only where
+/// `base` is written anew. Never on a restore: a checkpoint's disk has been used too.
+const ZONE_MARKER: &str = "tz";
+
+/// Whether the VM in `dir`, about to start, is a fresh clone of its image that has never run: no
+/// one has changed anything in it yet, so what it reports holds for every VM of the image. One
+/// that has run, or was made from a checkpoint, could report anything. Records the start, so
+/// it's true once per disk, even if this boot is cut short.
+fn claim_first_boot(dir: &Path) -> bool {
+    let marker = dir.join(ZONE_MARKER);
+    let clone = std::fs::read_to_string(dir.join("base"))
+        .is_ok_and(|b| matches!(b.trim(), "snapshot" | "image"));
+    clone && !marker.exists() && std::fs::write(&marker, "").is_ok()
+}
+
+/// An IANA zone name that can go into a guest's shell as it is.
+fn plain_zone(tz: &str) -> bool {
+    !tz.is_empty()
+        && tz
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'_' | b'-' | b'+'))
+}
+
+/// A Windows zone name (`Nepal Standard Time`, `UTC+12`) as a guest reported it. Guests are
+/// untrusted and other guests' shells get this, so nothing else is kept.
+fn plain_windows_zone(name: &str) -> bool {
+    (1..=64).contains(&name.len())
+        && name.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b' ' | b'.' | b'-' | b'+' | b'(' | b')')
+        })
+}
+
+/// The Mac's zone and its Windows name, as a guest last looked it up. The lookup compiles a
+/// helper in the guest (~1.5 s), and every new VM needs the same answer. Only a guest on its
+/// first boot is believed (see `claim_first_boot`).
+fn windows_zone_file() -> PathBuf {
+    crate::instance::cache_dir().join("windows-zone")
+}
+
+fn known_windows_zone(tz: &str) -> Option<String> {
+    parse_windows_zone(&std::fs::read_to_string(windows_zone_file()).ok()?, tz)
+}
+
+fn parse_windows_zone(record: &str, tz: &str) -> Option<String> {
+    let (iana, name) = record.trim_end().split_once('\n')?;
+    (iana == tz && plain_windows_zone(name)).then(|| name.to_string())
 }
 
 /// Wrap a PowerShell command for the guest's SSH shell (Windows PowerShell 5.1), which decodes
@@ -2055,48 +2220,61 @@ pub fn delete(inst: &Instance) -> Result<String> {
 /// otherwise QEMU's run state (`running`, or e.g. `paused` after an interrupted checkpoint,
 /// which the next start resumes). `running` when QMP doesn't answer, as the process is up.
 /// One function for the table and the JSON, so the CLI and agents never disagree.
-fn vm_state(i: &Instance) -> String {
-    if !i.running() {
+fn vm_state(i: &Instance, running: bool) -> String {
+    if !running {
         return "stopped".to_string();
     }
     qemu::status(i).map_or_else(|| "running".to_string(), |s| s.as_str().to_string())
 }
 
+/// `f` for every VM, in order, on a thread each: a check waits on a `ps`, QEMU's monitor or
+/// both. At most 16 at once, since each takes a few open files, of which a Mac program gets 256 by default,
+/// and a `ps` that can't start makes a running VM look stopped.
+fn for_each_vm<V: Sync, T: Send>(vms: &[V], f: impl Fn(&V) -> T + Sync) -> Vec<T> {
+    let some = |vms: &[V]| -> Vec<T> {
+        std::thread::scope(|s| {
+            let all: Vec<_> = vms.iter().map(|i| s.spawn(|| f(i))).collect();
+            all.into_iter()
+                .map(|t| t.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
+                .collect()
+        })
+    };
+    vms.chunks(16).flat_map(some).collect()
+}
+
 /// VMs and images as JSON: `agentpc list --json` and the MCP `list_vms` tool.
 pub fn list_json() -> Result<String> {
     use serde_json::json;
-    let instances: Vec<_> = Instance::list()?
-        .iter()
-        .map(|i| {
-            let (memory_gb, cpus) = i.size();
-            let running = i.running();
-            let mut obj = json!({
-                "name": i.name,
-                "os": i.os,
-                "image": i.image.to_string(),
-                "state": vm_state(i),
-                "slot": i.slot,
-                "memory_gb": memory_gb,
-                "cpus": cpus,
-                "offline": i.offline(),
-                "ssh_port": i.ssh_port(),
-                "checkpoints": checkpoints(i),
-                "owner": owner(i),
-            });
-            // false: the MCP server that owns it has exited, so the VM is no one's now.
-            if let Some(alive) = owner_alive(i) {
-                obj["owner_running"] = json!(alive);
+    let viewer = viewer::Links::new();
+    let instances = for_each_vm(&Instance::list()?, |i| {
+        let (memory_gb, cpus) = i.size();
+        let running = i.running();
+        let mut obj = json!({
+            "name": i.name,
+            "os": i.os,
+            "image": i.image.to_string(),
+            "state": vm_state(i, running),
+            "slot": i.slot,
+            "memory_gb": memory_gb,
+            "cpus": cpus,
+            "offline": i.offline(),
+            "ssh_port": i.ssh_port(),
+            "checkpoints": checkpoints(i),
+            "owner": owner(i),
+        });
+        // false: the MCP server that owns it has exited, so the VM is no one's now.
+        if let Some(alive) = owner_alive(i) {
+            obj["owner_running"] = json!(alive);
+        }
+        // A stopped VM has no viewer to point at.
+        if running {
+            obj["viewer"] = json!(viewer.url(i));
+            if i.image.x86_apps() {
+                obj["x86_tso"] = json!(x86_tso(i));
             }
-            // A stopped VM has no viewer to point at.
-            if running {
-                obj["viewer"] = json!(viewer::url(i));
-                if i.image.x86_apps() {
-                    obj["x86_tso"] = json!(x86_tso(i));
-                }
-            }
-            obj
-        })
-        .collect();
+        }
+        obj
+    });
     let images: Vec<_> = Image::all()
         .into_iter()
         .map(|image| {
@@ -2124,15 +2302,18 @@ pub fn list_table() -> Result<String> {
         "{:<14} {:<22} {:<5} {:<11} {}\n",
         "NAME", "IMAGE", "SLOT", "STATE", "VIEWER"
     );
-    for i in Instance::list()? {
-        s += &format!(
+    let viewer = viewer::Links::new();
+    for line in for_each_vm(&Instance::list()?, |i| {
+        format!(
             "{:<14} {:<22} {:<5} {:<11} {}\n",
             i.name,
             i.image,
             i.slot,
-            vm_state(&i),
-            viewer::url(&i)
-        );
+            vm_state(i, i.running()),
+            viewer.url(i)
+        )
+    }) {
+        s += &line;
     }
     s += "\nIMAGES\n";
     s += &crate::image::list()?;
@@ -2261,11 +2442,6 @@ fn read_forward(pid_file: &Path) -> Option<(i32, u16)> {
     let pid = lines.next()?.trim().parse().ok()?;
     let guest = lines.next().unwrap_or("").trim().parse().unwrap_or(0);
     Some((pid, guest))
-}
-
-fn pid_alive(pid: i32) -> bool {
-    // SAFETY: signal 0 only checks that the process exists.
-    unsafe { c_kill(pid, 0) == 0 }
 }
 
 /// Whether `pid` is still the SSH tunnel for `host_port`. The pid file outlives a tunnel that
@@ -2422,11 +2598,6 @@ pub fn read_log(inst: &Instance, which: &str, tail: usize) -> Result<String> {
     let lines: Vec<&str> = text.lines().collect();
     let start = lines.len().saturating_sub(tail);
     Ok(lines[start..].join("\n"))
-}
-
-unsafe extern "C" {
-    #[link_name = "kill"]
-    fn c_kill(pid: i32, sig: i32) -> i32;
 }
 
 #[cfg(test)]
@@ -2613,6 +2784,202 @@ mod tests {
     }
 
     #[test]
+    fn vms_are_checked_side_by_side_in_order_and_never_too_many_at_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        let (now, most) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let vms: Vec<usize> = (0..50).collect();
+        let got = for_each_vm(&vms, |v| {
+            most.fetch_max(now.fetch_add(1, SeqCst) + 1, SeqCst);
+            std::thread::sleep(Duration::from_millis(20));
+            now.fetch_sub(1, SeqCst);
+            *v
+        });
+        assert_eq!(got, vms);
+        assert!((2..=16).contains(&most.into_inner()));
+    }
+
+    #[test]
+    fn a_cold_guest_is_asked_only_once_its_ssh_server_greets() {
+        let (mut greets, mut asked) = (0, 0);
+        let long = Duration::from_secs(20);
+        let got = poll_ready(
+            long,
+            false,
+            |limit| {
+                assert!(limit >= Duration::from_secs(1), "{limit:?}");
+                greets += 1;
+                greets == 3
+            },
+            || {
+                asked += 1;
+                Ok(asked == 2)
+            },
+            || true,
+        );
+        assert_eq!(got.unwrap(), Waited::Ready);
+        assert_eq!((greets, asked), (3, 2), "one greeting is enough");
+    }
+
+    #[test]
+    fn a_warm_guest_is_asked_at_once_and_treated_as_cold_if_it_does_not_answer() {
+        let long = Duration::from_secs(20);
+        let got = poll_ready(
+            long,
+            true,
+            |_| panic!("a resumed guest needs no greeting"),
+            || Ok(true),
+            || true,
+        );
+        assert_eq!(got.unwrap(), Waited::Ready);
+        let (mut greets, mut asked) = (0, 0);
+        let got = poll_ready(
+            long,
+            true,
+            |_| {
+                greets += 1;
+                greets == 2
+            },
+            || {
+                asked += 1;
+                Ok(asked == 2)
+            },
+            || true,
+        );
+        assert_eq!(got.unwrap(), Waited::Ready);
+        assert_eq!((greets, asked), (2, 2));
+    }
+
+    #[test]
+    fn waiting_for_a_guest_ends_with_its_qemu_its_timeout_or_its_error() {
+        let long = Duration::from_secs(20);
+        let exited = poll_ready(long, false, |_| false, || Ok(true), || false);
+        assert_eq!(exited.unwrap(), Waited::Exited);
+        let late = poll_ready(Duration::ZERO, false, |_| false, || Ok(true), || true);
+        assert_eq!(late.unwrap(), Waited::TimedOut);
+        assert!(poll_ready(long, true, |_| true, || bail!("setup failed"), || true).is_err());
+    }
+
+    #[test]
+    fn readiness_checks_slow_down_as_the_wait_grows() {
+        let pause = |s| ready_pause(Duration::from_secs(s));
+        assert_eq!(pause(0), Duration::from_millis(200));
+        assert_eq!(pause(10), Duration::from_secs(1));
+        assert_eq!(pause(2700), Duration::from_secs(2));
+    }
+
+    #[test]
+    fn a_guest_slow_to_greet_gets_as_long_as_ssh_would_give_it() {
+        let limit = |s| greet_limit(Duration::from_secs(s));
+        assert_eq!(limit(0), Duration::from_secs(1));
+        assert_eq!(limit(30), Duration::from_secs(3));
+        let connect = SSH_OPTS
+            .iter()
+            .find_map(|o| o.strip_prefix("ConnectTimeout="))
+            .unwrap();
+        assert_eq!(limit(120), Duration::from_secs(connect.parse().unwrap()));
+        // Well within the shortest boot timeout.
+        assert_eq!(limit(Os::Ubuntu.boot_timeout() / 3), limit(120));
+    }
+
+    #[test]
+    fn a_command_that_hangs_or_never_stops_talking_is_ended_at_its_limit() {
+        let sh = |script: &str, limit| {
+            run_within(
+                Command::new("sh")
+                    .args(["-c", script])
+                    .stderr(Stdio::piped()),
+                limit,
+            )
+        };
+        let out = sh("echo hi; echo why >&2; exit 3", Duration::from_secs(20)).unwrap();
+        assert_eq!(
+            (&out.stdout[..], &out.stderr[..]),
+            (&b"hi\n"[..], &b"why\n"[..])
+        );
+        assert_eq!(out.status.code(), Some(3));
+        let start = Instant::now();
+        for script in ["exec sleep 60", "while :; do echo flood; done"] {
+            assert!(sh(script, Duration::from_millis(300)).is_none(), "{script}");
+        }
+        assert!(start.elapsed() < Duration::from_secs(20));
+    }
+
+    #[test]
+    fn a_zone_name_reaches_other_vms_only_from_an_untouched_guest() {
+        let dir = std::env::temp_dir().join(format!("agentpc-zone-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (marker, cache) = (dir.join("tz"), dir.join("cache/windows-zone"));
+        let read = |p: &Path| std::fs::read_to_string(p).ok();
+        let said = format!("{ZONE_NAME}Nepal Standard Time\r\n");
+        let zone = "Asia/Kathmandu";
+
+        record_zone(&said, zone, &marker, &cache, ZoneName::Ignored);
+        assert_eq!(read(&marker).as_deref(), Some(zone), "applied all the same");
+        assert_eq!(read(&cache), None, "a used guest is not believed");
+        record_zone(&said, zone, &marker, &cache, ZoneName::Trusted);
+        let kept = parse_windows_zone(&read(&cache).unwrap(), zone);
+        assert_eq!(kept.as_deref(), Some("Nepal Standard Time"));
+
+        // Failed: not recorded as applied, and a kept name that didn't work is forgotten.
+        std::fs::write(&marker, "").unwrap();
+        record_zone(ZONE_FAILED, zone, &marker, &cache, ZoneName::Trusted);
+        assert!(cache.exists());
+        record_zone(ZONE_FAILED, zone, &marker, &cache, ZoneName::Remembered);
+        assert_eq!(read(&marker).as_deref(), Some(""));
+        assert!(!cache.exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn only_a_clone_that_never_ran_is_on_its_first_boot() {
+        let dir = std::env::temp_dir().join(format!("agentpc-first-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(!claim_first_boot(&dir), "nothing says what its disk is");
+        std::fs::write(dir.join("base"), "checkpoint").unwrap();
+        assert!(!claim_first_boot(&dir), "a checkpoint's disk has been used");
+        for base in ["snapshot", "image"] {
+            std::fs::write(dir.join("base"), base).unwrap();
+            let _ = std::fs::remove_file(dir.join(ZONE_MARKER));
+            assert!(claim_first_boot(&dir), "{base}");
+            // Even though no zone was applied, as when that boot failed.
+            assert!(!claim_first_boot(&dir), "{base}: started before");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn only_an_ssh_banner_counts_as_a_greeting() {
+        use std::io::Write;
+        let serve = |says: &'static [u8]| {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = l.local_addr().unwrap().port();
+            let t = std::thread::spawn(move || {
+                let (mut s, _) = l.accept().unwrap();
+                s.write_all(says).unwrap();
+                // Hold it open, as QEMU does for a guest that hasn't answered.
+                let _ = std::io::Read::read(&mut s, &mut [0]);
+            });
+            (port, t)
+        };
+        // Only the silent one has to sit its limit out.
+        let (long, short) = (Duration::from_secs(4), Duration::from_millis(200));
+        for (says, limit, want) in [
+            (&b"SSH-2.0-OpenSSH_9.6\r\n"[..], long, true),
+            (b"HTTP/1.1 400\r\n", long, false),
+            (b"", short, false),
+        ] {
+            let (port, t) = serve(says);
+            let start = Instant::now();
+            assert_eq!(ssh_greets(port, limit), want, "{says:?}");
+            assert!(start.elapsed() < Duration::from_secs(5));
+            t.join().unwrap();
+            assert!(!ssh_greets(port, limit), "nothing listens any more");
+        }
+    }
+
+    #[test]
     fn a_macos_vm_smaller_than_apple_allows_is_refused_up_front() {
         for (memory, cpus) in [(Some(2), None), (Some(3), Some(4)), (None, Some(1))] {
             let e = precheck(Os::Macos, None, memory, cpus).unwrap_err();
@@ -2624,6 +2991,34 @@ mod tests {
     fn memory_short_of_a_whole_gb_counts_as_it() {
         assert_eq!(whole_gb(8 << 30), 8);
         assert_eq!(whole_gb(8_160_000 * 1024), 8);
+    }
+
+    #[test]
+    fn a_guests_error_text_cannot_forge_log_lines_or_drive_the_terminal() {
+        assert_eq!(
+            plain_text(b" date: no\r\n  permission\n"),
+            "date: no permission"
+        );
+        let hostile = plain_text(b"\x1b]0;x\x07\x1b[2J\nvm: ready\xc2\x9b1m");
+        assert!(!hostile.contains(char::is_control), "{hostile:?}");
+        assert_eq!(plain_text(&[b'x'; 5000]).len(), 300);
+    }
+
+    #[test]
+    fn a_remembered_windows_zone_is_for_this_zone_and_plain_text() {
+        let rec = "Asia/Kathmandu\nNepal Standard Time\n";
+        assert_eq!(
+            parse_windows_zone(rec, "Asia/Kathmandu").as_deref(),
+            Some("Nepal Standard Time")
+        );
+        assert_eq!(parse_windows_zone(rec, "Europe/Paris"), None);
+        // A guest reports the name, and other guests' PowerShell gets it.
+        for bad in ["", "a'b", "x'; Remove-Item C:\\ #", "a\nb", "$(whoami)"] {
+            assert!(!plain_windows_zone(bad), "{bad:?}");
+            assert_eq!(parse_windows_zone(&format!("UTC\n{bad}\n"), "UTC"), None);
+        }
+        assert!(plain_zone("America/Argentina/Buenos_Aires") && plain_zone("Etc/GMT+5"));
+        assert!(!plain_zone("UTC; reboot") && !plain_zone(""));
     }
 
     #[test]
@@ -2845,7 +3240,7 @@ mod tests {
             )
             .unwrap()
         );
-        assert!(crate::instance::try_lock(&path).is_some());
+        assert!(crate::instance::freed(&path));
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -3155,7 +3550,7 @@ mod tests {
         )
         .unwrap();
         assert!(
-            try_lock(&src).is_some() && try_lock(&img).is_some(),
+            crate::instance::freed(&src) && crate::instance::freed(&img),
             "both released"
         );
         std::fs::remove_dir_all(root).unwrap();

@@ -326,7 +326,8 @@ impl Image {
     }
 
     /// The image as captured with the desktop already running, plus its saved RAM,
-    /// so clones resume instead of booting.
+    /// so clones resume instead of booting. Usually only its difference from `disk`, which then
+    /// backs it: that is replaced only by `image::promote_files`, which removes this first.
     pub fn snapshot_disk(&self) -> PathBuf {
         self.file(&format!(".snapshot.{}", self.os.disk_ext()))
     }
@@ -674,9 +675,7 @@ impl Instance {
     /// can't be told, the answer is None but the file stays: the VM may well be ours.
     pub fn pid(&self) -> Option<i32> {
         let pid: i32 = read_trimmed(&self.pid_file()).ok()?.parse().ok()?;
-        // SAFETY: signal 0 only checks that the process exists.
-        let alive = unsafe { libc_kill(pid, 0) } == 0;
-        match alive.then(|| self.pid_is_our_qemu(pid)) {
+        match pid_alive(pid).then(|| self.pid_is_our_qemu(pid)) {
             Some(Some(true)) => return Some(pid),
             Some(None) => return None,
             None | Some(Some(false)) => {}
@@ -874,6 +873,14 @@ pub fn try_lock(path: &Path) -> Option<std::fs::File> {
     (unsafe { flock(f.as_raw_fd(), LOCK_EX | LOCK_NB) } == 0).then_some(f)
 }
 
+/// Whether the lock at `path` is free, for tests: a process another test is just starting holds
+/// a copy of every open lock from its fork to its exec, so a freed one can look taken briefly.
+#[cfg(test)]
+pub(crate) fn freed(path: &Path) -> bool {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    lock_until(path, deadline).unwrap().is_some()
+}
+
 pub(crate) fn lock(path: &Path, waiting: Option<&str>) -> Result<std::fs::File> {
     use std::os::fd::AsRawFd;
     const LOCK_EX: i32 = 2;
@@ -1017,6 +1024,13 @@ pub fn local_hms() -> String {
     format!("{:02}:{:02}:{:02}", tm.hour, tm.min, tm.sec)
 }
 
+/// Whether process `pid` exists, without asking whose it is. One system call, where
+/// `Instance::running` also starts a `ps`: for waiting on a pid `Instance::pid` just vouched for.
+pub fn pid_alive(pid: i32) -> bool {
+    // SAFETY: signal 0 only checks that the process exists.
+    unsafe { libc_kill(pid, 0) == 0 }
+}
+
 pub fn kill(pid: i32, sig: i32) {
     // SAFETY: plain kill(2) on a pid we own.
     unsafe { libc_kill(pid, sig) };
@@ -1043,7 +1057,7 @@ fn fnv1a(bytes: &[u8]) -> u64 {
 /// pre-existing path that is a symlink, owned by someone else, or group/world-writable could
 /// let another user hijack the QMP socket, so we fall back to `$AGENTPC_HOME/run` rather than
 /// trust it.
-fn runtime_dir() -> PathBuf {
+pub(crate) fn runtime_dir() -> PathBuf {
     use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
     // SAFETY: getuid(2) has no preconditions.
     let uid = unsafe { getuid() };
@@ -1224,7 +1238,7 @@ mod tests {
         );
         release.send(()).unwrap();
         worker.join().unwrap();
-        assert!(super::try_lock(&path).is_some());
+        assert!(super::freed(&path));
         std::fs::remove_dir_all(root).unwrap();
     }
 

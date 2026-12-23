@@ -4,6 +4,7 @@
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -18,8 +19,30 @@ const NOVNC: &str = "v1.6.0";
 const NOVNC_SHA256: &str = "5066103959ef4e9b10f37e5a148627360dd8414e4cf8a7db92bdbd022e728aaa";
 
 pub fn url(inst: &Instance) -> String {
+    Links::new().url(inst)
+}
+
+/// Viewer links for several VMs, proving whose viewer it is only once, and only when a link is
+/// asked for: a program that holds the port without answering takes half a second to give up on.
+pub struct Links {
+    ours: OnceLock<bool>,
+}
+
+impl Links {
+    pub fn new() -> Self {
+        Links {
+            ours: OnceLock::new(),
+        }
+    }
+
+    pub fn url(&self, inst: &Instance) -> String {
+        link(inst, *self.ours.get_or_init(ours))
+    }
+}
+
+fn link(inst: &Instance, ours: bool) -> String {
     // A page served on this port reads the password, so only ever hand it to our own viewer.
-    if !ours() {
+    if !ours {
         return format!(
             "unavailable: 127.0.0.1:{PORT} is in use by another program (VNC on 127.0.0.1:{})",
             inst.vnc_port()
@@ -509,6 +532,8 @@ fn serve_on(server: &tiny_http::Server, key: &str, root: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
     fn both_places_novnc_draws_colours_swap_for_a_bgr_server() {
@@ -517,9 +542,6 @@ mod tests {
         let (swap, draw) = (out.find("data[i + 2]").unwrap(), out.find(BLIT).unwrap());
         assert!(swap < draw, "{out}");
     }
-
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::{Arc, OnceLock};
 
     fn fixture(label: &str) -> Viewer {
         let stamp = std::time::SystemTime::now()

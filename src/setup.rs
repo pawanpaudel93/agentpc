@@ -804,8 +804,9 @@ pub fn clean(dry_run: bool) -> Result<String> {
         .flatten()
     {
         let name = e.file_name().to_string_lossy().into_owned();
-        // The viewer's noVNC copy is tiny and needed offline; dotfiles are download locks.
-        if name == "novnc" || name.starts_with('.') {
+        // The viewer's noVNC copy is tiny and needed offline, the Windows zone name a line that
+        // saves each new VM a lookup; dotfiles are download locks.
+        if matches!(name.as_str(), "novnc" | "windows-zone") || name.starts_with('.') {
             continue;
         }
         let pull = name.strip_prefix("pull-").and_then(|i| i.parse().ok());

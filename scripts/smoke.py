@@ -899,6 +899,19 @@ def guest_out(m, vm, command, **kw):
     return guest(m, vm, command, **kw).get("stdout", "").strip()
 
 
+def clock_checks(m, vm, r, windows):
+    """A VM resumed from a snapshot starts with the snapshot's clock; agentpc sets the Mac's, and its zone."""
+    ask = "\"$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds()) $((Get-Date).ToString('zzz'))\"" if windows else "date '+%s %z'"
+    before = time.time()
+    said = guest_out(m, vm, ask)
+    after = time.time()
+    now, _, zone = said.partition(" ")
+    r.check("the guest's clock is the Mac's",
+            now.isdigit() and before - 3 <= int(now) <= after + 3, f"guest {said!r}, Mac {before:.0f}")
+    r.check("the guest's time zone is the Mac's",
+            zone.replace(":", "") == time.strftime("%z"), f"guest {said!r}, Mac {time.strftime('%z')}")
+
+
 def list_all_jobs(m, vm, limit=100, pages=50):
     """Every job list_jobs returns, following next_cursor; None if a page is an error."""
     jobs, cursor = [], None
@@ -2335,6 +2348,7 @@ def main():
             else:
                 ok, out = m.tool("create_vm", os=os_name, name=vm)
             if r.check("create_vm", ok, out[:300]):
+                clock_checks(m, vm, r, os_name == "windows")
                 {
                     "ubuntu": ubuntu,
                     "windows": windows,
