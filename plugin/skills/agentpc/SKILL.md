@@ -1,6 +1,6 @@
 ---
 name: agentpc
-description: Use agentpc to get an instant, resettable Windows, macOS, Ubuntu or Arch Linux ARM desktop VM on the user's Mac. Use it when a task needs a real, clean Windows, macOS or Linux machine, such as testing an installer, script or app on a fresh OS, reproducing a platform-specific bug, operating a GUI application, running x86_64 Linux programs or amd64 containers on the Mac, or taking screenshots of a desktop, and when the user mentions agentpc or asks for a Windows, macOS, Ubuntu or Arch Linux (ARM) VM.
+description: Use agentpc to get an instant, resettable Windows, macOS, Ubuntu or Arch Linux ARM desktop VM on the user's own computer (a Mac or Linux). Use it when a task needs a real, clean Windows, macOS or Linux machine, such as testing an installer, script or app on a fresh OS, reproducing a platform-specific bug, operating a GUI application, running x86_64 Linux programs or amd64 containers on a Mac, or taking screenshots of a desktop, and when the user mentions agentpc or asks for a Windows, macOS, Ubuntu or Arch Linux (ARM) VM.
 ---
 
 # agentpc: instant, resettable desktops
@@ -13,13 +13,15 @@ throwaway sandboxes.
 ## If the tools are missing
 
 If the agentpc tools (`list_vms`, `create_vm`, ...) aren't available, the `agentpc` binary isn't installed or isn't on `PATH`.
-Tell the user to install it (Apple Silicon Mac only), then restart the session:
+Tell the user to install it (Apple Silicon Mac, or x86_64 or ARM64 Linux with KVM), then restart the session:
 
 ```sh
 curl -fsSL https://agentpc.pawanpaudel.com.np/install.sh | sh
 ```
 
 ## Tools
+
+"The Mac" below is the computer agentpc runs on, which can also be a Linux one.
 
 | Tool | Use |
 | --- | --- |
