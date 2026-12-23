@@ -31,11 +31,35 @@ pub fn url(inst: &Instance) -> String {
         .vnc_password()
         .map(|p| format!("&password={p}"))
         .unwrap_or_default();
+    let bgr = if inst.os.in_vz() { "&bgr=1" } else { "" };
     format!(
-        "http://127.0.0.1:{PORT}/vnc.html#autoconnect=1&resize=scale&host=127.0.0.1&port={}&path={pass}",
+        "http://127.0.0.1:{PORT}/vnc.html#autoconnect=1&resize=scale&host=127.0.0.1&port={}&path={bgr}{pass}",
         inst.ws_port()
     )
 }
+
+/// noVNC's `core/display.js`, swapping red and blue where the page's URL says `bgr=1`. Apple's
+/// VNC server sends blue first whatever noVNC asks for, and noVNC takes it for what it asked.
+fn with_bgr(display_js: &str) -> String {
+    const BGR: &str = "/[#&]bgr=1(&|$)/.test(window.location.hash)";
+    display_js
+        .replacen(
+            BLIT,
+            &format!(
+                "if ({BGR}) {{\n                data = data.slice();\n                for (let i = 0; i < data.length; i += 4) {{\n                    [data[i], data[i + 2]] = [data[i + 2], data[i]];\n                }}\n            }}\n            {BLIT}"
+            ),
+            1,
+        )
+        .replacen(
+            FILL,
+            &format!("{FILL}\n        if ({BGR}) color = [color[2], color[1], color[0]];"),
+            1,
+        )
+}
+
+/// Where noVNC 1.6.0 draws pixels and picks a fill colour (a noVNC bump must keep both).
+const BLIT: &str = "let img = new ImageData(data, width, height);";
+const FILL: &str = "_setFillColor(color) {";
 
 /// Opening a browser is a per-call convenience, not a VM setting or a creation failure.
 pub fn open_created(result: Result<String>, requested: bool) -> Result<String> {
@@ -466,7 +490,10 @@ fn serve_on(server: &tiny_http::Server, key: &str, root: &Path) {
                 Some("json") => "application/json",
                 _ => "application/octet-stream",
             };
-            let data = std::fs::read(&file).unwrap_or_default();
+            let mut data = std::fs::read(&file).unwrap_or_default();
+            if path == "core/display.js" {
+                data = with_bgr(&String::from_utf8_lossy(&data)).into_bytes();
+            }
             tiny_http::Response::from_data(data)
                 .with_header(tiny_http::Header::from_bytes("Content-Type", mime).unwrap())
                 .boxed()
@@ -482,6 +509,15 @@ fn serve_on(server: &tiny_http::Server, key: &str, root: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn both_places_novnc_draws_colours_swap_for_a_bgr_server() {
+        let out = with_bgr(&format!("{BLIT}\n{FILL}\n"));
+        assert_eq!(out.matches("bgr=1").count(), 2, "{out}");
+        let (swap, draw) = (out.find("data[i + 2]").unwrap(), out.find(BLIT).unwrap());
+        assert!(swap < draw, "{out}");
+    }
+
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, OnceLock};
 
