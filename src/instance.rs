@@ -53,21 +53,75 @@ pub enum Os {
     /// Arch Linux ARM: an XFCE desktop set up like the Ubuntu guest, but with pacman and
     /// Chromium.
     Arch,
+    /// macOS: on a Mac in Apple's Virtualization framework (see `vz`), on x86_64 Linux in QEMU
+    /// (see `macos_x86`).
+    Macos,
 }
 
 /// Arch is a rolling release, so it has one version: a bare `arch` means `arch-rolling`.
 pub const ARCH_VERSION: &str = "rolling";
 
-impl Os {
-    pub const ALL: [Os; 3] = [Os::Windows, Os::Ubuntu, Os::Arch];
+/// The oldest macOS release agentpc makes VMs of: also the oldest host that can run them.
+pub const MACOS_MIN: u32 = 14;
+/// What a bare `macos` means on Linux, or where a Mac's own release can't be read. In QEMU
+/// macOS 26 is reported to be much slower than 15.
+const MACOS_FALLBACK: u32 = if crate::host::MACOS { 26 } else { 15 };
 
-    /// The version a bare `ubuntu`, `windows` or `arch` means: the newest release agentpc knows.
+/// The major release of the macOS this runs on (`26` for 26.5.1), if it is a Mac.
+pub fn host_macos_major() -> Option<u32> {
+    static MAJOR: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *MAJOR.get_or_init(|| {
+        let out = std::process::Command::new("sysctl")
+            .args(["-n", "kern.osproductversion"])
+            .output()
+            .ok()?;
+        String::from_utf8_lossy(&out.stdout)
+            .trim()
+            .split('.')
+            .next()?
+            .parse()
+            .ok()
+    })
+}
+
+impl Os {
+    pub const ALL: [Os; 4] = [Os::Windows, Os::Ubuntu, Os::Arch, Os::Macos];
+
+    /// The version a bare `ubuntu`, `windows` or `arch` means: the newest release agentpc
+    /// knows. A bare `macos` means the host's own release: a Mac can't install a newer one, and
+    /// Apple's framework always knows the restore image for it.
     pub fn default_version(self) -> &'static str {
         match self {
             Os::Windows => "11-25h2",
             Os::Ubuntu => "24.04",
             Os::Arch => ARCH_VERSION,
+            Os::Macos => {
+                static VERSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+                VERSION.get_or_init(|| {
+                    host_macos_major()
+                        .unwrap_or(MACOS_FALLBACK)
+                        .max(MACOS_MIN)
+                        .to_string()
+                })
+            }
         }
+    }
+
+    /// Whether VMs of this OS run in Apple's Virtualization framework (`vz`): macOS on a Mac.
+    /// All others run in QEMU.
+    pub fn in_vz(self) -> bool {
+        self == Os::Macos && crate::host::MACOS
+    }
+
+    /// The extension of this OS's disks. QEMU guests have qcow2 overlays; Apple's framework
+    /// only takes raw images, which are sparse files copied as APFS clones.
+    pub fn disk_ext(self) -> &'static str {
+        if self.in_vz() { "img" } else { "qcow2" }
+    }
+
+    /// The name of the disk in an instance's directory and in its checkpoints'.
+    pub fn disk_name(self) -> String {
+        format!("disk.{}", self.disk_ext())
     }
 
     /// A Linux guest: X11 desktop, bash over SSH, the SMBIOS SSH-key service and
@@ -80,7 +134,7 @@ impl Os {
     /// captured at this size, and a VM of another size can't resume them.
     pub fn default_size(self) -> (u32, u32) {
         match self {
-            Os::Windows => (8, 4),
+            Os::Windows | Os::Macos => (8, 4),
             Os::Ubuntu | Os::Arch => (4, 4),
         }
     }
@@ -88,7 +142,7 @@ impl Os {
     /// Seconds a cold boot may take before the desktop and its control server answer.
     pub fn boot_timeout(self) -> u64 {
         match self {
-            Os::Windows => 300,
+            Os::Windows | Os::Macos => 300,
             Os::Ubuntu | Os::Arch => 180,
         }
     }
@@ -161,6 +215,18 @@ impl Image {
                  or \"{arch_x86}-YYYYMMDD\"); a dated one downloads that published build"
             );
         }
+        // Only the major release: a build installs its newest update.
+        if os == Os::Macos
+            && !(version.bytes().all(|b| b.is_ascii_digit())
+                && version
+                    .parse::<u32>()
+                    .is_ok_and(|v| (MACOS_MIN..100).contains(&v)))
+        {
+            bail!(
+                "invalid macos version '{version}': give the major release, {MACOS_MIN} or newer \
+                 (macos-15, macos-26, macos-27)"
+            );
+        }
         // It becomes part of file names and registry tags.
         if version.is_empty()
             || !version
@@ -174,7 +240,7 @@ impl Image {
 
     /// What a user means by `name`. Like parsing it, except that a bare `windows` or
     /// `windows-11` whose default release isn't installed falls back to the newest installed
-    /// Windows 11 image: building one takes 12+ minutes.
+    /// Windows 11 image, and a bare `macos` likewise: building one takes 12+ minutes.
     pub fn resolve(name: &str) -> Result<Self> {
         let image: Self = name.parse()?;
         if matches!(name, "windows" | "windows-11") && !image.exists() {
@@ -182,6 +248,15 @@ impl Image {
                 .into_iter()
                 .filter(|i| i.os == Os::Windows && i.version.starts_with("11-"))
                 .max_by(|a, b| a.version.cmp(&b.version));
+            if let Some(i) = newest {
+                return Ok(i);
+            }
+        }
+        if name == "macos" && !image.exists() {
+            let newest = Self::all()
+                .into_iter()
+                .filter(|i| i.os == Os::Macos)
+                .max_by_key(|i| i.version.parse::<u32>().unwrap_or(0));
             if let Some(i) = newest {
                 return Ok(i);
             }
@@ -215,11 +290,12 @@ impl Image {
             .flatten()
             .filter_map(|e| {
                 let name = e.file_name().to_string_lossy().into_owned();
-                let stem = name.strip_suffix(".qcow2")?;
+                let (stem, ext) = name.rsplit_once('.')?;
                 if stem.ends_with(".snapshot") {
                     return None;
                 }
-                stem.parse().ok()
+                // Only an image's own kind of disk makes it installed.
+                stem.parse().ok().filter(|i: &Self| i.os.disk_ext() == ext)
             })
             .collect();
         out.sort_by_key(|i| i.to_string());
@@ -231,7 +307,13 @@ impl Image {
     }
 
     pub fn disk(&self) -> PathBuf {
-        self.file(".qcow2")
+        self.file(&format!(".{}", self.os.disk_ext()))
+    }
+
+    /// A macOS image's hardware model and machine identifier. Every VM of the image has them:
+    /// its disk is bound to them, and saved memory only restores into the same machine.
+    pub fn identity(&self) -> PathBuf {
+        self.file(".identity")
     }
 
     pub fn vars(&self) -> PathBuf {
@@ -246,7 +328,7 @@ impl Image {
     /// The image as captured with the desktop already running, plus its saved RAM,
     /// so clones resume instead of booting.
     pub fn snapshot_disk(&self) -> PathBuf {
-        self.file(".snapshot.qcow2")
+        self.file(&format!(".snapshot.{}", self.os.disk_ext()))
     }
 
     pub fn snapshot_vars(&self) -> PathBuf {
@@ -337,6 +419,7 @@ impl fmt::Display for Os {
             Os::Windows => "windows",
             Os::Ubuntu => "ubuntu",
             Os::Arch => "arch",
+            Os::Macos => "macos",
         })
     }
 }
@@ -348,18 +431,26 @@ impl FromStr for Os {
             "windows" => Ok(Os::Windows),
             "ubuntu" => Ok(Os::Ubuntu),
             "arch" => Ok(Os::Arch),
-            _ => bail!("unknown os '{s}' (windows|ubuntu|arch)"),
+            "macos" => Ok(Os::Macos),
+            _ => bail!("unknown os '{s}' (windows|ubuntu|arch|macos)"),
         }
     }
 }
 
-/// Per-slot host ports. Kept in an uncommon 47xxx range so they don't collide with the
-/// dev servers people run on 22/8000/5900. Slot n (1..=50) gets `<base>+n` in each band.
-/// (47100+n was Windows-MCP's, for images built by agentpc 0.1.0; left unused so the other
+/// Per-slot host ports. Kept in an uncommon range so they don't collide with the dev servers
+/// people run on 22/8000/5900, and below the range the system gives outgoing connections
+/// (from 49152 on macOS, 32768 on Linux), where any local connection could hold a VM's port
+/// when it starts. Slot n (1..=50) gets `<base>+n` in each band.
+/// (BASE+100+n was Windows-MCP's, for images built by agentpc 0.1.0; left unused so the other
 /// bands keep their numbers.)
-const SSH_BASE: u16 = 47000;
-const WS_BASE: u16 = 47200;
-const VNC_BASE: u16 = 47300;
+const PORT_BASE: u16 = if cfg!(target_os = "macos") {
+    47000
+} else {
+    23000
+};
+const SSH_BASE: u16 = PORT_BASE;
+const WS_BASE: u16 = PORT_BASE + 200;
+const VNC_BASE: u16 = PORT_BASE + 300;
 
 /// The host ports a slot occupies, for slot-selection bind tests.
 fn slot_host_ports(slot: u16) -> [u16; 3] {
@@ -547,7 +638,11 @@ impl Instance {
     }
 
     pub fn disk(&self) -> PathBuf {
-        self.dir.join("disk.qcow2")
+        self.dir.join(self.os.disk_name())
+    }
+    /// A macOS VM's copy of `Image::identity`.
+    pub fn identity(&self) -> PathBuf {
+        self.dir.join("identity")
     }
     pub fn vars(&self) -> PathBuf {
         self.dir.join("vars.fd")
@@ -575,8 +670,8 @@ impl Instance {
 
     /// Our QEMU's pid, or `None` if the pid file is missing or stale. A stale file (the
     /// process is gone, or the pid was recycled by something that isn't our QEMU) is
-    /// removed, so an old pid can't make `running()` report a VM that isn't there. When `ps`
-    /// can't run, the answer is None but the file stays: the VM may well be ours.
+    /// removed, so an old pid can't make `running()` report a VM that isn't there. When that
+    /// can't be told, the answer is None but the file stays: the VM may well be ours.
     pub fn pid(&self) -> Option<i32> {
         let pid: i32 = read_trimmed(&self.pid_file()).ok()?.parse().ok()?;
         // SAFETY: signal 0 only checks that the process exists.
@@ -590,20 +685,23 @@ impl Instance {
         None
     }
 
-    /// Whether `pid` is a QEMU process launched for this instance (its argv names this
-    /// instance's dir), guarding signals against a recycled pid. None when `ps` can't run.
+    /// Whether `pid` is a QEMU process (or, for macOS, the helper `vz` runs or installs a VM
+    /// in) launched for this instance, guarding signals against a recycled pid. None when
+    /// that can't be told.
     fn pid_is_our_qemu(&self, pid: i32) -> Option<bool> {
-        let out = std::process::Command::new("ps")
-            .args(["-ww", "-o", "command=", "-p", &pid.to_string()])
-            .output()
-            .ok()?;
-        let cmd = String::from_utf8_lossy(&out.stdout);
+        let cmd = crate::host::command_line(pid).ok()?;
+        Some(self.is_our_command(&cmd))
+    }
+
+    /// Whether the command line `cmd` is such a process's: its argv names this instance's dir.
+    fn is_our_command(&self, cmd: &str) -> bool {
+        let helper = [crate::vz::RUN_COMMAND, crate::vz::INSTALL_COMMAND]
+            .iter()
+            .any(|c| cmd.contains(&format!(" {c} ")));
         // The directory with its trailing slash: VM `a`'s path is a prefix of VM `ab`'s.
-        Some(
-            cmd.contains("qemu-system")
-                && (cmd.contains(&format!("{}/", self.dir.display()))
-                    || cmd.contains(&*self.qmp_socket().to_string_lossy())),
-        )
+        (helper || cmd.contains("qemu-system"))
+            && (cmd.contains(&format!("{}/", self.dir.display()))
+                || cmd.contains(&*self.qmp_socket().to_string_lossy()))
     }
 
     pub fn running(&self) -> bool {
@@ -742,6 +840,27 @@ pub(crate) fn lock_until(
         }
         std::thread::sleep(remaining.min(Duration::from_millis(25)));
     }
+}
+
+/// Wait up to `limit` until no other process has a lock on the file at `path`. Whether it came
+/// to that; true too where the file system has no locks.
+pub(crate) fn wait_unlocked(path: &Path, limit: std::time::Duration) -> Result<bool> {
+    use std::os::fd::AsRawFd;
+    const LOCK_EX: i32 = 2;
+    const LOCK_NB: i32 = 4;
+    let f = std::fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
+    let deadline = std::time::Instant::now() + limit;
+    // SAFETY: flock(2) on a descriptor we own; closing it gives the lock back.
+    while unsafe { flock(f.as_raw_fd(), LOCK_EX | LOCK_NB) } != 0 {
+        if std::io::Error::last_os_error().kind() != std::io::ErrorKind::WouldBlock {
+            return Ok(true);
+        }
+        if std::time::Instant::now() > deadline {
+            return Ok(false);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    Ok(true)
 }
 
 /// The lock at `path` if it's free right now, else None. Never blocks.
@@ -959,9 +1078,26 @@ pub(crate) fn write_private(path: &Path, contents: &str) -> Result<()> {
     Ok(())
 }
 
-/// True if nothing is bound to `port` on 127.0.0.1 (used to skip busy slots).
+/// True if no program has `port` on this Mac (used to skip busy slots).
 fn port_free(port: u16) -> bool {
-    std::net::TcpListener::bind(("127.0.0.1", port)).is_ok()
+    require_port_free(port).is_ok()
+}
+
+/// Fail if another program has `port` on this Mac's 127.0.0.1, where it would answer in a VM's
+/// place. A listener on every address doesn't stop one on 127.0.0.1 alone, so a connection is
+/// tried too. (Nothing is opened on other addresses: the macOS firewall would ask the user.)
+pub fn require_port_free(port: u16) -> Result<()> {
+    use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+    let local = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+    let taken = TcpStream::connect_timeout(&local, std::time::Duration::from_millis(500)).is_ok()
+        || TcpListener::bind(local).is_err();
+    if taken {
+        bail!(
+            "port {port} is in use by another program (sudo lsof -nP -iTCP:{port} names it); end \
+             it, or make a new VM, which gets other ports"
+        );
+    }
+    Ok(())
 }
 
 /// Free space in bytes on the volume holding `path`, via `df -k`. `None` if it can't be read.
@@ -982,8 +1118,12 @@ pub fn free_disk_bytes(path: &Path) -> Option<u64> {
     Some(avail_kb * 1024)
 }
 
-/// Total physical RAM in bytes (`sysctl hw.memsize`). `None` if it can't be read.
+/// Total physical RAM in bytes (`sysctl hw.memsize`, or `/proc/meminfo` on Linux). `None` if it
+/// can't be read.
 pub fn host_mem_bytes() -> Option<u64> {
+    if !crate::host::MACOS {
+        return crate::host::meminfo_total(&std::fs::read_to_string("/proc/meminfo").ok()?);
+    }
     let out = std::process::Command::new("sysctl")
         .args(["-n", "hw.memsize"])
         .output()
@@ -1009,6 +1149,45 @@ mod tests {
             std::env::temp_dir().join(format!("agentpc-{label}-{}-{unique}", std::process::id()));
         std::fs::create_dir_all(&path).unwrap();
         path
+    }
+
+    #[test]
+    fn a_port_another_program_has_is_refused() {
+        use std::net::TcpListener;
+        for addr in ["127.0.0.1:0", "0.0.0.0:0"] {
+            let l = TcpListener::bind(addr).unwrap();
+            let port = l.local_addr().unwrap().port();
+            let e = super::require_port_free(port).unwrap_err().to_string();
+            assert!(e.contains(&format!("port {port} is in use")), "{e}");
+            assert!(!super::port_free(port));
+            drop(l);
+            // A process another test is just starting can still hold a copy of the socket.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !super::port_free(port) {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "port {port} stays taken"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+    }
+
+    #[test]
+    fn waits_for_a_file_that_another_holder_has_locked() {
+        use std::time::Duration;
+        let path = std::env::temp_dir().join(format!("agentpc-held-{}", std::process::id()));
+        let held = super::try_lock(&path).unwrap();
+        assert!(!super::wait_unlocked(&path, Duration::from_millis(150)).unwrap());
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            drop(held);
+        });
+        assert!(super::wait_unlocked(&path, Duration::from_secs(10)).unwrap());
+        release.join().unwrap();
+        // It keeps no lock of its own.
+        assert!(super::try_lock(&path).is_some());
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]
@@ -1128,6 +1307,16 @@ mod tests {
         for s in 1..=50 {
             for p in slot_host_ports(s) {
                 assert!(seen.insert(p), "port {p} reused");
+                // Where the system starts picking ports for outgoing connections.
+                let outgoing = if cfg!(target_os = "macos") {
+                    49152
+                } else {
+                    32768
+                };
+                assert!(
+                    p < outgoing,
+                    "port {p} can be taken by any local connection"
+                );
             }
         }
     }
@@ -1163,6 +1352,44 @@ mod tests {
     }
 
     #[test]
+    fn knows_its_own_processes() {
+        use super::Instance;
+        let image: Image = "macos-26".parse().unwrap();
+        let inst = Instance {
+            name: "a".into(),
+            os: image.os,
+            image,
+            slot: 1,
+            dir: "/h/instances/a".into(),
+        };
+        let ours = |cmd: &str| inst.is_our_command(cmd);
+        assert!(ours("/h/lib/agentpc-vz-1 __vz-run /h/instances/a/"));
+        assert!(ours(
+            "/h/lib/agentpc-vz-1 __vz-install /h/instances/a/ /h/cache/x.ipsw 80"
+        ));
+        assert!(ours(
+            "qemu-system-aarch64 -drive file=/h/instances/a/disk.qcow2"
+        ));
+        assert!(!ours(
+            "/h/lib/agentpc-vz-1 __vz-install /h/instances/ab/ x 80"
+        ));
+        assert!(!ours("vim /h/instances/a/qemu.log"));
+        assert!(!ours(""));
+    }
+
+    #[test]
+    fn macos_disks_are_raw_images_on_a_mac_only() {
+        let name = |p: std::path::PathBuf| p.file_name().unwrap().to_string_lossy().into_owned();
+        let ext = if crate::host::MACOS { "img" } else { "qcow2" };
+        let i: Image = "macos-26".parse().unwrap();
+        assert_eq!(name(i.disk()), format!("macos-26.{ext}"));
+        assert_eq!(name(i.snapshot_disk()), format!("macos-26.snapshot.{ext}"));
+        assert_eq!(name(i.identity()), "macos-26.identity");
+        assert_eq!(Os::Macos.disk_name(), format!("disk.{ext}"));
+        assert_eq!(Os::Ubuntu.disk_name(), "disk.qcow2");
+    }
+
+    #[test]
     fn parses_image_names() {
         let i: Image = "ubuntu".parse().unwrap();
         assert_eq!((i.os, i.to_string()), (Os::Ubuntu, "ubuntu-24.04".into()));
@@ -1176,10 +1403,21 @@ mod tests {
         }
         assert_eq!(
             "Ubuntu-22.04".parse::<Image>().err().map(|e| e.to_string()),
-            Some("unknown os 'Ubuntu' (windows|ubuntu|arch)".into())
+            Some("unknown os 'Ubuntu' (windows|ubuntu|arch|macos)".into())
         );
         assert!("ubuntu-../x".parse::<Image>().is_err());
-        assert!("macos".parse::<Image>().is_err());
+        let i: Image = "macos".parse().unwrap();
+        assert_eq!((i.os, i.pinned(), i.x86_apps()), (Os::Macos, false, false));
+        assert_eq!("macos-26".parse::<Image>().unwrap().to_string(), "macos-26");
+        for bad in [
+            "macos-13",
+            "macos-26.1",
+            "macos-tahoe",
+            "macos-",
+            "macos-x86apps",
+        ] {
+            assert!(bad.parse::<Image>().is_err(), "{bad}");
+        }
 
         let i: Image = "ubuntu-x86apps".parse().unwrap();
         assert_eq!(i.to_string(), "ubuntu-24.04-x86apps");

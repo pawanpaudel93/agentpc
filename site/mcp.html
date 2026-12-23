@@ -6,12 +6,12 @@
     <title>Desktop MCP Server Setup and Tools | agentpc</title>
     <meta
       name="description"
-      content="Connect Claude Code, Codex, Cursor and other MCP clients to agentpc. Create, control, screenshot and reset Windows and Linux desktop VMs on Apple Silicon."
+      content="Connect Claude Code, Codex, Cursor and other MCP clients to agentpc. Create, control, screenshot and reset Windows, macOS and Linux desktop VMs on a Mac or Linux."
     />
     <meta property="og:title" content="Desktop MCP Server Setup and Tools | agentpc" />
     <meta
       property="og:description"
-      content="Connect Claude Code, Codex, Cursor and other MCP clients to agentpc. Create, control, screenshot and reset Windows and Linux desktop VMs on Apple Silicon."
+      content="Connect Claude Code, Codex, Cursor and other MCP clients to agentpc. Create, control, screenshot and reset Windows, macOS and Linux desktop VMs on a Mac or Linux."
     />
     <meta property="og:type" content="website" />
     <meta property="og:image" content="https://agentpc.pawanpaudel.com.np/og.png" />
@@ -19,7 +19,7 @@
     <meta property="og:url" content="https://agentpc.pawanpaudel.com.np/mcp" />
     <link rel="canonical" href="https://agentpc.pawanpaudel.com.np/mcp" />
     <meta name="twitter:title" content="Desktop MCP Server Setup and Tools | agentpc" />
-    <meta name="twitter:description" content="Connect Claude Code, Codex, Cursor and other MCP clients to agentpc. Create, control, screenshot and reset Windows and Linux desktop VMs on Apple Silicon." />
+    <meta name="twitter:description" content="Connect Claude Code, Codex, Cursor and other MCP clients to agentpc. Create, control, screenshot and reset Windows, macOS and Linux desktop VMs on a Mac or Linux." />
     <meta name="twitter:image" content="https://agentpc.pawanpaudel.com.np/og.png" />
     <meta property="og:image:alt" content="agentpc — desktop VMs for AI agents" />
     <meta name="theme-color" content="#1b1f4b" />
@@ -189,12 +189,12 @@ tool_timeout_sec = 900</code></pre>
                   <td>
                     New clone, returned once its desktop is ready: Ubuntu or Arch ~1 s, Windows ~4 s (the first
                     create of an image can take minutes). Takes <code translate="no">os</code>
-                    (<code translate="no">ubuntu</code>, <code translate="no">windows</code> or <code translate="no">arch</code>), and optionally
+                    (<code translate="no">ubuntu</code>, <code translate="no">windows</code>, <code translate="no">macos</code> or <code translate="no">arch</code>), and optionally
                     <code translate="no">version</code> (Ubuntu <code translate="no">"22.04"</code>, a pinned <code translate="no">"24.04-YYYYMMDD"</code> download, or <code translate="no">"x86apps"</code> / <code translate="no">"22.04-x86apps"</code> to also run x86_64 and i386 Linux programs; Windows
                     <code translate="no">"11-25h2"</code>, <code translate="no">"11-24h2"</code>,
-                    <code translate="no">"11-23h2"</code>; Arch is rolling, so the default, <code translate="no">"rolling"</code>, <code translate="no">"x86apps"</code>, or a pinned <code translate="no">"rolling-YYYYMMDD"</code> / <code translate="no">"rolling-x86apps-YYYYMMDD"</code> download), <code translate="no">name</code> (up to 64 letters, digits, <code translate="no">.</code> <code translate="no">-</code> <code translate="no">_</code>),
-                    <code translate="no">memory_gb</code> (2–64, default 8 Windows / 4 Ubuntu and Arch),
-                    <code translate="no">cpus</code> (1–16, default 4), <code translate="no">offline</code> and
+                    <code translate="no">"11-23h2"</code>; a macOS major release such as <code translate="no">"26"</code>; Arch is rolling, so the default, <code translate="no">"rolling"</code>, <code translate="no">"x86apps"</code>, or a pinned <code translate="no">"rolling-YYYYMMDD"</code> / <code translate="no">"rolling-x86apps-YYYYMMDD"</code> download), <code translate="no">name</code> (up to 64 letters, digits, <code translate="no">.</code> <code translate="no">-</code> <code translate="no">_</code>),
+                    <code translate="no">memory_gb</code> (2–64, default 8 Windows and macOS / 4 Ubuntu and Arch),
+                    <code translate="no">cpus</code> (1–16, default 4; macOS needs at least 4 GB and 2), <code translate="no">offline</code> and
                     <code translate="no">open_in_browser</code> (default false). Set <code translate="no">open_in_browser: true</code>
                     to open the ready VM’s viewer in the Mac’s default browser, not a browser inside the guest.
                     This is a per-call action, not a saved setting; a browser-launch failure warns without failing creation.
@@ -253,7 +253,7 @@ tool_timeout_sec = 900</code></pre>
                 <tr>
                   <td><code translate="no">run_command</code></td>
                   <td>
-                    PowerShell on Windows, bash on Ubuntu and Arch, over SSH. Returns typed
+                    PowerShell on Windows, bash on macOS, Ubuntu and Arch, over SSH. Returns typed
                     <code translate="no">structuredContent</code> plus the readable exit code, stdout and
                     stderr, each stream trimmed to its first and last 10,000 characters. A foreground run that
                     reaches <code translate="no">timeout</code> (default 120 s) gets an attempt to stop it, and its partial output
@@ -294,18 +294,19 @@ tool_timeout_sec = 900</code></pre>
                 </tr>
                 <tr>
                   <td><code translate="no">stop_job</code></td>
-                  <td>Stop a background job (or a foreground run's <code translate="no">job_id</code>) and everything it started: on Linux its systemd scope, which processes that detach stay in, when the guest has a user manager, else the processes marked with the job and their descendants; on Windows its process tree. For a job that already exited, it stops only what the job left running.</td>
+                  <td>Stop a background job (or a foreground run's <code translate="no">job_id</code>) and everything it started: on Linux its systemd scope, which processes that detach stay in, when the guest has a user manager, else the processes marked with the job and their descendants, as on macOS; on Windows its process tree. For a job that already exited, it stops only what the job left running.</td>
                 </tr>
                 <tr>
                   <td><code translate="no">upload_file</code> / <code translate="no">download_file</code></td>
-                  <td>Copy files or folders between the Mac and a VM.</td>
+                  <td>Copy files or folders between the Mac and a VM. To and from macOS VMs, folders keep their symbolic links, so an app keeps its signature. A download leaves out links that lead out of the folder, and names them.</td>
                 </tr>
                 <tr>
                   <td><code translate="no">forward_port</code></td>
                   <td>
                     Reach a server in the VM from the Mac at <code translate="no">127.0.0.1:&lt;host_port&gt;</code>.
                     An SSH tunnel, so it reaches servers bound to the guest's own
-                    <code translate="no">127.0.0.1</code>. Lasts until the VM stops.
+                    <code translate="no">127.0.0.1</code> (on macOS also <code translate="no">::1</code>).
+                    Lasts until the VM stops.
                     <code translate="no">protocol: "udp"</code> forwards UDP instead, to a guest server listening
                     on <code translate="no">0.0.0.0</code> (not on offline VMs).
                   </td>
@@ -345,7 +346,7 @@ tool_timeout_sec = 900</code></pre>
                 </tr>
                 <tr>
                   <td><code translate="no">read_vm_log</code></td>
-                  <td>Tail a VM's <code translate="no">qemu</code> or <code translate="no">serial</code> log (<code translate="no">tail_lines</code>, default 100) when it won't boot or the desktop is unreachable.</td>
+                  <td>Tail a VM's <code translate="no">qemu</code> or <code translate="no">serial</code> log (<code translate="no">tail_lines</code>, default 100) when it won't boot or the desktop is unreachable. macOS VMs only have <code translate="no">qemu</code>.</td>
                 </tr>
               </tbody>
             </table>
@@ -354,7 +355,7 @@ tool_timeout_sec = 900</code></pre>
           <section class="doc-section" id="desktop">
             <h2>Desktop control</h2>
             <p>
-              All three guests (Windows, Ubuntu, Arch) run <a href="https://github.com/trycua/cua">cua-driver</a> and are
+              All guests (Windows, macOS, Ubuntu, Arch) run <a href="https://github.com/trycua/cua">cua-driver</a> and are
               1280×800. Work in a loop: look (<code translate="no">take_screenshot</code> or a
               snapshot tool, through <code translate="no">inspect_desktop</code> when you only need to look),
               act (<code translate="no">use_desktop_tool</code>), then look again to
@@ -377,6 +378,17 @@ tool_timeout_sec = 900</code></pre>
                     focused field, scroll, drag and right-click often need
                     <code translate="no">"delivery_mode": "foreground"</code>, which the driver asks for when
                     background input can't reach the target.
+                  </td>
+                </tr>
+                <tr>
+                  <td>macOS</td>
+                  <td>
+                    <code translate="no">launch_app</code> takes a <code translate="no">bundle_id</code> (preferred, such as
+                    <code translate="no">com.apple.TextEdit</code>) or a <code translate="no">name</code>, and returns the
+                    <code translate="no">pid</code> and its windows; elements work as on Windows. Safari and Google Chrome
+                    (<code translate="no">com.google.Chrome</code>, URL in <code translate="no">urls</code>) are installed.
+                    <code translate="no">run_command</code> runs bash with passwordless <code translate="no">sudo</code>. Apple allows two running
+                    macOS VMs per Mac, and the user builds the image once (<code translate="no">agentpc image build macos</code>).
                   </td>
                 </tr>
                 <tr>
@@ -424,7 +436,8 @@ tool_timeout_sec = 900</code></pre>
             </p>
             <h3>Guest tips</h3>
             <p>
-              All guests are ARM64. On Windows, x64/x86 apps run through Prism (~2–4× slower; no x64 drivers).
+              On an x86_64 Linux computer guests are x86_64 too and run x86 programs directly, so the rest of
+              this paragraph doesn't apply there. On a Mac or ARM64 Linux, guests are ARM64. On Windows, x64/x86 apps run through Prism (~2–4× slower; no x64 drivers).
               For x86_64 and i386 Linux programs, create <code translate="no">ubuntu</code> or <code translate="no">arch</code>
               with <code translate="no">version: "x86apps"</code>: they run through FEX, about 2× slower (Node 6–7×).
               Go programs work; amd64 containers run with <code translate="no">docker run --platform linux/amd64</code>
@@ -535,10 +548,10 @@ get_job_status  { "name": "ubuntu-1", "id": 1, "cursor": "&lt;next_cursor&gt;", 
             <h3>Timeouts</h3>
             <ul>
               <li>At <code translate="no">timeout</code>, agentpc attempts to stop the command and what it started, and keeps the partial stdout and stderr. The reply usually follows within a few seconds; the cleanup is bounded, about 50 seconds beyond the timeout at most.</li>
-              <li><code translate="no">termination_confirmed: true</code> means agentpc verified that none of the processes it identified is left. On Linux those are the command's transient systemd user scope when the guest's user manager is available, the processes marked with its execution id and their descendants (all that is checked without a user manager, where a process that clears its environment and detaches can be missed), and its verified root. On Windows it is the verified process tree, best effort: a process whose launcher had already exited can be missed. It is not a sandbox guarantee. System services, other systemd units, and Windows services, scheduled tasks and WMI-created processes are not covered.</li>
+              <li><code translate="no">termination_confirmed: true</code> means agentpc verified that none of the processes it identified is left. On Linux those are the command's transient systemd user scope when the guest's user manager is available, the processes marked with its execution id and their descendants (all that is checked without a user manager, where a process that clears its environment and detaches can be missed), and its verified root. On Windows it is the verified process tree, best effort: a process whose launcher had already exited can be missed. On macOS it is the marked processes, their descendants and the verified root, best effort. It is not a sandbox guarantee. System services, other systemd units, and Windows services, scheduled tasks and WMI-created processes are not covered.</li>
               <li>With <code translate="no">termination_confirmed: false</code>, or <code translate="no">connection_lost</code> with <code translate="no">effect_unknown: true</code>, the command may still be running. (A <code translate="no">connection_lost</code> with <code translate="no">effect_unknown: false</code> carries the VM's recorded <code translate="no">exit_code</code> and no <code translate="no">job_id</code>: it finished, and only its output may be incomplete.) Use the <code translate="no">job_id</code> with <code translate="no">get_job_status</code> and <code translate="no">stop_job</code>, and don't rerun it before you know. A process is only signalled after its pid and start time are proven to be the command's.</li>
               <li>A command whose exit code the VM recorded but whose run had not ended by the timeout (a child it left may have held its output, or it ended right at the deadline) returns that exit code with <code translate="no">timed_out: true</code>, after cleanup verified that none of the processes agentpc identified remains. Start servers with <code translate="no">background: true</code>.</li>
-              <li>A Linux foreground command is limited to 92 KiB (94,208 UTF-8 bytes) of text. agentpc checks that before sending anything: a bigger one comes back <code translate="no">not_started</code> with no <code translate="no">recovery_action</code>. For a bigger script, <code translate="no">upload_file</code> it and run the file.</li>
+              <li>A Linux or macOS foreground command is limited to 92 KiB (94,208 UTF-8 bytes) of text. agentpc checks that before sending anything: a bigger one comes back <code translate="no">not_started</code> with no <code translate="no">recovery_action</code>. For a bigger script, <code translate="no">upload_file</code> it and run the file.</li>
             </ul>
             <h3>Cancellation</h3>
             <ul>
@@ -565,7 +578,7 @@ get_job_status  { "name": "ubuntu-1", "id": 1, "cursor": "&lt;next_cursor&gt;", 
             </ul>
             <h3>wait_for_service</h3>
             <ul>
-              <li>Looks only at the VM's own IPv4 <code translate="no">127.0.0.1</code> (never another host, a URL or a proxy). <code translate="no">protocol: "tcp"</code> (default) is ready when a connection is accepted; <code translate="no">"http"</code> is ready when one <code translate="no">GET path</code> (<code translate="no">/</code> by default; a path, not a URL) answers <code translate="no">expected_status</code> (default 200). <code translate="no">path</code> and <code translate="no">expected_status</code> are HTTP-only and refused with <code translate="no">tcp</code>. Redirects are not followed, and no body, header or guest text is returned. Don't put credentials in <code translate="no">path</code>: it is echoed back and visible in the VM's process list.</li>
+              <li>Looks only at the VM's own IPv4 <code translate="no">127.0.0.1</code> (and <code translate="no">::1</code> on macOS; never another host, a URL or a proxy). <code translate="no">protocol: "tcp"</code> (default) is ready when a connection is accepted; <code translate="no">"http"</code> is ready when one <code translate="no">GET path</code> (<code translate="no">/</code> by default; a path, not a URL) answers <code translate="no">expected_status</code> (default 200). <code translate="no">path</code> and <code translate="no">expected_status</code> are HTTP-only and refused with <code translate="no">tcp</code>. Redirects are not followed, and no body, header or guest text is returned. Don't put credentials in <code translate="no">path</code>: it is echoed back and visible in the VM's process list.</li>
               <li><code translate="no">timeout_seconds</code> is 1 to 120 (default 30) and bounds the waiting, not the wall clock: a call can run about 5 s past it while a last probe finishes.</li>
               <li><code translate="no">state</code> is <code translate="no">ready</code>, <code translate="no">timed_out</code>, <code translate="no">job_failed</code>, <code translate="no">cancelled</code> or <code translate="no">error</code>, with the last <code translate="no">tcp</code> or <code translate="no">http_outcome</code> (<code translate="no">status_matched</code>, <code translate="no">redirect</code>, <code translate="no">status_mismatched</code>, <code translate="no">no_response</code>, <code translate="no">malformed</code>) and <code translate="no">http_status</code>. Anything but <code translate="no">ready</code> is an error and <code translate="no">timed_out</code> keeps the last observation. <code translate="no">probe_unsupported</code> means the guest's bash has no <code translate="no">/dev/tcp</code> or it has no <code translate="no">timeout</code> command.</li>
               <li>With <code translate="no">job_id</code> the wait ends early (<code translate="no">job_failed</code>) only for a proven failure: a nonzero exit, a stopped job, or one that never started. A job that exited 0 (a server may outlive its wrapper), is queued, running, ended without a code, missing or unreadable is not failure.</li>
@@ -589,7 +602,7 @@ get_job_status  { "name": "ubuntu-1", "id": 1, "cursor": "&lt;next_cursor&gt;", 
             <ul>
               <li>VMs a session created, started, reset or restored are <strong>stopped, never deleted</strong>, when the session ends. Set <code translate="no">AGENTPC_KEEP_RUNNING=1</code> to keep them running.</li>
               <li><code translate="no">list_vms</code> shows each VM's owner. Agents should create their own uniquely named VM per task, and never reset, restore or delete one they didn't create. A VM whose session ended without stopping it (its server was killed) is stopped by the next MCP server and shows <code translate="no">owner_running: false</code>; <code translate="no">create_vm</code> with its name and image hands it back to the agent that made it.</li>
-              <li>Each running VM takes 4 GB (Ubuntu, Arch) or 8 GB (Windows) of RAM, so delete VMs when done.</li>
+              <li>Each running VM takes 4 GB (Ubuntu, Arch) or 8 GB (Windows, macOS) of RAM, so delete VMs when done.</li>
               <li>The guest login is <code translate="no">agent</code> / <code translate="no">agent</code> (desktop and sudo; SSH takes only agentpc's key).</li>
             </ul>
           </section>
@@ -615,7 +628,7 @@ get_job_status  { "name": "ubuntu-1", "id": 1, "cursor": "&lt;next_cursor&gt;", 
             </table>
             <p>
               That approves every agentpc tool, including <code translate="no">upload_file</code> and
-              <code translate="no">download_file</code>, which read and write files on your Mac. The VMs
+              <code translate="no">download_file</code>, which read and write files on your computer. The VMs
               themselves are throwaway: <code translate="no">reset_vm</code> undoes anything done inside one.
             </p>
             <p>
@@ -626,7 +639,7 @@ get_job_status  { "name": "ubuntu-1", "id": 1, "cursor": "&lt;next_cursor&gt;", 
               <code translate="no">wait_for_service</code>,
               <code translate="no">list_forwards</code> and <code translate="no">read_vm_log</code> are read-only.
               Tools that discard or overwrite state are marked destructive, including
-              <code translate="no">download_file</code>, which writes to your Mac.
+              <code translate="no">download_file</code>, which writes to your computer.
               <code translate="no">start_vm</code>, <code translate="no">stop_vm</code> and <code translate="no">stop_job</code> are idempotent.
             </p>
           </section>

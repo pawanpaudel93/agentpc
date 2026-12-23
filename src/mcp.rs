@@ -29,11 +29,38 @@ use serde_json::json;
 use crate::execution::{self, Cancel, Captured, Mode, Probe, RecoveryAction, Reply, drain_ends};
 #[cfg(test)]
 use crate::execution::{CAPTURE_KEEP, clip};
+use crate::host::Arch;
 use crate::instance::{Image, Instance, Os};
 use crate::{jobs, ops, qemu, readiness};
 
+/// What `INSTRUCTIONS` says about programs for other processors, from its first words to its last.
+/// It holds on ARM64 only.
+const ARM64_GUESTS: (&str, &str) = (
+    "All guests are ARM64.",
+    "hardware (fast; needs macOS 15+) or emulated.\n",
+);
+const X86_64_GUESTS: &str = "\
+Guests are x86_64, like this computer, so x86_64 programs and containers run directly at full
+speed: ignore the x86apps version, which is for ARM64 computers. i386 programs on Ubuntu need
+sudo dpkg --add-architecture i386 && sudo apt update, then their libraries (libc6:i386).
+";
+
+/// `INSTRUCTIONS`, for a computer of type `arch`.
+fn instructions(arch: Arch) -> String {
+    let (first, last) = ARM64_GUESTS;
+    match (INSTRUCTIONS.find(first), INSTRUCTIONS.find(last)) {
+        (Some(start), Some(end)) if arch == Arch::X86_64 => format!(
+            "{}{X86_64_GUESTS}{}",
+            &INSTRUCTIONS[..start],
+            &INSTRUCTIONS[end + last.len()..]
+        )
+        .replace("Arch Linux ARM", "Arch Linux"),
+        _ => INSTRUCTIONS.into(),
+    }
+}
+
 const INSTRUCTIONS: &str = "\
-Controls instant, resettable Windows, Ubuntu and Arch Linux ARM desktop VMs on this Mac. Treat
+Controls instant, resettable Windows, macOS, Ubuntu and Arch Linux ARM desktop VMs on this computer. Treat
 VMs as throwaway sandboxes. If list_vms shows an OS or image that create_vm's options don't
 list, your tool definitions predate an agentpc update: reconnect the agentpc MCP server.
 
@@ -44,9 +71,9 @@ checkpoint before a risky or slow-to-redo step. To set up once and start many VM
 create_vm(from_checkpoint: \"<vm>/<label>\", name: ...) makes a new, independent VM from a
 checkpoint's disk; it boots cold, and memory, port forwards, offline and job records are not
 carried over. run_command runs PowerShell on Windows and bash
-on Ubuntu and Arch; the guest login is agent/agent (SSH
+on macOS, Ubuntu and Arch; the guest login is agent/agent (SSH
 takes only agentpc's key). create_vm takes an optional version (Ubuntu
-release like \"22.04\"; Windows \"11-25h2\", \"11-24h2\", \"11-23h2\"; Arch is rolling: no version,
+release like \"22.04\"; Windows \"11-25h2\", \"11-24h2\", \"11-23h2\"; macOS major release like \"26\"; Arch is rolling: no version,
 or \"rolling-YYYYMMDD\" / \"rolling-x86apps-YYYYMMDD\" to pin a published build; \"x86apps\" on
 Ubuntu or Arch, see below); list_vms shows which images exist.
 The first create of an image can take minutes (download/build); after that it's seconds.
@@ -72,11 +99,16 @@ upgrades, and an image's package lists age; the first -Syu may upgrade everythin
 run_command a longer timeout or background: true, and after a kernel upgrade reboot with
 start_vm before loading new modules; /tmp is cleared at every boot) and its browser is Chromium:
 launch_app {\"name\": \"chromium\", \"additional_arguments\": [\"<url>\"]} where Ubuntu uses google-chrome.
+A macOS guest (os \"macos\") has bash with passwordless sudo, Safari and Google Chrome (launch_app
+{\"bundle_id\": \"com.google.Chrome\", \"urls\": [\"<url>\"]}; prefer bundle_id to name). Homebrew
+and the Xcode tools are not installed. System Integrity Protection is off. Apple allows two
+running macOS VMs per Mac: stop or delete one before starting a third. Only the user can build
+the image (agentpc image build macos, which on Linux first says what it needs).
 
 Desktop tools come from cua-driver on every OS: launch_app returns a pid and window_ids;
 get_window_state(pid, window_id) returns numbered elements and a snapshot_id to pass with
 element_index to click/type_text. On Ubuntu and Arch, keyboard/mouse input needs \"delivery_mode\":
-\"foreground\"; on Windows, typing into the focused field, scroll, drag and right-click often do.
+\"foreground\"; on Windows and macOS, typing into the focused field, scroll, drag and right-click often do.
 list_desktop_tools shows each tool's required arguments; a call with wrong arguments returns
 the tool's argument list, and a wrong tool name returns close matches (\"did you mean ...\").
 inspect_desktop takes the same arguments but is read-only: it runs a tool only if the VM's driver
@@ -90,17 +122,18 @@ sessions are gone: take a new snapshot and run browser_prepare again.
 If get_window_state comes back \"degraded\" (no elements), act by pixels instead: pass x/y read
 from the screenshot of a get_window_state call that included one (the default).
 
-Web pages on Ubuntu (Google Chrome) and Arch (Chromium: use \"chromium\" for \"google-chrome\"):
-- To read a page: launch_app {\"name\": \"google-chrome\", \"additional_arguments\": [\"<url>\"]},
-  then get_window_state on its window; the page's text, links and fields are in the tree.
+Web pages on Ubuntu and macOS (Google Chrome) and Arch (Chromium: use \"chromium\" for \"google-chrome\"):
+- To read a page: launch_app {\"name\": \"google-chrome\", \"additional_arguments\": [\"<url>\"]}
+  (macOS: {\"bundle_id\": \"com.google.Chrome\", \"urls\": [\"<url>\"]}; an app already running there
+  never gets additional_arguments), then get_window_state on its window; the page's text, links and fields are in the tree.
 - To drive a page with the browser_* tools: browser_prepare {\"allow_launch\": true, \"profile\":
   {\"mode\": \"isolated_new\"}, \"session\": \"<label>\"} -> list_windows {\"pid\": <prepared_pid>} ->
   get_browser_state {pid, window_id} for target_id/tab_id -> browser_navigate / browser_click /
   browser_type. Pass the same session label on every call. A session ends after about 5
   minutes without calls, or if the driver connection drops (the reply then says so): run
   browser_prepare again.
-- launch_app with `urls` opens them through the default handler and returns no pid; don't use
-  the legacy `page` tool.
+- On Ubuntu and Arch, launch_app with `urls` opens them through the default handler and returns no
+  pid. Don't use the legacy `page` tool.
 
 The desktop driver is pinned per image so tools match these docs; don't update it inside a VM
 (reset_vm restores it).
@@ -120,7 +153,7 @@ Rules:
   the readable form, not JSON. Every nonzero exit, timeout, failed start or lost connection is an error.
   termination_confirmed: true means agentpc verified none of the processes it identified is left: on
   Linux a systemd user scope when the guest has a user manager, else the marked processes and their
-  descendants, plus the verified root; on Windows the verified process tree, best effort. It is not a
+  descendants, plus the verified root; on Windows the verified process tree and on macOS the marked processes, best effort. It is not a
   sandbox guarantee: system services, other systemd units and Windows services, tasks and WMI-created
   processes are not covered. A command whose exit code the VM recorded but whose run had not ended by the
   timeout returns that exit code with timed_out true once that cleanup is verified. If
@@ -129,7 +162,7 @@ Rules:
   connection_lost with effect_unknown false means the VM recorded its exit_code (it finished; output may
   be incomplete) and job_id is null. Commands are never retried for you; only
   recovery_action \"retry\" means it provably never ran. After a timeout the reply can take up to about 50
-  s longer while agentpc finishes and verifies its cleanup. A Linux foreground command is limited to
+  s longer while agentpc finishes and verifies its cleanup. A Linux or macOS foreground command is limited to
   92 KiB (94,208 UTF-8 bytes) of text, checked before anything is sent: upload_file a bigger script and
   run it.
 - Watching a job: get_job_status {name, id} answers at once with the log tail and a next_cursor.
@@ -156,7 +189,7 @@ Rules:
   immutable history: records age out, scan_truncated means a huge directory may have hidden jobs, and a
   queued, missing or unknown record is unresolved, not proof the command never started.
 - Waiting for a server: wait_for_service {name, guest_port, protocol?, timeout_seconds?, path?,
-  expected_status?, job_id?} polls only the VM's own 127.0.0.1 (IPv4): protocol tcp (default) is ready
+  expected_status?, job_id?} polls only the VM's own 127.0.0.1 (IPv4; on macOS also ::1): protocol tcp (default) is ready
   when a connection is accepted; protocol http is ready when GET path (default \"/\", a path not a
   URL, with no credentials in it: it is echoed back and visible in the VM's process list) answers
   expected_status (default 200), with redirects not followed and no response body, header or guest
@@ -169,17 +202,17 @@ Rules:
   does not prove which process serves the port, and there is no ownership check. Waiting never stops, restarts
   or signals the service or the job, and cancelling it only stops probing, but each probe makes
   short-lived connections (and one GET), so it can consume a one-shot listener.
-- Reach a server in the VM from the Mac with forward_port (works even for servers bound to the
-  guest's own 127.0.0.1); it returns a 127.0.0.1:<port> address and lasts until the VM stops.
+- Reach a server in the VM from this computer with forward_port (works even for servers bound to the
+  guest's own 127.0.0.1, or on macOS ::1); it returns a 127.0.0.1:<port> address and lasts until the VM stops.
   For a UDP server pass protocol: \"udp\"; it must listen on 0.0.0.0 (on Windows, also allow
   the port in its firewall: New-NetFirewallRule -Direction Inbound -Protocol UDP -LocalPort <port>
   -Action Allow). list_forwards /
-  delete_forward manage them. From inside the guest, 10.0.2.2 reaches this Mac.
+  delete_forward manage them. From inside the guest, 10.0.2.2 reaches this computer.
 - Don't start a Windows image build yourself -- if no Windows image exists, ask the user to
   build one (~12 min).
 - Output from run_command is trimmed to the first and last 10,000 characters per stream
   (output_truncated says so); write big output to a file in the VM and download_file it.
-- Don't put real credentials or secrets into a VM; VMs are reachable from anything on this Mac.
+- Don't put real credentials or secrets into a VM; VMs are reachable from anything on this computer.
 ";
 
 pub async fn serve() -> Result<()> {
@@ -452,6 +485,7 @@ enum OsArg {
     Windows,
     Ubuntu,
     Arch,
+    Macos,
 }
 
 impl From<OsArg> for Os {
@@ -460,38 +494,40 @@ impl From<OsArg> for Os {
             OsArg::Windows => Os::Windows,
             OsArg::Ubuntu => Os::Ubuntu,
             OsArg::Arch => Os::Arch,
+            OsArg::Macos => Os::Macos,
         }
     }
 }
 
 #[derive(Deserialize, JsonSchema)]
 struct CreateArgs {
-    /// ubuntu, windows or arch. Optional with from_checkpoint; if given there, it (and version)
+    /// ubuntu, windows, macos or arch. Optional with from_checkpoint; if given there, it (and version)
     /// must name the source VM's image.
     os: Option<OsArg>,
-    /// Default: ubuntu 24.04, windows 11, arch rolling. Ubuntu: any release, e.g. "22.04", "26.04";
-    /// "x86apps" (or "22.04-x86apps"; x86apps is for 22.04 and 24.04 only) is Ubuntu that also runs
+    /// Default: ubuntu 24.04, windows 11, macos this Mac's own release (15 on Linux), arch rolling. Ubuntu: any release, e.g. "22.04", "26.04";
+    /// "x86apps" (ARM64 computers only; or "22.04-x86apps"; x86apps is for 22.04 and 24.04 only) is Ubuntu that also runs
     /// x86_64 and i386 Linux programs; "24.04-YYYYMMDD" pins a published build (download-only).
     /// Windows: "11-25h2", "11-24h2" or "11-23h2". Omitted, Windows uses 25H2, or the newest
     /// installed Windows 11 image if 25H2 isn't built. Arch: the default, "rolling"; "x86apps"
     /// (Arch that also runs x86 Linux programs); or a pinned download, "rolling-YYYYMMDD" /
-    /// "rolling-x86apps-YYYYMMDD".
+    /// "rolling-x86apps-YYYYMMDD". macOS: a major release, e.g. "26"; omitted, it is this Mac's (15 on Linux),
+    /// or the newest installed macOS image if that isn't built.
     version: Option<String>,
     /// VM name: up to 64 letters, digits, ".", "-" or "_" (default "<os>-<n>"). With a name,
     /// retrying a create that timed out returns the same VM instead of making another.
     name: Option<String>,
-    /// Memory in GB (default 8 on Windows, 4 on Ubuntu and Arch). A non-default size boots cold
-    /// (~25 s Windows, ~15 s Ubuntu and Arch) instead of resuming the image's snapshot.
+    /// Memory in GB (default 8 on Windows and macOS, 4 on Ubuntu and Arch; macOS needs 4). A non-default size boots cold
+    /// (~25 s Windows, ~15 s Ubuntu and Arch, longer on macOS) instead of resuming the image's snapshot.
     #[schemars(range(min = 2, max = 64))]
     memory_gb: Option<u32>,
-    /// CPUs (default 4). A non-default count boots cold, like memory_gb.
+    /// CPUs (default 4; macOS needs 2). A non-default count boots cold, like memory_gb.
     #[schemars(range(min = 1, max = 16))]
     cpus: Option<u32>,
-    /// Cut the VM off from the internet and this Mac; run_command, files, the desktop tools
+    /// Cut the VM off from the internet and this computer; run_command, files, the desktop tools
     /// and forward_port (TCP only) still work. For testing offline behaviour or untrusted software.
     #[serde(default)]
     offline: bool,
-    /// Open the ready VM's desktop viewer in the Mac's default browser (not inside the guest).
+    /// Open the ready VM's desktop viewer in this computer's default browser (not inside the guest).
     /// Default false. Per-call only; a launch failure warns without failing VM creation.
     #[serde(default)]
     open_in_browser: bool,
@@ -528,7 +564,7 @@ fn create_plan(os: Option<OsArg>, version: Option<&str>, from: Option<&str>) -> 
         }),
         (None, Some(image)) => Ok(CreatePlan::Image(image)),
         (None, None) => {
-            bail!("os is required (ubuntu, windows or arch) unless from_checkpoint is given")
+            bail!("os is required (ubuntu, windows, macos or arch) unless from_checkpoint is given")
         }
     }
 }
@@ -576,7 +612,7 @@ fn default_timeout() -> u64 {
 #[derive(Deserialize, JsonSchema)]
 struct UploadArgs {
     name: String,
-    /// File or directory on this Mac (absolute, or relative to the server's working directory).
+    /// File or directory on this computer (absolute, or relative to the server's working directory).
     host_path: String,
     /// Destination in the VM; relative paths are under the agent user's home (e.g. "Downloads/");
     /// on Arch, /tmp is cleared at every boot.
@@ -588,7 +624,7 @@ struct DownloadArgs {
     name: String,
     /// File or directory in the VM; relative paths are under the agent user's home.
     guest_path: String,
-    /// Destination on this Mac (absolute, or relative to the server's working directory).
+    /// Destination on this computer (absolute, or relative to the server's working directory).
     host_path: String,
 }
 
@@ -614,7 +650,7 @@ struct ForwardArgs {
     name: String,
     /// Port a server listens on inside the VM.
     guest_port: u16,
-    /// Port on 127.0.0.1 of this Mac; a free one is picked if omitted.
+    /// Port on 127.0.0.1 of this computer; a free one is picked if omitted.
     host_port: Option<u16>,
     /// "tcp" (default) or "udp". A UDP forward reaches a server listening on the guest's
     /// 0.0.0.0 (its 10.0.2.15 address), not on its 127.0.0.1; not available on offline VMs.
@@ -637,7 +673,7 @@ struct DesktopArgs {
 #[derive(Deserialize, JsonSchema)]
 struct ScreenshotArgs {
     name: String,
-    /// Also write the PNG to this new file on this Mac (absolute, or relative to the server's
+    /// Also write the PNG to this new file on this computer (absolute, or relative to the server's
     /// working directory); an existing file is not overwritten.
     save_to: Option<String>,
 }
@@ -977,7 +1013,8 @@ impl Gateway {
         description = "Save the instance's disk and memory under a label (replacing an older one of that\n\
                           name). A running VM's guest first writes its pending data to disk (at most about\n\
                           10 s; if that fails the reply says \"not flushed\" and the checkpoint is still saved),\n\
-                          then pauses for a few seconds and carries on. Use before a risky step; restore_vm\n\
+                          then pauses for a few seconds (longer on Linux with ext4, which copies the whole disk)\n\
+                          and carries on. Use before a risky step; restore_vm\n\
                           returns to it in seconds, and create_vm(from_checkpoint) starts new VMs from it.",
         annotations(
             read_only_hint = false,
@@ -1041,7 +1078,7 @@ impl Gateway {
                 let png = qemu::screenshot(&inst, &inst.dir.join("screen.png"))?;
                 if let Some(dst) = save_to {
                     // A new file only (create_new also refuses a symlink there): this tool is
-                    // read-only, and save_to must not be a way to overwrite files on this Mac.
+                    // read-only, and save_to must not be a way to overwrite files on this computer.
                     use std::io::Write;
                     std::fs::OpenOptions::new()
                         .write(true)
@@ -1081,11 +1118,11 @@ impl Gateway {
 
     #[tool(
         title = "Run command",
-        description = "Run a shell command in the instance over SSH: PowerShell on windows, bash on ubuntu and arch.\n\
+        description = "Run a shell command in the instance over SSH: PowerShell on windows, bash on macos, ubuntu and arch.\n\
                           Returns the exit code, stdout and stderr; each stream is trimmed to its first and\n\
                           last 10,000 characters (write big output to a file and download_file it).\n\
                           At `timeout` seconds (default 120) agentpc attempts to stop a foreground run, with what\n\
-                          it started in the VM (best effort on Windows, where a process whose launcher has\n\
+                          it started in the VM (best effort on Windows and macOS, where a process whose launcher has\n\
                           already exited can be missed), and returns its partial output; if the stop can't be\n\
                           confirmed (or the connection fails before its end is known), the reply says so and gives a job_id for\n\
                           get_job_status / stop_job. A foreground run whose request is cancelled\n\
@@ -1094,7 +1131,7 @@ impl Gateway {
                           verified (a command that had already exited keeps state exited and its code); the cancelling\n\
                           client usually never receives that reply, so find the run again with list_jobs and read it with\n\
                           get_job_status (stopped, stop_reason request_cancelled). A background start is detached and is\n\
-                          not stopped by cancellation: end it with stop_job. Commands are never retried. A Linux foreground command is\n\
+                          not stopped by cancellation: end it with stop_job. Commands are never retried. A Linux or macOS foreground command is\n\
                           limited to 92 KiB (94,208 UTF-8 bytes) of text, checked before sending (upload_file a bigger script and run it). For servers\n\
                           or anything slow,\n\
                           pass background: true -- it keeps running after the call, returns a job id, and you\n\
@@ -1144,7 +1181,8 @@ impl Gateway {
 
     #[tool(
         title = "Upload file",
-        description = "Copy a file or directory from this Mac into a VM (scp).",
+        description = "Copy a file or directory from this computer into a VM. Symbolic links in a directory are kept\n\
+                          for macOS VMs (so an app keeps its signature) and followed for the others.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -1164,7 +1202,9 @@ impl Gateway {
 
     #[tool(
         title = "Download file",
-        description = "Copy a file or directory from a VM to this Mac (scp).",
+        description = "Copy a file or directory from a VM to this computer. Symbolic links in a directory are kept\n\
+                          for macOS VMs (so an app keeps its signature), except that those leading out of the directory are left out and\n\
+                          named; for the others they are followed.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -1184,9 +1224,9 @@ impl Gateway {
 
     #[tool(
         title = "Forward port",
-        description = "Make a server running inside a VM reachable from this Mac: forwards a port on\n\
+        description = "Make a server running inside a VM reachable from this computer: forwards a port on\n\
                           127.0.0.1 to the guest port until the VM stops. Returns the host address. TCP (default)\n\
-                          reaches servers on the guest's own 127.0.0.1. protocol \"udp\" (game, DNS, QUIC, relay\n\
+                          reaches servers on the guest's own 127.0.0.1 (on macOS also ::1). protocol \"udp\" (game, DNS, QUIC, relay\n\
                           servers) needs the guest server listening on 0.0.0.0 (a Windows guest also needs an\n\
                           inbound firewall rule for the port) and doesn't work on offline VMs.\n\
                           Other VMs reach a forward at 10.0.2.2:<host_port>.",
@@ -1370,7 +1410,8 @@ impl Gateway {
         name = "wait_for_service",
         title = "Wait for service",
         description = "Wait until a TCP port or an HTTP path in a VM answers, looking only at that VM's own\n\
-                          127.0.0.1 (IPv4 loopback only: a service listening just on ::1 shows as refused; never\n\
+                          127.0.0.1 (IPv4 loopback only: a service listening just on ::1 shows as refused, except on\n\
+                          macOS, where ::1 is tried too; never\n\
                           another host, URL or proxy). protocol tcp (default): ready when a\n\
                           connection to guest_port is accepted. protocol http: ready when GET path (default \"/\",\n\
                           a path starting with /, not a URL) answers with expected_status (default 200); redirects\n\
@@ -1419,7 +1460,7 @@ impl Gateway {
                           run's job_id: the job and every\n\
                           process it started (on Linux, its systemd scope when the guest has a user manager, which\n\
                           processes that detached stay in, else the processes marked with the job and their\n\
-                          descendants; on Windows, its process tree).\n\
+                          descendants, as on macOS, best effort; on Windows, its process tree).\n\
                           get_job_status then reports it as stopped. For a job that already exited, it\n\
                           stops only what the job left running (a server it started) and keeps its exit code.",
         annotations(
@@ -1494,7 +1535,7 @@ impl Gateway {
     #[tool(
         title = "Read VM log",
         description = "Read the tail of a VM's log: the hypervisor's `qemu` log (boot/device errors) or the\n\
-                          guest's `serial` console. Useful when a VM won't boot or the desktop is unreachable.",
+                          guest's `serial` console (macOS VMs only have `qemu`). Useful when a VM won't boot or the desktop is unreachable.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn read_vm_log(&self, Parameters(a): Parameters<LogArgs>) -> CallToolResult {
@@ -1517,7 +1558,7 @@ impl ServerHandler for Gateway {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("agentpc", env!("CARGO_PKG_VERSION")))
-            .with_instructions(INSTRUCTIONS)
+            .with_instructions(instructions(Arch::HOST))
     }
 }
 
@@ -1895,8 +1936,13 @@ async fn connect(name: &str) -> Result<RunningService<RoleClient, ()>> {
                 });
                 Ok(().serve(TokioChildProcess::new(cmd)?).await?)
             }
-            Os::Ubuntu | Os::Arch => {
-                let remote = format!("{} ~/.local/bin/cua-driver mcp", ops::LINUX_SESSION_ENV);
+            Os::Ubuntu | Os::Arch | Os::Macos => {
+                // On macOS this proxies to the daemon in the desktop, which has the grants.
+                let remote = if inst.os == Os::Macos {
+                    format!("{} mcp", ops::MACOS_CUA_DRIVER)
+                } else {
+                    format!("{} ~/.local/bin/cua-driver mcp", ops::LINUX_SESSION_ENV)
+                };
                 let cmd = tokio::process::Command::new("ssh").configure(|c| {
                     c.args(ops::ssh_args(&inst, &remote));
                 });
@@ -1957,10 +2003,11 @@ async fn exec(name: &str, command: &str, timeout: u64, desktop_env: bool) -> Res
     }
     // A foreground bash command needs the logged-in desktop session's env to reach the display
     // (xdotool, GUI apps); the background path sets it itself, so it opts out.
-    let command = match (inst.os.is_linux(), desktop_env) {
-        (true, true) => format!("export {}; {command}", ops::LINUX_SESSION_ENV),
-        (true, false) => command.to_string(),
-        (false, _) => ops::windows_command(command),
+    let command = match (inst.os, desktop_env) {
+        (Os::Windows, _) => ops::windows_command(command),
+        (Os::Ubuntu | Os::Arch, true) => format!("export {}; {command}", ops::LINUX_SESSION_ENV),
+        (Os::Macos, true) => format!("export {}; {command}", ops::MACOS_SESSION_ENV),
+        (Os::Ubuntu | Os::Arch | Os::Macos, false) => command.to_string(),
     };
     let raw = ssh_raw(&inst, &command, timeout).await?;
     let text = raw.text(timeout);
@@ -2047,7 +2094,7 @@ async fn run_tracked(
         Err(e) => return Reply::not_started(format!("{e:#}"), None),
     };
     // Too big to send: refused before any id is issued or anything reaches the VM.
-    if matches!(inst.os, Os::Ubuntu | Os::Arch)
+    if matches!(inst.os, Os::Ubuntu | Os::Arch | Os::Macos)
         && let Some(refused) = execution::linux_foreground_too_large(command)
     {
         return refused;
@@ -2061,6 +2108,7 @@ async fn run_tracked(
     let id = job_id();
     let remote = match inst.os {
         Os::Ubuntu | Os::Arch => execution::linux_foreground(id, command, ops::LINUX_SESSION_ENV),
+        Os::Macos => execution::macos_foreground(id, command, ops::MACOS_SESSION_ENV),
         Os::Windows => execution::windows_foreground(id, command),
     };
     // The VM this run starts in: a stop or check for it never reaches a reset or restored
@@ -2132,7 +2180,7 @@ async fn cancel_execution(
     }
     let script = cancel_script(inst.os, id, cause);
     let remote = match inst.os {
-        Os::Ubuntu | Os::Arch => script,
+        Os::Ubuntu | Os::Arch | Os::Macos => script,
         Os::Windows => ops::windows_command(&script),
     };
     let raw = match ssh_raw(inst, &remote, deadline.as_secs()).await {
@@ -2157,6 +2205,7 @@ async fn probe_execution(inst: &Instance, id: u64, generation: &str, deadline: D
     }
     let remote = match inst.os {
         Os::Ubuntu | Os::Arch => execution::linux_probe(id),
+        Os::Macos => execution::macos_probe(id),
         Os::Windows => ops::windows_command(&execution::windows_probe(id)),
     };
     match ssh_raw(inst, &remote, deadline.as_secs()).await {
@@ -2201,19 +2250,21 @@ async fn exec_background(name: &str, command: &str, id: u64) -> Reply {
             "Set-Content -Encoding ascii \"$env:USERPROFILE\\agentpc-bg\\{id}.pid\" \"$PID $([Diagnostics.Process]::GetCurrentProcess().StartTime.ToFileTimeUtc())\"\n\
              {command}\n$__agentpc_ok = $?\nif (-not $__agentpc_ok) {{ if ($LASTEXITCODE) {{ exit $LASTEXITCODE }}; exit 1 }}"
         ),
-        Os::Ubuntu | Os::Arch => command.to_string(),
+        Os::Ubuntu | Os::Arch | Os::Macos => command.to_string(),
     };
     let b64 = base64::engine::general_purpose::STANDARD.encode(script);
     let script = match inst.os {
         // See `execution::linux_background`.
         Os::Ubuntu | Os::Arch => execution::linux_background(id, &b64, ops::LINUX_SESSION_ENV),
+        Os::Macos => execution::macos_background(id, &b64, ops::MACOS_SESSION_ENV),
         Os::Windows => ops::windows_command(&format!(
             r#"$d = "$env:USERPROFILE\agentpc-bg"; New-Item -ItemType Directory -Force $d | Out-Null
 $ps = "$d\{id}.ps1"; $log = "$d\{id}.log"; $exit = "$d\{id}.exit"; $task = 'agentpc-bg-{id}'
 # A BOM, or Windows PowerShell 5.1 reads the script as ANSI.
 [IO.File]::WriteAllText($ps, [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{b64}')), (New-Object Text.UTF8Encoding $true))
 $inner = "& '$ps' *>&1 | Out-File -Encoding utf8 '$log'; `$c = `$LASTEXITCODE; if (`$null -eq `$c) {{ `$c = 0 }}; Set-Content -Encoding utf8 '$exit' `$c"
-$a = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -ExecutionPolicy Bypass -Command `"$inner`""
+# Headless, or the job's console is a window on the desktop for as long as it runs.
+$a = New-ScheduledTaskAction -Execute 'conhost.exe' -Argument "--headless powershell.exe -NoProfile -ExecutionPolicy Bypass -Command `"$inner`""
 $p = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Highest
 $s = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
 Register-ScheduledTask -TaskName $task -Action $a -Principal $p -Settings $s -Force | Out-Null
@@ -2240,7 +2291,7 @@ $log"#
         lines.last().copied().unwrap_or("?")
     );
     let (text, log) = match (inst.os, lines.as_slice()) {
-        (Os::Ubuntu | Os::Arch, [pid, log]) => (
+        (Os::Ubuntu | Os::Arch | Os::Macos, [pid, log]) => (
             format!("started in the background (id {id}, pid {pid}). {hints}"),
             Some(log.to_string()),
         ),
@@ -2269,7 +2320,7 @@ async fn wait_for_service(
     a: WaitServiceArgs,
     cancelled: impl std::future::Future<Output = ()>,
 ) -> CallToolResult {
-    let req = match readiness::Request::new(
+    let mut req = match readiness::Request::new(
         &a.name,
         a.guest_port,
         a.protocol.as_deref(),
@@ -2296,6 +2347,9 @@ async fn wait_for_service(
                 format!("VM {} is not running; start_vm first", a.name),
             )
             .into_result();
+    }
+    if inst.os == Os::Macos {
+        req.host = "localhost";
     }
     let generation = jobs::vm_generation(&inst.dir, inst.slot);
     let (inst, name, generation) = (&inst, &req.name, &generation);
@@ -2328,6 +2382,7 @@ async fn guest_probe(
     use readiness::ProbeFailure;
     let script = match inst.os {
         Os::Ubuntu | Os::Arch => readiness::linux_probe_script(q, budget),
+        Os::Macos => readiness::macos_probe_script(q, budget),
         Os::Windows => ops::windows_command(&readiness::windows_probe_script(q, budget)),
     };
     let secs = (budget + readiness::Pacing::DEFAULT.transport)
@@ -2465,6 +2520,7 @@ async fn guest_list(
 ) -> Result<jobs::GuestList, jobs::Failure> {
     let script = match inst.os {
         Os::Ubuntu | Os::Arch => jobs::linux_list_script(&query),
+        Os::Macos => jobs::macos_list_script(&query),
         Os::Windows => ops::windows_command(&jobs::windows_list_script(&query)),
     };
     let secs = timeout.as_secs_f64().ceil().max(1.0) as u64;
@@ -2514,6 +2570,7 @@ async fn guest_status(
 ) -> Result<jobs::GuestReport, jobs::Failure> {
     let script = match inst.os {
         Os::Ubuntu | Os::Arch => jobs::linux_script(id, &query),
+        Os::Macos => jobs::macos_script(id, &query),
         Os::Windows => ops::windows_command(&jobs::windows_script(id, &query)),
     };
     let secs = timeout.as_secs_f64().ceil().max(1.0) as u64;
@@ -2576,6 +2633,7 @@ async fn stop_job(name: &str, id: u64) -> Result<String> {
 fn stop_job_script(os: Os, id: u64, cancel: bool) -> String {
     match os {
         Os::Ubuntu | Os::Arch => execution::linux_stop_script(id, cancel),
+        Os::Macos => execution::macos_stop_script(id, cancel),
         Os::Windows => execution::windows_stop_script(id, cancel),
     }
 }
@@ -2584,6 +2642,7 @@ fn stop_job_script(os: Os, id: u64, cancel: bool) -> String {
 fn cancel_script(os: Os, id: u64, cause: execution::StopCause) -> String {
     match os {
         Os::Ubuntu | Os::Arch => execution::linux_stop_for(id, Some(cause)),
+        Os::Macos => execution::macos_stop_for(id, Some(cause)),
         Os::Windows => execution::windows_stop_for(id, Some(cause)),
     }
 }
@@ -2805,6 +2864,18 @@ fn reply(r: Result<Vec<ContentBlock>>) -> CallToolResult {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn instructions_describe_guests_of_this_computers_processor() {
+        use crate::host::Arch;
+        assert_eq!(super::instructions(Arch::Arm64), super::INSTRUCTIONS);
+        let x86 = super::instructions(Arch::X86_64);
+        assert!(x86.contains("Guests are x86_64"));
+        for arm in ["All guests are ARM64", "FEX", "Prism"] {
+            assert!(!x86.contains(arm), "{arm}");
+        }
+        assert!(x86.contains("An Arch Linux guest"), "cut too much");
+    }
+
     #[test]
     fn create_plans_come_from_os_version_or_a_checkpoint() {
         use super::{CreatePlan, OsArg, create_plan};

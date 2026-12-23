@@ -1443,15 +1443,16 @@ pub fn background_failed(id: u64, text: String, uncertain: bool, name: &str) -> 
 // ---------------------------------------------------------------------------------------------
 // Guest-side wrappers
 
-/// The most command text a Linux foreground run takes, in UTF-8 bytes: 92 KiB. The command
+/// The most command text a Linux (or macOS) foreground run takes, in UTF-8 bytes: 92 KiB. The command
 /// goes base64-encoded (4/3 its size) into the wrapper, which is one SSH command line, and then
 /// whole into an environment string and the payload shell's `-c` argument. Linux caps each
 /// argument or environment string at 128 KiB (MAX_ARG_STRLEN); 92 KiB leaves room for the
 /// base64 growth and the wrapper around it. Background jobs have their own, separate limit
-/// (their command is base64 in the launch's command line only).
+/// (their command is base64 in the launch's command line only). macOS has no such cap per
+/// string, only 1 MiB for all of them; one limit for both keeps the rule simple.
 pub const LINUX_FOREGROUND_MAX_BYTES: usize = 92 * 1024;
 
-/// A Linux foreground command over `LINUX_FOREGROUND_MAX_BYTES`, refused before anything is
+/// A Linux or macOS foreground command over `LINUX_FOREGROUND_MAX_BYTES`, refused before anything is
 /// sent or recorded: `not_started` without an execution id, and no recovery action, since the
 /// same command would fail the same way.
 pub fn linux_foreground_too_large(command: &str) -> Option<Reply> {
@@ -1459,10 +1460,10 @@ pub fn linux_foreground_too_large(command: &str) -> Option<Reply> {
     (n > LINUX_FOREGROUND_MAX_BYTES).then(|| {
         Reply::not_started(
             format!(
-                "the command is {n} bytes of text; a Linux foreground run_command takes at most \
+                "the command is {n} bytes of text; a Linux or macOS foreground run_command takes at most \
                  {LINUX_FOREGROUND_MAX_BYTES} bytes (92 KiB, counted as UTF-8), so nothing was \
                  sent to the VM. Save the script to a file, upload_file it to the VM and run that \
-                 file (for example `bash /home/agent/script.sh`)."
+                 file (for example `bash ~/script.sh`)."
             ),
             None,
         )
@@ -1551,6 +1552,62 @@ pub fn linux_background(id: u64, b64: &str, session_env: &str) -> String {
 /// a log) are kept.
 pub(crate) const LINUX_GC: &str = r#"find $d -maxdepth 1 \( -name '*.fg' -o -name '*.cancel' \) -mmin +1440 | while read -r f; do j=${f%.*}; [ -f $j.log ] && continue; if [ ! -f $j.fg ] || [ -f $j.exit ] || [ -f $j.stopped ] || [ ! -f $j.pid ]; then rm -f $j.sh $j.fg $j.pid $j.proof $j.exit $j.stopped $j.cancel; fi; done"#;
 
+/// The bash a macOS foreground command runs as: `linux_foreground`'s records and order, without
+/// /proc or systemd. Job control (`set -m`) gives the wrapper a process group of its own, which
+/// `macos_stop_for` finds what it started by. Runs under macOS's bash 3.2. With job control on, bash
+/// also reports a background job's end on stderr, so the clean-up is a subshell's job instead.
+///
+/// The marker's value is quoted wherever these scripts set it: the shells running them have
+/// the script itself on their command line, where `ps -E` would show it like the variable.
+pub fn macos_foreground(id: u64, command: &str, session_env: &str) -> String {
+    let b64 = base64::engine::general_purpose::STANDARD.encode(command);
+    // No single quotes, as in linux_foreground.
+    let inner = format!(
+        r#"d=$1; cmd=$AGENTPC_CMD; unset AGENTPC_CMD
+b=$({MACOS_BOOT}); set -- $(TZ=UTC0 LC_ALL=C ps -o lstart= -p $$)
+[ -n "$b" ] && [ $# -eq 5 ] && echo $$ > $d/{id}.pid && echo "$b $1_$2_$3_$4_$5" > $d/{id}.proof || exit {WRAPPER_SETUP_FAILED}
+[ -e $d/{id}.cancel ] && exit {WRAPPER_CANCELLED}
+printf "\036agentpc-started:{id}\n" >&2
+bash -c "$cmd"; c=$?
+echo $c > $d/{id}.exit
+exit $c"#
+    );
+    format!(
+        r#"export {session_env}
+d=~/agentpc-bg; i='{inner}'
+cmd=$(echo {b64} | base64 -d && echo .) && cmd=${{cmd%.}} && {{ [ -d $d ] || mkdir -p $d; }} && : > $d/{id}.fg || exit {WRAPPER_SETUP_FAILED}
+if [ $((RANDOM % 32)) = 0 ]; then ( exec >/dev/null 2>&1 </dev/null; {LINUX_GC} & ) fi
+set -m
+AGENTPC_JOB="{id}" AGENTPC_CMD="$cmd" bash -c "$i" agentpc-job-{id} $d; c=$?
+exit $c"#
+    )
+}
+
+/// The bash a macOS background job is launched with: `linux_background` without systemd,
+/// setsid or /proc. The job has its own process group; nothing sends it a hangup.
+pub fn macos_background(id: u64, b64: &str, session_env: &str) -> String {
+    format!(
+        "d=~/agentpc-bg; mkdir -p $d && echo {b64} | base64 -d > $d/{id}.sh || exit 1\n\
+         {st}\n\
+         export {session_env}\n\
+         set -m\n\
+         AGENTPC_JOB=\"{id}\" bash -c 'trap \"\" HUP; bash \"$0\"; echo $? > \"$1\"' \
+         $d/{id}.sh $d/{id}.exit > $d/{id}.log 2>&1 < /dev/null &\n\
+         j=$!; echo $j > $d/{id}.pid\n\
+         echo \"$({MACOS_BOOT}) $(st $j)\" > $d/{id}.proof\n\
+         echo $j; echo $d/{id}.log",
+        st = MACOS_ST,
+    )
+}
+
+/// What tells one boot of a Mac from another. (`kern.boottime` moves when the clock is set.)
+pub(crate) const MACOS_BOOT: &str = "sysctl -n kern.bootsessionuuid 2>/dev/null";
+
+/// Shell function `st <pid>`: a process's start time, in UTC so that a new time zone doesn't
+/// change it, as one word. To the second, which with the pid and boot is proof enough: pids
+/// don't come round again that fast.
+const MACOS_ST: &str = r#"st() { ( set -- $(TZ=UTC0 LC_ALL=C ps -o lstart= -p "$1" 2>/dev/null); [ $# -eq 5 ] && echo "$1_$2_$3_$4_$5" ); }"#;
+
 /// The PowerShell a Windows foreground command runs as, in the SSH session's PowerShell.
 /// Like `ops::windows_command` (base64 UTF-8, dot-sourced, `-Command` exit semantics), plus:
 /// first `<id>.fg`, and `<id>.pid` with this PowerShell's pid and creation time (100 ns),
@@ -1620,14 +1677,22 @@ const WINDOWS_GC: &str = r#"$__agentpc_old = (Get-Date).AddDays(-1); Get-ChildIt
 /// The check after a failed connection (bash): writes `<id>.cancel` first, so an execution
 /// that hasn't recorded itself yet never starts, then reports one `AGENTPC_PROBE` line.
 pub fn linux_probe(id: u64) -> String {
+    probe_with(id, &linux_own(id))
+}
+
+/// macOS's counterpart of linux_probe.
+pub fn macos_probe(id: u64) -> String {
+    probe_with(id, &macos_own_by(&id.to_string()))
+}
+
+fn probe_with(id: u64, own: &str) -> String {
     format!(
         r#"d=~/agentpc-bg
 mkdir -p $d && : > $d/{id}.cancel || {{ echo 'AGENTPC_PROBE error'; exit 0; }}
 if [ -f $d/{id}.exit ]; then echo "AGENTPC_PROBE exited $(cat $d/{id}.exit)"; exit 0; fi
 p=$(cat $d/{id}.pid 2>/dev/null); case $p in ''|*[!0-9]*) echo 'AGENTPC_PROBE not_started'; exit 0 ;; esac
 {own}
-if own; then echo 'AGENTPC_PROBE running'; else echo 'AGENTPC_PROBE gone'; fi"#,
-        own = linux_own(id),
+if own; then echo 'AGENTPC_PROBE running'; else echo 'AGENTPC_PROBE gone'; fi"#
     )
 }
 
@@ -1664,6 +1729,18 @@ own() {{
     read -r b s < $d/{id}.proof
     [ -n "$s" ] && [ "$b" = "$(cat /proc/sys/kernel/random/boot_id)" ] && [ "$(st "$p")" = "$s" ]
   else grep -qs {id}.sh /proc/$p/cmdline; fi
+}}"#
+    )
+}
+
+/// macOS's counterpart of `linux_own_by`. Every job there has a proof.
+pub fn macos_own_by(id: &str) -> String {
+    format!(
+        r#"{MACOS_ST}
+own() {{
+  [ -n "$p" ] && [ -f $d/{id}.proof ] || return 1
+  read -r b s < $d/{id}.proof
+  [ -n "$s" ] && [ "$b" = "$({MACOS_BOOT})" ] && [ "$(st "$p")" = "$s" ]
 }}"#
     )
 }
@@ -1713,6 +1790,53 @@ pub fn linux_stop_script(id: u64, cancel: bool) -> String {
 /// `linux_stop_script` for stop_job (`None`) or the cancellation of a foreground execution
 /// for `cause`, whose word (`timeout`, `request_cancelled`) its `<id>.stopped` records.
 pub fn linux_stop_for(id: u64, cause: Option<StopCause>) -> String {
+    stop_with(
+        id,
+        cause,
+        &linux_own(id),
+        &format!(
+            "cg=$(find /sys/fs/cgroup/user.slice -maxdepth 6 -type d -name agentpc-job-{id}.scope 2>/dev/null | head -n 1)"
+        ),
+        "pgrep -s",
+        &format!(
+            "$S grep -lsxz 'AGENTPC_JOB={id}' /proc/[0-9]*/environ 2>/dev/null | sed 's|^/proc/||; s|/environ$||'"
+        ),
+    )
+}
+
+/// `linux_stop_script` for macOS.
+pub fn macos_stop_script(id: u64, cancel: bool) -> String {
+    macos_stop_for(id, cancel.then_some(StopCause::Timeout))
+}
+
+/// `linux_stop_for` for macOS: the wrapper's process group stands in for its session, `ps -E`
+/// (which shows environments after the command) for /proc, and there is no cgroup.
+pub fn macos_stop_for(id: u64, cause: Option<StopCause>) -> String {
+    stop_with(
+        id,
+        cause,
+        &macos_own_by(&id.to_string()),
+        "cg=",
+        "pgrep -g",
+        // The marker comes in two parts, so that this awk (and this script) doesn't match: macOS 15's
+        // awk cuts its own arguments at the first `=`, and ps then shows `m=X` as `m X`.
+        &format!(
+            r#"$S ps -axEww -o pid=,command= 2>/dev/null | LC_ALL=C awk -v k=AGENTPC_JOB -v i={id} 'index($0 " ", " " k "=" i " ") {{ print $1 }}'"#
+        ),
+    )
+}
+
+/// The stop script, given its guest's ways to name processes: `own` (shell functions `st` and
+/// `own`), the job's cgroup, the command that lists its wrapper's session or group, and the
+/// one that lists the processes carrying its marker.
+fn stop_with(
+    id: u64,
+    cause: Option<StopCause>,
+    own: &str,
+    cgroup: &str,
+    session: &str,
+    marked: &str,
+) -> String {
     let cancel = cause.is_some();
     let why = stopped_word(cause);
     // The job's processes: everything in its systemd scope (agentpc-job-<id>.scope, a
@@ -1733,12 +1857,12 @@ pub fn linux_stop_for(id: u64, cause: Option<StopCause>) -> String {
 S=; sudo -n true 2>/dev/null && S='sudo -n'
 p=$(cat $d/{id}.pid 2>/dev/null); case $p in ''|*[!0-9]*) p= ;; esac
 {own}
-cg=$(find /sys/fs/cgroup/user.slice -maxdepth 6 -type d -name agentpc-job-{id}.scope 2>/dev/null | head -n 1)
+{cgroup}
 members() {{
   {{
     [ -n "$cg" ] && find "$cg" -name cgroup.procs -exec cat {{}} + 2>/dev/null
-    if own; then echo "$p"; pgrep -s "$p"; fi
-    marked=$($S grep -lsxz 'AGENTPC_JOB={id}' /proc/[0-9]*/environ 2>/dev/null | sed 's|^/proc/||; s|/environ$||')
+    if own; then echo "$p"; {session} "$p"; fi
+    marked=$({marked})
     if [ -n "$marked" ]; then
       ps -eo pid=,ppid= | awk -v seed="$(echo $marked)" '
         BEGIN {{ n = split(seed, a, " "); for (i = 1; i <= n; i++) s[a[i]] = 1 }}
@@ -1748,26 +1872,37 @@ members() {{
     fi
   }} | grep -vx -e '' -e "$$" | sort -un
 }}
-first=$(for q in $(members); do echo "$q:$(st $q)"; done)
+# (One that has ended since has no start time, and would never be seen to end. If that is all
+# of them, each may have started the next, so only three empty scans in a row mean none.)
+first=; none=0; r=0
+while [ $none -lt 3 ] && [ $r -lt 12 ]; do
+  r=$((r + 1)); m=$(members)
+  [ -n "$m" ] || {{ none=$((none + 1)); continue; }}
+  none=0; first=$(for q in $m; do s=$(st $q); [ -n "$s" ] && echo "$q:$s"; done)
+  [ -z "$first" ] || break
+done
 # The first scan's processes stay targets while they live (pid and start time unchanged),
 # even once the wrapper is gone: one that ignores TERM still gets KILL.
 targets() {{
   {{ members; for e in $first; do q=${{e%%:*}}; [ "$(st $q)" = "${{e#*:}}" ] && echo "$q"; done; }} | sort -un
 }}
+gone() {{ for g in 1 2 3; do [ -z "$(targets)" ] || return 1; done; }}
 n=$(echo "$first" | grep -c .)
 if [ "$n" -eq 0 ]; then
+  if [ $none -lt 3 ]; then echo "job {id}: some of its processes would not stop"; exit 1; fi
   if [ -f $d/{id}.exit ]; then echo "job {id} already exited with code $(cat $d/{id}.exit)"; {exited}else echo "job {id} is not running"; fi
   exit 0
 fi
 $S kill -TERM $(targets) 2>/dev/null
-i=0; while [ -n "$(targets)" ] && [ $i -lt 25 ]; do sleep 0.2; i=$((i + 1)); done
+# About 5 s by the clock, not by rounds: on a slow or loaded VM a single scan takes seconds.
+t=$SECONDS; while ! gone && [ $((SECONDS - t)) -le 5 ]; do sleep 0.2; done
 for r in 1 2 3; do
-  left=$(targets); [ -z "$left" ] && break
-  $S kill -KILL $left 2>/dev/null
+  gone && break
+  $S kill -KILL $(targets) 2>/dev/null
   [ -n "$cg" ] && [ -e "$cg/cgroup.kill" ] && $S sh -c 'echo 1 > "$1"' sh "$cg/cgroup.kill" 2>/dev/null
   sleep 0.3
 done
-if [ -n "$(targets)" ]; then echo "job {id}: some of its processes would not stop"; exit 1; fi
+if ! gone; then echo "job {id}: some of its processes would not stop"; exit 1; fi
 if [ -f $d/{id}.exit ]; then echo "job {id} had exited with code $(cat $d/{id}.exit); stopped $n process(es) it left running"; {exited}
 else echo {why} > $d/{id}.stopped; echo "stopped job {id} ($n process(es))"; fi"#,
         prefix = if cancel {
@@ -1778,7 +1913,6 @@ else echo {why} > $d/{id}.stopped; echo "stopped job {id} ($n process(es))"; fi"
         } else {
             String::new()
         },
-        own = linux_own(id),
         // In cancel mode, the payload's recorded code for the reply (see Cancel::from_stop).
         exited = if cancel {
             format!("echo \"AGENTPC_EXITED $(cat $d/{id}.exit)\"; ")

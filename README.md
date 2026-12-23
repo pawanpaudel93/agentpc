@@ -3,17 +3,17 @@
 # agentpc
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-![Platform: macOS on Apple Silicon](https://img.shields.io/badge/platform-macOS%20%7C%20Apple%20Silicon-lightgrey)
+![Platform: macOS on Apple Silicon, Linux](https://img.shields.io/badge/platform-Apple%20Silicon%20%7C%20Linux-lightgrey)
 ![MCP server](https://img.shields.io/badge/MCP-server-8A2BE2)
 
-**Instant, resettable Windows, Ubuntu and Arch Linux ARM desktops for AI agents, on your Mac.**
+**Instant, resettable Windows, Ubuntu and Arch Linux desktops for AI agents on your Mac or Linux computer, and macOS ones on a Mac.**
 
 Website: <https://agentpc.pawanpaudel.com.np>
 
 agentpc gives AI agents (Claude Code, Claude Desktop, Codex, Cursor, Gemini CLI, VS Code, or
 any MCP client) real desktop computers to work in: create a VM in seconds, let the agent click,
 type, take screenshots and run commands, then reset it to a clean state. It is a single Rust
-binary that runs VMs with QEMU on Apple's hypervisor and serves them to agents over MCP.
+binary that runs VMs with QEMU on Apple's hypervisor or Linux's KVM (on a Mac, macOS guests in Apple's Virtualization framework) and serves them to agents over MCP.
 
 ## Contents
 
@@ -35,10 +35,10 @@ binary that runs VMs with QEMU on Apple's hypervisor and serves them to agents o
 ## Features
 
 - **Instant VMs.** New VMs resume from a saved snapshot of a running desktop: ready in
-  ~1 s (Ubuntu, Arch) or ~4 s (Windows). `reset` returns a VM to a clean state just as fast.
+  ~1 s (Ubuntu, Arch), 1–3 s (macOS) or ~4 s (Windows). `reset` returns a VM to a clean state just as fast.
 - **Checkpoints.** Save a running VM (disk and memory) before a risky step and return to that
   exact state in seconds.
-- **Real desktops.** Windows 11 (ARM), Ubuntu 24.04 or another release (XFCE), and Arch Linux
+- **Real desktops.** Windows 11 (ARM), macOS, Ubuntu 24.04 or another release (XFCE), and Arch Linux
   ARM (XFCE), each with a desktop-control server agents can drive:
   [cua-driver](https://github.com/trycua/cua) on all of them.
 - **One MCP server for everything.** Agents create, drive, screenshot and delete VMs
@@ -47,7 +47,7 @@ binary that runs VMs with QEMU on Apple's hypervisor and serves them to agents o
   from the hypervisor in ~40 ms, even while a guest is booting or hung.
 - **Files and ports.** Copy files and folders between your Mac and a VM, and reach servers
   running inside a VM from your Mac.
-- **Agent-ready guests.** 1280x800 desktops with a browser (Edge on Windows, Chrome on Ubuntu, Chromium on Arch)
+- **Agent-ready guests.** 1280x800 desktops with a browser (Edge on Windows, Chrome on macOS and Ubuntu, Chromium on Arch)
   and the pop-ups, update restarts and background jobs that interrupt unattended work turned off.
 - **Watch along.** Every VM has a browser viewer, so you can see what the agent is doing. Use
   `agentpc create ubuntu --open` or MCP `open_in_browser: true` to open it in the Mac’s
@@ -56,17 +56,21 @@ binary that runs VMs with QEMU on Apple's hypervisor and serves them to agents o
   x86_64 Linux programs and amd64 containers through [FEX](https://fex-emu.com).
 - **Any version, side by side.** Run Ubuntu 22.04, 24.04 and 26.04, or several Windows 11
   releases, at the same time. Each image records its OS version, source and build date.
-- **Local and private.** Everything runs on your Mac and listens on `127.0.0.1` only.
+- **Local and private.** Everything runs on your Mac and listens on `127.0.0.1` (one caveat for macOS
+  VMs under [Security](#security)).
 
 ## Requirements
+
+This is for a Mac; for Linux, see [Linux hosts](#linux-hosts). Elsewhere in these docs, "the Mac" is the
+computer agentpc runs on, whichever it is.
 
 | Requirement | Details |
 | --- | --- |
 | Hardware | Apple Silicon Mac (M1 or later; tested on M4) |
 | OS | A macOS version QEMU supports: the current one and, for up to two years, the previous one (tested on macOS 15) |
 | Runtime | [QEMU](https://www.qemu.org) from Homebrew (the installer handles it, installing Homebrew too if needed) |
-| Memory | 4 GB per running Ubuntu or Arch VM, 8 GB per running Windows VM |
-| Disk | ~10 GB per Ubuntu or Arch image, ~30 GB per Windows image (each including its snapshot) |
+| Memory | 4 GB per running Ubuntu or Arch VM, 8 GB per running Windows or macOS VM |
+| Disk | ~10 GB per Ubuntu or Arch image, ~30 GB per Windows image, ~23 GB per macOS image (each including its snapshot); a macOS build needs ~70 GB free, ~18 GB of it for the download, which stays in the cache, on an APFS volume |
 
 ## Installation
 
@@ -78,8 +82,8 @@ The installer:
 
 1. downloads the latest release and verifies its checksum,
 2. installs `agentpc` to `~/.local/bin` (no `sudo`) and adds it to your `PATH`,
-3. installs QEMU with Homebrew if it's missing (installing Homebrew first if needed, which
-   asks for your password once),
+3. installs QEMU if it's missing: with Homebrew on a Mac (installing Homebrew first if needed,
+   which asks for your password once), with `sudo` and the distribution's package manager on Linux,
 4. registers the MCP server with the agents it finds (`agentpc mcp-install`),
 5. checks everything with `agentpc doctor`.
 
@@ -93,6 +97,31 @@ installer works too. Installer options:
 | `AGENTPC_NO_MCP=1` | Skip registering the MCP server |
 
 To build from source instead, see [Development](#development).
+
+### Linux hosts
+
+The same installer works on x86_64 and ARM64 Linux, and `agentpc update` too. The binary is static, so it
+doesn't depend on the distribution.
+
+- **KVM.** VMs need `/dev/kvm`: virtualization turned on in the computer's firmware settings, or nested
+  virtualization in a VM. If you may not use it, `agentpc doctor` says how to join the `kvm` group.
+- **QEMU 8.2 or newer** (Ubuntu 24.04, Debian 13). The installer gets it, with its UEFI firmware, `qemu-img`, the
+  OpenSSH client and `xz`, from `apt`, `dnf` (Fedora; RHEL and its rebuilds don't package this QEMU), `pacman` or `zypper`. It prints the command before
+  running it; without one of these or `sudo` it says what to install.
+- **Claude Desktop** and VS Code are registered in `~/.config` (or `$XDG_CONFIG_HOME`).
+- Tested on x86_64 only so far, on an AMD processor; ARM64 Linux is built but untried.
+- VMs run on the computer's own processor type. The published Ubuntu and Arch images are ARM64;
+  on an x86_64 computer, the first `agentpc create ubuntu` or `agentpc create arch` builds an
+  x86_64 image instead (Arch is then Arch Linux itself, not Arch Linux ARM). Those run x86
+  programs directly, so they have no `x86apps` variants. On ARM64 those need an ARMv8.4 processor,
+  which a Raspberry Pi or an Ampere Altra isn't.
+- **Disk.** Checkpoints, restores and VMs made from a checkpoint copy the VM's disk. On Btrfs and XFS
+  that is instant and free; on ext4 it takes the disk's size, and a running VM is paused meanwhile.
+- Windows images are built from the ISO for the computer's processor type: `agentpc image build
+  windows` downloads Microsoft's x64 or ARM64 one. On x86_64 only 25H2 has a download; other
+  releases need `--iso <path>`. Unpacking the drivers needs `xz`.
+- macOS VMs are written for x86_64 computers only, and **not yet tried on a real one**. See
+  [macOS on Linux](#macos-on-linux).
 
 ## Quick start
 
@@ -116,6 +145,15 @@ builds its own once. agentpc downloads the official Windows 11 ARM64 ISO from Mi
 agentpc image build windows    # once: download + ~12 min install; or pass --iso <path>
 agentpc create windows         # ~4 s per VM
 ```
+
+**macOS:** built once on your Mac too, from Apple's own restore image (~18 GB):
+
+```sh
+agentpc image build macos      # once: download + ~11 min; this Mac's own macOS release
+agentpc create macos
+```
+
+macOS guests are experimental. See [macOS guest tips](#macos-guest-tips) for their limits.
 
 Then ask your agent something like:
 
@@ -182,15 +220,15 @@ pick the server up automatically.
 | `delete_checkpoint` | Delete one checkpoint by label; the VM is untouched |
 | `delete_vm` | Delete a VM with its disk and checkpoints |
 | `take_screenshot` | PNG screenshot from the hypervisor; `save_to` also writes it to a path on your Mac |
-| `run_command` | Run a command (PowerShell on Windows, bash on Ubuntu and Arch); returns typed `structuredContent` plus the readable exit code, stdout and stderr (each stream trimmed to its first and last 10,000 characters). At a foreground run's `timeout` (default 120 s) agentpc attempts to stop it and keeps its partial output, and the reply says whether the stop was confirmed. A foreground run whose request is cancelled or whose client disconnects is stopped the same way (`request_cancelled`); `background: true` returns a detached job id for `get_job_status` that cancellation does not stop |
+| `run_command` | Run a command (PowerShell on Windows, bash on macOS, Ubuntu and Arch); returns typed `structuredContent` plus the readable exit code, stdout and stderr (each stream trimmed to its first and last 10,000 characters). At a foreground run's `timeout` (default 120 s) agentpc attempts to stop it and keeps its partial output, and the reply says whether the stop was confirmed. A foreground run whose request is cancelled or whose client disconnects is stopped the same way (`request_cancelled`); `background: true` returns a detached job id for `get_job_status` that cancellation does not stop |
 | `get_job_status` | Check a job by its id: queued, running, exited (with its code), stopped, ended without an exit code, or missing, plus its log. `wait_seconds` (0 to 30, default 0) waits without ever stopping the job; `cursor` reads the log incrementally. Also takes the `job_id` of a foreground run whose outcome was uncertain |
 | `list_jobs` | Find jobs again when their id was lost (a cancelled or disconnected `run_command`, a lost reply): the VM's job records, newest id first, as metadata only (id, kind, state, exit code, stop reason, which records exist, file times), never a command, environment, output or log. `limit` 1 to 100 (default 20); `next_cursor` continues below the last job shown. Read-only |
 | `wait_for_service` | Wait until a TCP port accepts a connection, or an HTTP path answers its expected status (default 200, redirects not followed), on the VM's own `127.0.0.1`; `timeout_seconds` 1 to 120 (default 30). Optionally ends early when a `run_command` `job_id` is proven to have failed. Read-only: it never stops or restarts the service or the job |
-| `stop_job` | Stop a background job (or a foreground run's `job_id`) and everything it started (on Linux its systemd scope, which processes that detach stay in, when the guest has a user manager, else the processes marked with the job and their descendants; on Windows its process tree). For a job that already exited, it stops only what the job left running |
-| `upload_file` / `download_file` | Copy files or folders between your Mac and a VM |
-| `forward_port` | Reach a server running in a VM from your Mac (TCP over an SSH tunnel, works even for servers bound to the guest's own `127.0.0.1`; or `protocol: "udp"` for a UDP server listening on `0.0.0.0`) |
+| `stop_job` | Stop a background job (or a foreground run's `job_id`) and everything it started (on Linux its systemd scope, which processes that detach stay in, when the guest has a user manager, else the processes marked with the job and their descendants, as on macOS; on Windows its process tree). For a job that already exited, it stops only what the job left running |
+| `upload_file` / `download_file` | Copy files or folders between your Mac and a VM (to and from macOS VMs, folders keep their symbolic links; a download leaves out those that lead out of the folder, and names them) |
+| `forward_port` | Reach a server running in a VM from your Mac (TCP over an SSH tunnel, works even for servers bound to the guest's own `127.0.0.1`, or on macOS `::1`; or `protocol: "udp"` for a UDP server listening on `0.0.0.0`) |
 | `list_forwards` / `delete_forward` | List a VM's active port forwards / stop one by its host port (and optional protocol) |
-| `read_vm_log` | Read the tail of a VM's `qemu` or `serial` log, for when a VM won't boot or the desktop is unreachable |
+| `read_vm_log` | Read the tail of a VM's `qemu` or `serial` log, for when a VM won't boot or the desktop is unreachable (macOS VMs only have `qemu`) |
 | `list_desktop_tools` | List the desktop-control tools inside a VM, with each one's required arguments and whether it's read-only (or one tool's full schema, with its annotations); a wrong name returns close matches |
 | `use_desktop_tool` | Call one of them: click, type, launch apps, read the UI tree, … A call with wrong arguments or a wrong name returns the tool's arguments or close matches. Marked destructive |
 | `inspect_desktop` | The read-only twin of `use_desktop_tool`, with the same arguments: it runs a tool only if the VM's driver explicitly marks it read-only, and refuses anything else before dispatching it |
@@ -222,8 +260,8 @@ blocks see no extra output. Read the typed fields and `isError`; the full contra
   partial stdout and stderr. `termination_confirmed: true` means it verified that none of the processes
   it identified is left: on Linux the command's transient systemd user scope when the guest's user
   manager is available, the processes marked with its execution id and their descendants (all that is
-  checked without a user manager), and its verified root; on Windows its verified process tree, best
-  effort. It is not a sandbox guarantee. System services, other systemd units and Windows services,
+  checked without a user manager), and its verified root; on Windows its verified process tree, and on
+  macOS the marked processes, their descendants and the verified root, both best effort. It is not a sandbox guarantee. System services, other systemd units and Windows services,
   scheduled tasks and WMI-created processes are not covered. A command whose exit code the VM recorded
   but whose run had not ended by the timeout (a child it left may have held its output, or it ended right
   at the deadline) returns that exit code with `timed_out: true`, after cleanup verified that none of the
@@ -245,8 +283,8 @@ blocks see no extra output. Read the typed fields and `isError`; the full contra
   cancelling its request, disconnecting or ending the session does not stop the job; use `stop_job`.
   `AGENTPC_KEEP_RUNNING=1` keeps the VMs, not the foreground commands, and a hard kill of the MCP server
   cleans up nothing (the job records stay in the VM).
-- **Foreground exit codes** are the low 8 bits SSH reports (Windows `exit -1` reads 255). A Linux
-  foreground command is limited to 92 KiB (94,208 UTF-8 bytes) of text, checked before anything is sent
+- **Foreground exit codes** are the low 8 bits SSH reports (Windows `exit -1` reads 255). A Linux or
+  macOS foreground command is limited to 92 KiB (94,208 UTF-8 bytes) of text, checked before anything is sent
   (a bigger one is `not_started`, with no retry); for a bigger script, `upload_file` it and run the
   file.
 - **`get_job_status`:** without `wait_seconds` or `cursor` it answers at once with the last `tail_lines`
@@ -269,8 +307,8 @@ blocks see no extra output. Read the typed fields and `isError`; the full contra
   best effort, not an immutable history: records age out, and a huge job directory keeps only its first
   entries (`scan_truncated`), so jobs may be missing. A `queued`, `missing` or `unknown` entry is
   unresolved, not proof the command never started. Cancelling the call abandons only the listing.
-- **`wait_for_service`:** polls only the VM's own IPv4 `127.0.0.1` (never another host, a URL or a
-  proxy). `protocol: "tcp"` (default) is ready when a connection is accepted; `"http"` is ready when one
+- **`wait_for_service`:** polls only the VM's own IPv4 `127.0.0.1` (and `::1` on macOS; never another
+  host, a URL or a proxy). `protocol: "tcp"` (default) is ready when a connection is accepted; `"http"` is ready when one
   `GET path` (`/` by default, a path not a URL; no credentials in it, because it is echoed in the result
   and visible in the VM's process list) returns `expected_status` (default 200). `path` and
   `expected_status` are HTTP-only and refused with `tcp`. Redirects are not followed, and no response
@@ -313,6 +351,7 @@ files on your Mac. The VMs themselves are throwaway: `reset_vm` undoes anything 
 | Guest | Desktop | Desktop-control server |
 | --- | --- | --- |
 | Windows | Windows 11 (ARM64), 1280x800, Edge | [cua-driver](https://github.com/trycua/cua) (over SSH) |
+| macOS | macOS 14 or newer, up to your Mac's, 1280x800, Safari and Google Chrome | [cua-driver](https://github.com/trycua/cua) (over SSH) |
 | Ubuntu | Ubuntu 24.04 or another release, XFCE on X11, 1280x800, Google Chrome; double-clicking a `.deb` installs it | [cua-driver](https://github.com/trycua/cua) (over SSH) |
 | Arch | Arch Linux ARM (rolling), XFCE on X11, 1280x800, Chromium; `sudo pacman -Syu --noconfirm <pkg>` | [cua-driver](https://github.com/trycua/cua) (over SSH) |
 
@@ -328,7 +367,7 @@ doing anything, and carry on past a failure (exit status 1 if any failed). Every
 
 | Command | Description |
 | --- | --- |
-| `agentpc create <image> [name] [--memory GB] [--cpus N] [--offline] [--open]` | Create a VM from `ubuntu`, `windows`, `arch` or a version such as `ubuntu-22.04`; fetches Ubuntu and Arch images if missing. A name is up to 64 letters, digits, `.` `-` `_`. `--memory` is 2–64 GB, `--cpus` 1–16 (default 4); a non-default size boots cold instead of resuming. `--offline`: no internet or access to this Mac. `--open` (alias `--open-in-browser`): open the ready VM’s viewer in the Mac’s default browser; off by default |
+| `agentpc create <image> [name] [--memory GB] [--cpus N] [--offline] [--open]` | Create a VM from `ubuntu`, `windows`, `macos`, `arch` or a version such as `ubuntu-22.04`; fetches Ubuntu and Arch images if missing. A name is up to 64 letters, digits, `.` `-` `_`. `--memory` is 2–64 GB, `--cpus` 1–16 (default 4), for macOS at least 4 GB and 2; a non-default size boots cold instead of resuming. `--offline`: no internet or access to this Mac. `--open` (alias `--open-in-browser`): open the ready VM’s viewer in the Mac’s default browser; off by default |
 | `agentpc create --from <vm>/<label> [--name NAME] [image] [--memory GB] [--cpus N] [--offline] [--open]` | Create a VM from a checkpoint of another VM (running or stopped): a copy of its disk and firmware vars, booted cold, so `--memory`/`--cpus` are free. An image, if given, must be the source's. Its memory, port forwards and agentpc job records are not carried over; deleting the source or the checkpoint later doesn't affect it (deleting the source VM deletes its checkpoints, so create first). MCP: `create_vm` with `from_checkpoint` |
 | `agentpc list [--json]` (`ls`) | VMs and images; `--json` gives the same data as the MCP `list_vms` tool |
 | `agentpc info <name>` | Viewer URL (with the VNC password), SSH and VNC details, checkpoints, and on x86apps VMs how x86 programs run (`x86 programs: FEX, hardware\|emulated TSO`) |
@@ -348,7 +387,7 @@ doing anything, and carry on past a failure (exit status 1 if any failed). Every
 | Command | Description |
 | --- | --- |
 | `agentpc image pull <image>` | Download a published image, e.g. `ubuntu`, `ubuntu-22.04`, `ubuntu-x86apps`, `arch`, `arch-x86apps` or a pinned `ubuntu-24.04-YYYYMMDD` / `arch-rolling-YYYYMMDD`. Pulling again after a failure resumes, reusing the parts already verified |
-| `agentpc image build <image> [--iso <path>]` | Build an image locally (Ubuntu ~3 min, Arch ~6 min, `ubuntu-x86apps` ~8 min, `arch-x86apps` ~10 min, Windows ~12 min + ISO download) |
+| `agentpc image build <image> [--iso <path>]` | Build an image locally (Ubuntu ~3 min, Arch ~6 min, `ubuntu-x86apps` ~8 min, `arch-x86apps` ~10 min, Windows ~12 min + ISO download, macOS ~11 min + ~18 GB download; for macOS `--iso` takes a restore image, `.ipsw`). macOS on x86_64 Linux needs `--accept-apple-license`, and its `--iso` is a `BaseSystem.dmg` |
 | `agentpc image ls` (`list`) | List local images with their OS versions |
 | `agentpc image info <image>` | Version, source, build date and desktop server of an image |
 | `agentpc image rm <image>…` (`delete`) | Delete local images (refused while VMs, or a build, pull or snapshot, use one) |
@@ -363,8 +402,8 @@ doing anything, and carry on past a failure (exit status 1 if any failed). Every
 | `agentpc mcp-install [clients…]` | Register the MCP server with agents (skips Claude Code when the plugin is installed; raises Codex's MCP timeouts so slow builds and boots don't trip it) |
 | `agentpc mcp-uninstall [clients…]` | Remove it from agents again |
 | `agentpc update [--check]` | Update to the latest release (checksum-verified; images and VMs are kept; `agentpc list` then marks images whose guest setup is older, and `agentpc image snapshot <image>` refreshes one). Alias: `upgrade`. If the binary's directory isn't writable, it suggests `sudo agentpc update` or reinstalling with `AGENTPC_INSTALL_DIR` |
-| `agentpc doctor` | Check prerequisites, with the macOS and QEMU versions (warns below macOS 15, where x86apps VMs get emulated TSO, and below QEMU 9.0) |
-| `agentpc clean [-n]` | Free disk space: downloads fetched again when needed (ISOs, cloud images, the ~830 MB Arch Linux ARM tarball), leftovers of interrupted builds, pulls or checkpoints, and other versions' TSO libraries. Never touches images or VMs, and keeps what a running build, pull or push uses ("kept …"); lists images no VM uses |
+| `agentpc doctor` | Check prerequisites, with the macOS and QEMU versions (warns below macOS 15, where x86apps VMs get emulated TSO, and below QEMU 9.0; on Linux QEMU below 8.2 is a failure) |
+| `agentpc clean [-n]` | Free disk space: downloads fetched again when needed (ISOs, cloud images, macOS restore images, the ~830 MB Arch Linux ARM tarball), leftovers of interrupted builds, pulls or checkpoints, and other versions' TSO libraries. Never touches images or VMs, and keeps what a running build, pull or push uses ("kept …"); lists images no VM uses |
 | `agentpc uninstall [--keep-data] [-y]` | Remove agentpc (see [Uninstalling](#uninstalling)) |
 | `agentpc completions <shell>` | Print tab completion for bash, zsh or fish, e.g. `agentpc completions zsh > ~/.zfunc/_agentpc` |
 
@@ -375,8 +414,9 @@ copy-on-write clone of an image, so a VM starts from a clean install and costs o
 
 Images are named `<os>-<version>`, and several can be installed side by side; each VM
 remembers which one it came from. A bare `ubuntu` means `ubuntu-24.04`, a bare `arch` means
-`arch-rolling`, and a bare `windows` (or `windows-11`) means `windows-11-25h2`. To save a 12-minute build, `create` and
-`image info` fall back to your newest installed Windows 11 image if 25H2 isn't built. Pin the
+`arch-rolling`, and a bare `windows` (or `windows-11`) means `windows-11-25h2`. A bare
+`macos` means your Mac's own release (such as `macos-26`). To save a long build, `create` and
+`image info` fall back to your newest installed Windows 11 or macOS image if the default isn't built. Pin the
 full name when the release matters, e.g. in test harnesses.
 
 | Image | Source | How to get it |
@@ -388,8 +428,10 @@ full name when the release matters, e.g. in test harnesses.
 | `arch` = `arch-rolling` | [Arch Linux ARM](https://archlinuxarm.org) (a community port of Arch), installed from its aarch64 tarball in an Ubuntu helper VM | `image pull` (automatic on first `create`; built locally, ~6 min, if the download fails) or `image build arch` (needs the Ubuntu image, fetched if missing) |
 | `arch-x86apps` = `arch-rolling-x86apps` | Arch Linux ARM that also runs x86_64 and i386 Linux programs (see [x86_64 Linux programs](#x86_64-linux-programs)) | `image pull` (automatic on first `create`; built locally, ~10 min, if the download fails) or `image build arch-x86apps` |
 | `windows-11-25h2` (`windows`) | Windows 11 25H2 (Home/Pro), 7.3 GB ISO from Microsoft | `image build windows` |
-| `windows-11-24h2`, `windows-11-23h2` | Earlier Windows 11 releases (Home/Pro) | `image build windows-11-23h2` |
+| `windows-11-24h2`, `windows-11-23h2` | Earlier Windows 11 releases (Home/Pro) | `image build windows-11-23h2` (on x86_64 Linux with `--iso <path>`) |
 | `windows-<name>` | Your own Windows 11 ARM64 Home/Pro ISO | `image build windows-<name> --iso <path>` |
+| `macos` = `macos-<your Mac's release>` | Apple's newest restore image of that release (~18 GB) | `image build macos` |
+| `macos-15`, `macos-26`, … | An older release (14 or newer, no newer than your Mac's) | `image build macos-15`; `--iso <file>.ipsw` for one agentpc knows no download for |
 
 Only ARM64 Windows runs at native speed on Apple Silicon, so x64-only releases aren't offered,
 and Windows 10's ARM64 build hangs at boot on Apple Silicon, so Windows 11 is the minimum.
@@ -432,7 +474,7 @@ Each image records what it is (`agentpc image info <image>`):
 ```
 
 Published images live in one package, `ghcr.io/pawanpaudel93/agentpc`, tagged by image
-name. Windows images can't be redistributed:
+name. Windows and macOS images can't be redistributed:
 
 | Tag | Meaning | Pull with |
 | --- | --- | --- |
@@ -458,19 +500,20 @@ registry-side immutable tags, a tag check and creation are not atomic.
 
 | Variable | Default | Description |
 | --- | --- | --- |
-| `AGENTPC_HOME` | `~/.agentpc` | Where images, VMs, keys and caches live |
+| `AGENTPC_HOME` | `~/.agentpc` | Where images, VMs, keys and caches live. On a Mac, macOS VMs need it on an APFS volume |
+| `AGENTPC_APPLE_SMC_KEY` | what the file `~/.agentpc/apple-smc-key` holds | macOS on Linux only: the key itself, from your own Apple computer (see [macOS on Linux](#macos-on-linux)) |
 | `AGENTPC_IMAGE_REPO` | `ghcr.io/pawanpaudel93/agentpc` | Package for `image pull`/`push` (tagged by image name) |
 | `WIN_ISO` | an earlier download, a matching ISO in `~/Downloads`, else a download | Windows ISO used by `image build windows-…` without `--iso` |
 
 Each VM gets its own ports on `127.0.0.1`, derived from its slot number `n` (an existing VM
 moves to its new ports the next time it starts):
 
-| Port | Use |
-| --- | --- |
-| `47000 + n` | SSH |
-| `47200 + n` | noVNC WebSocket (for the viewer) |
-| `47300 + n` | VNC |
-| `8100` | Browser viewer, shared by all VMs |
+| On a Mac | On Linux | Use |
+| --- | --- | --- |
+| `47000 + n` | `23000 + n` | SSH |
+| `47200 + n` | `23200 + n` | noVNC WebSocket (for the viewer) |
+| `47300 + n` | `23300 + n` | VNC |
+| `8100` | `8100` | Browser viewer, shared by all VMs |
 
 The guest login is `agent` / `agent` for the desktop and `sudo`; SSH takes only agentpc's key
 (password logins are off). Each VM also has its own VNC password (see
@@ -480,13 +523,17 @@ The guest login is `agent` / `agent` for the desktop and `sudo`; SSH takes only 
 
 - **Hypervisor.** VMs run in QEMU with Apple's Hypervisor.framework (HVF), natively on Apple
   Silicon, with nothing else in between.
+- **macOS guests** run in Apple's Virtualization framework instead, since QEMU can't run current
+  macOS. A helper process per VM (a copy of agentpc, signed on your Mac with the entitlement the
+  framework asks for) takes QEMU's place, on the same network, ports and commands. If your Mac
+  can't save a macOS VM's memory, the image has no snapshot and its VMs boot instead of resuming.
 - **Instant start.** After building or downloading an image, agentpc boots it once, waits
   until the desktop and its control server are running, and saves the VM's memory. New VMs
   resume from that saved state instead of booting (~1 s / ~4 s instead of ~15 s / ~25 s). A
   `start` after `stop` is a normal boot; `reset` resumes a fresh copy again.
 - **Checkpoints.** A checkpoint pauses the VM for a few seconds, writes its memory to a file
-  and clones its disk (an APFS copy-on-write clone, so it costs nothing until the VM writes
-  more). Restoring resumes from them like a new VM does. Each checkpoint of a running VM
+  and clones its disk (a copy-on-write clone on APFS, Btrfs and XFS, so it costs nothing until the
+  VM writes more; on ext4 a full copy, during which the VM is paused). Restoring resumes from them like a new VM does. Each checkpoint of a running VM
   takes disk space about equal to the memory in use (3–4 GB for Windows); `agentpc checkpoint
   <name> <label> --delete` removes one, and deleting the VM removes all of them.
 - **VMs from a checkpoint.** `create --from <vm>/<label>` (MCP `from_checkpoint`) clones the
@@ -519,6 +566,12 @@ The guest login is `agent` / `agent` for the desktop and `sudo`; SSH takes only 
   Hat's ARM64 virtio drivers, and a first-logon script that installs OpenSSH and cua-driver (telemetry off).
   Windows Setup then runs in QEMU with no clicks; if that script fails, the build stops at once
   (see `C:\OEM\failed.txt` and `C:\OEM\setup.log` in the guest) instead of timing out.
+- **macOS build.** Apple's installer writes the restore image to a new disk and agentpc creates the
+  `agent` user. It then boots Recovery and types, over VNC, the command that turns System Integrity
+  Protection off: without that, nothing but a person can grant cua-driver the Accessibility and
+  Screen Recording permissions it needs. Last it installs cua-driver (pinned by SHA-256, telemetry
+  off) and Google Chrome (checked against Google's signature). The user and permission steps follow
+  [trycua](https://github.com/trycua/cua)'s methods (MIT).
 - **Ubuntu build.** The official cloud image is provisioned with cloud-init: XFCE on X11,
   auto-login, and cua-driver (pinned, so tool names match these docs; telemetry off). cloud-init is then disabled so clones don't re-provision. To opt in to cua-driver's telemetry, run `cua-driver telemetry enable` in the VM.
 - **Arch build.** A clone of the Ubuntu image gets a blank second disk, and a script installs
@@ -535,7 +588,8 @@ The guest login is `agent` / `agent` for the desktop and `sudo`; SSH takes only 
   when TSO is off.
 - **Agent-ready guests.** Each time a snapshot is captured, a prepare script turns off what
   interrupts unattended work (Windows SmartScreen, updates, first-run and tip pop-ups; Ubuntu's
-  background apt jobs; Arch's pacman timers) and installs Google Chrome on Ubuntu for
+  background apt jobs; Arch's pacman timers; macOS's automatic updates, security ones
+  included, and its screen lock) and installs Google Chrome on Ubuntu for
   cua-driver's browser tools (Arch's image ships Chromium).
 
 ## Troubleshooting & guest tips
@@ -544,7 +598,7 @@ The guest login is `agent` / `agent` for the desktop and `sudo`; SSH takes only 
 - **See the screen:** `agentpc screenshot <name>`, or open the viewer URL from
   `agentpc info <name>`.
 - **Logs** for each VM are in `~/.agentpc/instances/<name>/`: `qemu.log` (QEMU errors) and
-  `serial.log` (guest console).
+  `serial.log` (guest console; macOS VMs have none).
 - **A VM is in a bad state:** `agentpc reset <name>`.
 - **`image build`/`pull`/`rm` refuses:** VMs still depend on that image; `agentpc rm` them
   first. Build and rm also refuse while a running build uses the image (an Arch build runs in
@@ -552,6 +606,10 @@ The guest login is `agent` / `agent` for the desktop and `sudo`; SSH takes only 
   finishes. A pinned `…-YYYYMMDD` image can only be pulled.
 - **An image build or snapshot says the guest runs another cua-driver:** the image was built
   by a different agentpc version; rebuild it with `agentpc image build <image>`.
+- **After an update, macOS VMs:** restart your agent's session before it makes one, since an MCP
+  server started by an older agentpc doesn't know them. Before going back to a version without
+  macOS support, delete the macOS VMs and images (`agentpc rm`, `agentpc image rm`): it can't
+  read them.
 - **`agentpc update` can't write to its directory** (e.g. a root-owned `/usr/local/bin`): run
   `sudo agentpc update`, or reinstall there with `AGENTPC_INSTALL_DIR=<dir>`.
 
@@ -562,7 +620,8 @@ Mac's network (a VPN or proxy configured on the Mac applies to a VM's outbound t
 
 - **Reach a server in a VM from the Mac:** `agentpc forward <name> <guest-port> [host-port]`
   (MCP: `forward_port`), then connect to `127.0.0.1:<host-port>`. It tunnels over SSH, so it
-  reaches a server bound to the guest's own `127.0.0.1` and the Windows firewall doesn't apply.
+  reaches a server bound to the guest's own `127.0.0.1` (or, on macOS, to `::1`, which is what
+  `localhost` means to Vite and Node there) and the Windows firewall doesn't apply.
   A forward lasts until the VM stops or you remove it (`--rm <host-port>` / `delete_forward`);
   `--list` (MCP: `list_forwards`) shows a VM's forwards.
 - **UDP servers** (games, DNS, QUIC, relays): add `--udp` (MCP: `protocol: "udp"`). A UDP
@@ -581,8 +640,10 @@ Mac's network (a VPN or proxy configured on the Mac applies to a VM's outbound t
   offline network drops every UDP datagram the guest sends, replies included.
 - **Corporate proxy / CA:** a guest inherits no proxy settings from the Mac. Set `HTTP_PROXY`
   and `HTTPS_PROXY` inside the guest, and import your corporate root CA with
-  `Import-Certificate` (Windows), `update-ca-certificates` (Ubuntu) or
-  `sudo trust anchor --store <cert>` (Arch).
+  `Import-Certificate` (Windows), `update-ca-certificates` (Ubuntu),
+  `sudo trust anchor --store <cert>` (Arch) or `sudo security add-trusted-cert -d -r trustRoot
+  -k /Library/Keychains/System.keychain <cert>` (macOS, in a Terminal on its
+  desktop: its password dialog can't be answered over SSH).
 
 ### Guest reboots
 
@@ -613,10 +674,63 @@ already running — then rerun the command. If its reply was `connection_lost` w
   Defender may quarantine a freshly built or unsigned test binary. Exclude your work directory
   with `Add-MpPreference -ExclusionPath C:\work`, or turn real-time monitoring off with
   `Set-MpPreference -DisableRealtimeMonitoring $true` (Tamper Protection may block the latter).
-- **x64 apps run through emulation.** The guest is Windows 11 ARM64. x64 and x86 programs
+- **x64 apps run through emulation** (not on x86_64 Linux). The guest is Windows 11 ARM64. x64 and x86 programs
   (installers, desktop apps, CLIs) run through Windows' built-in Prism emulation, roughly 2–4×
   slower than native; x64 drivers, kernel-mode software and anti-cheat don't run. Prefer an
   ARM64 build when a download offers one.
+
+### macOS guest tips
+
+- **Tested with macOS 15** (15.6.1) so far.
+- **Two at a time.** Apple allows two running macOS VMs per Mac; `create` and `start` refuse a third.
+- **No newer than your Mac.** A Mac can only install its own macOS release or an older one.
+- **On APFS.** `~/.agentpc` (or `AGENTPC_HOME`) must be on an APFS volume: anywhere else each copy of
+  a VM's disk would take its full 80 GB, so agentpc refuses.
+- **On a Mac used only over SSH**, log in once at its screen (Screen Sharing works) and unlock the
+  login keychain (`security unlock-keychain login.keychain`). Apple's framework needs both, and its
+  own error may not say so.
+- **System Integrity Protection is off** in the guest (see [How it works](#how-it-works)), so don't
+  test there what depends on it.
+- **Clean install.** Homebrew and the Xcode command line tools aren't installed; bash is 3.2 and the
+  shell tools are BSD's. `agent` has passwordless `sudo`.
+- **No Apple Account.** Don't sign in to one: every VM of an image shares the image's machine identity
+  (serial number, UUID). Apple advises against running two such VMs at the same time; agentpc allows
+  it and says so when the second one starts.
+- **Checkpoints without memory.** Where Apple's framework can't save a VM's memory, `checkpoint` keeps
+  the disk only and says so; `restore` then boots it.
+- **Images stay on your Mac.** Apple's license doesn't allow redistributing them, so `image pull` and
+  `image push` refuse macOS.
+
+### macOS on Linux
+
+Experimental: the build has only been run with a stand-in for macOS, not with macOS itself.
+
+**Apple's license allows macOS only on Apple-branded computers**, and in VMs only on ones already
+running macOS. agentpc includes no Apple software; whether you may do this on your computer is for
+you to know, and the build doesn't start without `--accept-apple-license`.
+
+An x86_64 computer needs:
+
+- a processor with AVX2 (Intel from 2013 on, AMD Ryzen), KVM, and 90 GB of free disk;
+- KVM set to ignore unknown processor registers: `echo 'options kvm ignore_msrs=1' | sudo tee
+  /etc/modprobe.d/agentpc-kvm.conf`, then restart;
+- the 64-character key from your Apple computer's SMC chip, in `~/.agentpc/apple-smc-key` or
+  `$AGENTPC_APPLE_SMC_KEY`. agentpc doesn't include it.
+
+```sh
+agentpc image build macos --accept-apple-license   # macOS 15; macos-26 is the only other release
+agentpc create macos
+```
+
+The build gets Recovery from Apple's server and checks Apple's signature (or takes your own
+`BaseSystem.dmg` with `--iso`), and Recovery downloads and installs macOS. If unpacking it fails,
+install `dmg2img`. VMs start through [OpenCore](https://github.com/acidanthera/OpenCorePkg), which
+agentpc downloads and checks.
+
+If saved memory doesn't bring macOS back on your computer, the build notices: VMs then boot instead
+of resuming, and checkpoints keep the disk only. The two-VM limit and the tips above
+about the guest itself apply too; the APFS, login and release ones are for Macs.
+macOS on ARM64 Linux isn't supported.
 
 ### Arch guest tips
 
@@ -627,7 +741,9 @@ already running — then rerun the command. If its reply was `connection_lost` w
 
 ### x86_64 Linux programs
 
-The Ubuntu and Arch guests are arm64. For x86_64 (and i386) Linux programs, create a VM from
+On an x86_64 Linux computer the guests run these directly, so this section doesn't apply.
+
+On other computers the Ubuntu and Arch guests are arm64. For x86_64 (and i386) Linux programs, create a VM from
 the `ubuntu-x86apps` or `arch-x86apps` image (`agentpc create ubuntu-x86apps`, or `create_vm`
 with `version: "x86apps"`). It adds [FEX](https://fex-emu.com), which translates each x86 program
 to arm64 as it runs; the kernel and desktop stay native. Run the program directly (`./tool`).
@@ -676,8 +792,9 @@ to arm64 as it runs; the kernel and desktop stay native. Run the program directl
 
 ### Hardware limits
 
-Guests have a fixed 1280x800 display, a 2D-only virtio GPU (no 3D/GPU acceleration; WebGL is
-software-rendered or unavailable), and no audio device.
+Guests have a fixed 1280x800 display, no audio device, and a 2D-only virtio GPU (no 3D/GPU
+acceleration; WebGL is software-rendered or unavailable). macOS VMs draw with Apple's
+paravirtual GPU instead.
 
 ## Uninstalling
 
@@ -696,7 +813,10 @@ To only reclaim disk space, `agentpc clean` deletes what can be downloaded again
 
 ## Security
 
-- Everything listens on `127.0.0.1` only.
+- Everything listens on `127.0.0.1` only, with one possible exception: a macOS VM's VNC port
+  (`47300 + n`) is opened by Apple's framework, which takes no address to bind to, so it may also
+  accept connections from your network. It asks for the VM's VNC password; the macOS firewall can
+  block it. agentpc checks when the VM starts and warns if the port answers on your network address.
 - The desktop-control servers inside the VMs are unauthenticated; any process on your Mac can
   reach them.
 - Each VM has its own VNC password (`vnc-pass`, mode 0600, in its instance dir). The viewer URL
@@ -710,6 +830,9 @@ To only reclaim disk space, `agentpc clean` deletes what can be downloaded again
   only given out when the server on port 8100 is agentpc's own. Commands verify
   the viewer with a fresh HMAC-SHA256 challenge; the private identity key is never served
   over HTTP, and an observed response cannot authenticate a different challenge.
+- macOS VMs have System Integrity Protection off, and SSH sessions in them may record the screen,
+  control apps and read all files; apps may reach the Mac (`10.0.2.2`) without asking. This changes the guest only, never your Mac.
+  They install no updates by themselves, security ones included, and their screen never locks.
 - To keep agents unblocked, Windows VMs have UAC prompts, SmartScreen and Windows Update turned
   off. Don't use them for anything that needs those protections.
 - VMs can reach the internet and, through its gateway `10.0.2.2`, services on your Mac. Create
@@ -736,7 +859,7 @@ MCP server remains responsive. It then races named creates, starts, stops and de
 and checks killed-session orphan recovery and graceful session shutdown. It uses only
 uniquely named task-owned VMs, deletes them afterward, and refuses to start when
 unrelated running orphan VMs could be reaped. Logs omit raw MCP responses and
-viewer credentials. CI checks its syntax; VM tests run locally on Apple Silicon.
+viewer credentials. CI checks its syntax; run it locally, on a Mac or Linux.
 
 Run the smoke test after changing guest scripts, the desktop driver or the MCP gateway (rebuild
 the affected images first). It checks that guests open apps without first-run dialogs, that the
@@ -749,8 +872,9 @@ describes the code layout for contributors and coding agents.
 <summary>Releasing (maintainers)</summary>
 
 1. On an up-to-date, clean `main`, run `scripts/release.sh X.Y.Z` (needs `gh` logged in,
-   Node for `npx`, and `jq`). It sets the version everywhere (skipped when `Cargo.toml` is
-   already at X.Y.Z), runs the CI checks, builds `dist/` (binary tarball, MCP bundle
+   Node for `npx`, `jq`, and for the Linux builds `brew install zig cargo-zigbuild` and
+   `rustup target add aarch64-unknown-linux-musl x86_64-unknown-linux-musl`). It sets the version everywhere (skipped when `Cargo.toml` is
+   already at X.Y.Z), runs the CI checks, builds `dist/` (a tarball each for macOS, ARM64 Linux and x86_64 Linux, MCP bundle
    `agentpc-X.Y.Z.mcpb`, their `.sha256` files, a filled-in `server.json` and `NOTES.md`,
    the release notes grouped from the Conventional Commit subjects since the last tag), then
    asks before it commits `chore: release vX.Y.Z`, tags `vX.Y.Z`, pushes `main` and the tag,

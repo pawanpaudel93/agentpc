@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 
+use crate::host::Arch;
 use crate::instance::{Image, Instance, Os, ssh_key};
 use crate::{log, qemu, viewer};
 
@@ -66,11 +67,19 @@ pub fn upload(inst: &Instance, host: &Path, guest: &str) -> Result<String> {
     if !host.exists() {
         bail!("{} does not exist", host.display());
     }
-    scp(
-        inst,
-        &host.to_string_lossy(),
-        &format!("agent@127.0.0.1:{guest}"),
-    )?;
+    if inst.os == Os::Macos && host.is_dir() {
+        let mut pack = local_tar();
+        pack.arg("-cf").arg("-").arg("-C").arg(host).arg(".");
+        let name = last_component(&host.to_string_lossy()).to_string();
+        let unpack = guest_command(inst, &crate::guest::unpack_folder(guest, &name));
+        pipe(pack, unpack)?;
+    } else {
+        scp(
+            inst,
+            &host.to_string_lossy(),
+            &format!("agent@127.0.0.1:{guest}"),
+        )?;
+    }
     Ok(format!(
         "copied {} to {}:{guest}",
         host.display(),
@@ -80,16 +89,263 @@ pub fn upload(inst: &Instance, host: &Path, guest: &str) -> Result<String> {
 
 /// Copy a file or directory out of the VM.
 pub fn download(inst: &Instance, guest: &str, host: &Path) -> Result<String> {
-    scp(
-        inst,
-        &format!("agent@127.0.0.1:{guest}"),
-        &host.to_string_lossy(),
-    )?;
+    let mut left_out = String::new();
+    if inst.os == Os::Macos && is_guest_folder(ssh(inst, &crate::guest::is_folder(guest))?)? {
+        let dest = folder_target(host, last_component(guest));
+        let pack = guest_command(inst, &crate::guest::pack_folder(guest));
+        left_out = left_out_text(&unpack_untrusted(
+            pack,
+            &dest,
+            &crate::instance::cache_dir(),
+        )?);
+    } else {
+        scp(
+            inst,
+            &format!("agent@127.0.0.1:{guest}"),
+            &host.to_string_lossy(),
+        )?;
+    }
     Ok(format!(
-        "copied {}:{guest} to {}",
+        "copied {}:{guest} to {}{left_out}",
         inst.name,
         host.display()
     ))
+}
+
+/// What `guest::is_folder` found. ssh's own failure is no answer: taken for "a file", it would
+/// send a folder through scp, which follows its links.
+fn is_guest_folder(out: Output) -> Result<bool> {
+    match out.status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => bail!(
+            "copy failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ),
+    }
+}
+
+// Folders to and from a macOS guest go through tar. `scp -r` follows symbolic links, and an app
+// whose frameworks have copies in place of their links no longer matches its signature.
+
+/// The Mac's own tar, whatever else is on PATH, without extended attributes: scp never copied
+/// them, and a quarantine mark would come along.
+fn local_tar() -> Command {
+    let mut c = Command::new("/usr/bin/tar");
+    c.env("COPYFILE_DISABLE", "1").env("LC_ALL", "en_US.UTF-8");
+    c
+}
+
+fn guest_command(inst: &Instance, script: &str) -> Command {
+    let mut c = Command::new("ssh");
+    c.args(ssh_args(inst, script));
+    c
+}
+
+/// The name a folder is copied under into an existing one, as scp takes it: "" for `.`, `..`
+/// and `/`, whose contents go straight in.
+fn last_component(path: &str) -> &str {
+    let name = path.trim_end_matches('/').rsplit('/').next().unwrap_or("");
+    if matches!(name, "." | ".." | "~") {
+        return "";
+    }
+    name
+}
+
+/// Where a folder called `name` goes when it is copied to `to`: into it if it is a folder, else
+/// `to` is its new name.
+fn folder_target(to: &Path, name: &str) -> PathBuf {
+    if to.is_dir() && !name.is_empty() {
+        to.join(name)
+    } else {
+        to.to_path_buf()
+    }
+}
+
+/// Unpack the tar of a folder that `pack` writes as the folder `dest`, or into it if it exists.
+/// The guest is untrusted: a link of its that led out of the folder would send a later download
+/// to any file of this Mac's, or a later upload any file to a VM. So everything is unpacked
+/// apart first, in `apart` and never near `dest` (where an interrupted copy would leave such
+/// links), and they are left out. Returns them, with where they led.
+fn unpack_untrusted(pack: Command, dest: &Path, apart: &Path) -> Result<Vec<(PathBuf, PathBuf)>> {
+    if dest.exists() && !dest.is_dir() {
+        bail!("{} is a file, and a folder is copied", dest.display());
+    }
+    if !dest.parent().is_none_or(Path::is_dir) {
+        bail!("no folder to copy to: {}", dest.display());
+    }
+    let apart = Unpacked::new(apart)?;
+    let mut unpack = local_tar();
+    unpack.arg("-xf").arg("-").arg("-C").arg(&apart.0);
+    pipe(pack, unpack)?;
+    let mut out = Vec::new();
+    drop_links_out(&apart.0, 0, &mut out)?;
+    for (link, _) in &mut out {
+        *link = link.strip_prefix(&apart.0).unwrap_or(link).to_path_buf();
+    }
+    // Moved if it can be, else copied: into a folder that is there, or to another volume.
+    if dest.is_dir() || std::fs::rename(&apart.0, dest).is_err() {
+        if !dest.is_dir() {
+            std::fs::create_dir(dest).with_context(|| format!("create {}", dest.display()))?;
+        }
+        let (mut pack, mut unpack) = (local_tar(), local_tar());
+        pack.arg("-cf").arg("-").arg("-C").arg(&apart.0).arg(".");
+        unpack.arg("-xf").arg("-").arg("-C").arg(dest);
+        pipe(pack, unpack)?;
+    }
+    Ok(out)
+}
+
+/// A new folder `copy-<pid>.<n>`, removed again unless it was moved away.
+struct Unpacked(PathBuf);
+
+impl Unpacked {
+    fn new(within: &Path) -> Result<Self> {
+        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        std::fs::create_dir_all(within)?;
+        for e in std::fs::read_dir(within)?.flatten() {
+            if unpacked_in_use(&e.file_name().to_string_lossy()) == Some(false) {
+                remove_unpacked(&e.path());
+            }
+        }
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = within.join(format!("copy-{}.{n}", std::process::id()));
+        std::fs::create_dir(&dir).with_context(|| format!("create {}", dir.display()))?;
+        Ok(Self(dir))
+    }
+}
+
+impl Drop for Unpacked {
+    fn drop(&mut self) {
+        if self.0.is_dir() {
+            remove_unpacked(&self.0);
+        }
+    }
+}
+
+/// Whether the process that made the folder `name` still runs, if it is one of `Unpacked`'s.
+pub fn unpacked_in_use(name: &str) -> Option<bool> {
+    let (pid, _) = name.strip_prefix("copy-")?.split_once('.')?;
+    Some(pid_alive(pid.parse().ok()?))
+}
+
+/// Delete such a folder, even what the guest made unwritable (which can't be emptied).
+pub fn remove_unpacked(dir: &Path) {
+    let _ = Command::new("/bin/chmod")
+        .arg("-R")
+        .arg("u+rwx")
+        .arg(dir)
+        .stderr(Stdio::null())
+        .status();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Delete every link in `dir`, a folder `depth` levels into a copied one, that leads (or once
+/// other links change could lead) out of the copied folder, and note it in `out`.
+fn drop_links_out(dir: &Path, depth: usize, out: &mut Vec<(PathBuf, PathBuf)>) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = std::fs::metadata(dir)?.permissions();
+    let open = mode.mode() & 0o700 == 0o700;
+    if !open {
+        let all = std::fs::Permissions::from_mode(mode.mode() | 0o700);
+        std::fs::set_permissions(dir, all)?;
+    }
+    // Listed whole first: a folder that changes while it is read may skip some.
+    let entries: Vec<_> = std::fs::read_dir(dir)?.collect::<std::io::Result<_>>()?;
+    for e in entries {
+        let kind = e.file_type()?;
+        if kind.is_dir() {
+            drop_links_out(&e.path(), depth + 1, out)?;
+        } else if kind.is_symlink() {
+            let to = std::fs::read_link(e.path())?;
+            if !stays_inside(&to, depth) {
+                std::fs::remove_file(e.path())?;
+                out.push((e.path(), to));
+            }
+        }
+    }
+    if !open {
+        std::fs::set_permissions(dir, mode)?;
+    }
+    Ok(())
+}
+
+/// Whether a link `depth` folders into a copied folder that leads `to` there stays in it: it
+/// climbs only at its start, where it passes real folders and no link, and not above the top.
+fn stays_inside(to: &Path, depth: usize) -> bool {
+    use std::path::Component;
+    let (mut climbed, mut named) = (0, false);
+    for c in to.components() {
+        match c {
+            Component::CurDir => {}
+            Component::Normal(_) => named = true,
+            Component::ParentDir if !named => climbed += 1,
+            _ => return false,
+        }
+    }
+    climbed <= depth
+}
+
+fn left_out_text(links: &[(PathBuf, PathBuf)]) -> String {
+    if links.is_empty() {
+        return String::new();
+    }
+    const SHOWN: usize = 10;
+    let mut s = format!(
+        "\n  note: left out {} symbolic link(s) that lead out of the folder: ",
+        links.len()
+    );
+    // Debug: names are the guest's, and could hold control characters.
+    let named: Vec<String> = links
+        .iter()
+        .take(SHOWN)
+        .map(|(link, to)| format!("{link:?} -> {to:?}"))
+        .collect();
+    s += &named.join(", ");
+    if links.len() > SHOWN {
+        s += ", ...";
+    }
+    s
+}
+
+/// Run `from | to` and wait for both.
+fn pipe(mut from: Command, mut to: Command) -> Result<()> {
+    use std::process::Stdio;
+    let mut from = from
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("start the copy")?;
+    let out = from.stdout.take().context("the copy has no output")?;
+    let sender = std::thread::spawn({
+        let mut err = from.stderr.take().context("the copy has no errors")?;
+        move || {
+            let mut s = Vec::new();
+            let _ = std::io::Read::read_to_end(&mut err, &mut s);
+            s
+        }
+    });
+    let received = to
+        .stdin(out)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output();
+    // `to` holds the pipe's other end no more, so `from` ends too.
+    drop(to);
+    let sent = from.wait().context("wait for the copy")?;
+    let sender = sender.join().unwrap_or_default();
+    let received = received.context("start the copy")?;
+    if !sent.success() || !received.status.success() {
+        // The receiver's reason first: the sender only sees its pipe close.
+        let why: Vec<String> = [&received.stderr, &sender]
+            .iter()
+            .map(|e| String::from_utf8_lossy(e).trim().to_string())
+            .filter(|e| !e.is_empty())
+            .collect();
+        bail!("copy failed: {}", why.join("; "));
+    }
+    Ok(())
 }
 
 fn scp(inst: &Instance, from: &str, to: &str) -> Result<()> {
@@ -111,8 +367,8 @@ fn scp(inst: &Instance, from: &str, to: &str) -> Result<()> {
 }
 
 /// Make a server inside the VM reachable from this Mac. A detached SSH local tunnel
-/// (`ssh -N -L`) reaches servers bound to the guest's own 127.0.0.1 (the Vite/Next default),
-/// which QEMU's hostfwd cannot. The tunnel lives until the VM stops or it is removed
+/// (`ssh -N -L`) reaches servers bound to the guest's own 127.0.0.1 (or, on macOS, ::1: see
+/// `tunnel_host`), which QEMU's hostfwd cannot. The tunnel lives until the VM stops or it is removed
 /// (`remove_forward`/`stop_forwards`); its pid is recorded under
 /// `<instance>/forwards/<host_port>.pid`. With no `host_port`, a free one is picked.
 /// UDP can't go through an SSH tunnel, so a UDP forward is a QEMU hostfwd instead
@@ -161,7 +417,8 @@ pub fn forward(
     // Something else on that port would answer the readiness check below in the tunnel's place.
     if std::net::TcpListener::bind(("127.0.0.1", host_port)).is_err() {
         bail!(
-            "127.0.0.1:{host_port} is in use on this Mac; pick another host port (or leave it out)"
+            "127.0.0.1:{host_port} is in use on this {}; pick another host port (or leave it out)",
+            crate::host::NAME
         );
     }
     let log_path = dir.join(format!("{host_port}.log"));
@@ -179,7 +436,10 @@ pub fn forward(
         "-o",
         "ExitOnForwardFailure=yes",
         "-L",
-        &format!("127.0.0.1:{host_port}:127.0.0.1:{guest_port}"),
+        &format!(
+            "127.0.0.1:{host_port}:{}:{guest_port}",
+            tunnel_host(inst.os)
+        ),
         "agent@127.0.0.1",
     ])
     .stdin(std::process::Stdio::null())
@@ -220,6 +480,15 @@ pub fn forward(
         let _ = child.wait();
     });
     Ok(forward_url(inst, host_port, guest_port))
+}
+
+/// What a tunnel connects to in the guest. On macOS a server on `localhost` (Vite's and Node's
+/// default) listens on ::1 alone, which comes first there; sshd tries each address of the name.
+fn tunnel_host(os: Os) -> &'static str {
+    match os {
+        Os::Macos => "localhost",
+        Os::Windows | Os::Ubuntu | Os::Arch => "127.0.0.1",
+    }
 }
 
 fn forward_url(inst: &Instance, host_port: u16, guest_port: u16) -> String {
@@ -310,6 +579,24 @@ fn forward_udp(inst: &Instance, guest_port: u16, host_port: Option<u16>) -> Resu
     Ok(forward_udp_text(inst, host_port, guest_port))
 }
 
+/// Make a VM's UDP forwards again in a network that has just been restarted, by `run`ning
+/// monitor commands in it. One that can't be made loses its record, so it isn't listed.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn add_udp_forwards_again(inst: &Instance, run: impl Fn(&str) -> Result<String>) {
+    for (host, protocol, guest, alive) in list_forwards(inst) {
+        if protocol != Protocol::Udp || !alive {
+            continue;
+        }
+        let why = match run(&hostfwd_add_cmd(host, guest)) {
+            Ok(out) if out.is_empty() => continue,
+            Ok(out) => out,
+            Err(e) => format!("{e:#}"),
+        };
+        log!("{}: UDP forward {host} is gone: {why}", inst.name);
+        let _ = std::fs::remove_file(inst.dir.join("forwards").join(format!("{host}.udp")));
+    }
+}
+
 fn forward_udp_text(inst: &Instance, host_port: u16, guest_port: u16) -> String {
     format!(
         "udp 127.0.0.1:{host_port} -> {}:{guest_port} (until the VM stops or the forward is \
@@ -328,6 +615,13 @@ pub fn ssh(inst: &Instance, remote: &str) -> Result<Output> {
 /// Where the cua-driver installer puts the binary on Windows (as the `agent` user).
 pub const WINDOWS_CUA_DRIVER: &str =
     r"$env:LOCALAPPDATA\Programs\Cua\cua-driver\bin\cua-driver.exe";
+
+/// Where a macOS image's setup puts the driver: in its app, which holds the privacy grants.
+pub const MACOS_CUA_DRIVER: &str = "/Applications/CuaDriver.app/Contents/MacOS/cua-driver";
+
+/// What a macOS guest's SSH commands run with: launchd's session has no locale or Homebrew.
+pub const MACOS_SESSION_ENV: &str =
+    "LANG=en_US.UTF-8 PATH=/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:$PATH";
 
 /// Desktop session up and its control server answering. Errs when it never will be.
 pub fn ready(inst: &Instance) -> Result<bool> {
@@ -375,11 +669,20 @@ else {{ 'missing' }}"#
             Duration::from_secs(20),
         )
         .is_some_and(|o| o.status.success())),
+        // The driver runs in the logged-in desktop, so its daemon answering says both are up.
+        Os::Macos => Ok(ssh_within(
+            inst,
+            &format!("test -f /var/db/agentpc-ready && {MACOS_CUA_DRIVER} status"),
+            Duration::from_secs(20),
+        )
+        .is_some_and(|o| {
+            o.status.success() && String::from_utf8_lossy(&o.stdout).contains("daemon is running")
+        })),
     }
 }
 
 /// `ssh` that gives up after `limit`: a wedged guest command would otherwise block forever.
-fn ssh_within(inst: &Instance, remote: &str, limit: Duration) -> Option<Output> {
+pub(crate) fn ssh_within(inst: &Instance, remote: &str, limit: Duration) -> Option<Output> {
     let mut child = Command::new("ssh")
         .args(ssh_args(inst, remote))
         .stdin(Stdio::null())
@@ -416,17 +719,44 @@ pub fn wait_ready(inst: &Instance, timeout: Duration) -> Result<Duration> {
     while !ready(inst)? {
         if !inst.running() {
             bail!(
-                "{}: qemu exited (see {})",
+                "{}: the VM's process exited (see {})",
                 inst.name,
                 inst.dir.join("qemu.log").display()
             );
         }
         if start.elapsed() > timeout {
-            bail!("{}: not ready after {}s", inst.name, timeout.as_secs());
+            bail!(
+                "{}: not ready after {}s{}",
+                inst.name,
+                timeout.as_secs(),
+                why_not_ready(inst)
+            );
         }
         std::thread::sleep(Duration::from_secs(2));
     }
     Ok(start.elapsed())
+}
+
+/// Which of a macOS VM's signs of being up (see `ready`) is missing, for an error.
+fn why_not_ready(inst: &Instance) -> String {
+    if inst.os != Os::Macos {
+        return String::new();
+    }
+    let ask = |what: &str| {
+        ssh_within(inst, what, Duration::from_secs(20))
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+    };
+    match ask("test -f /var/db/agentpc-ready && echo done || echo not").as_deref() {
+        None => return "; it doesn't answer SSH".into(),
+        Some("done") => {}
+        Some(_) => return "; its image's setup did not finish".into(),
+    }
+    let status = format!("{MACOS_CUA_DRIVER} status 2>&1 || echo \"(exit code $?)\"");
+    match ask(&status) {
+        Some(said) => format!("; its desktop driver says: {said}"),
+        None => "; its desktop driver doesn't answer".into(),
+    }
 }
 
 /// Copy-on-write clone of the image, preferring its snapshot disk so the first
@@ -445,20 +775,28 @@ pub fn clone_disk(inst: &Instance) -> Result<()> {
     let _ = std::fs::remove_file(inst.disk());
     let _ = std::fs::remove_file(inst.dir.join("tz"));
     forget_checkpoint_origin(inst);
-    run(
-        "qemu-img",
-        &[
-            "create",
-            "-q",
-            "-f",
-            "qcow2",
-            "-b",
-            &format!("../../images/{base_name}"),
-            "-F",
-            "qcow2",
-            &inst.disk().to_string_lossy(),
-        ],
-    )?;
+    if inst.os.in_vz() {
+        // Apple's framework takes only whole disks; `fs::copy` onto a new file is an APFS
+        // clone, which is as quick and takes no space either.
+        std::fs::copy(&base, inst.disk())?;
+        set_writable(&inst.disk())?;
+        copy_identity(&image.identity(), inst)?;
+    } else {
+        run(
+            "qemu-img",
+            &[
+                "create",
+                "-q",
+                "-f",
+                "qcow2",
+                "-b",
+                &format!("../../images/{base_name}"),
+                "-F",
+                "qcow2",
+                &inst.disk().to_string_lossy(),
+            ],
+        )?;
+    }
     let _ = std::fs::remove_file(inst.vars());
     std::fs::copy(vars, inst.vars())?;
     set_writable(&inst.vars())?; // image files are read-only
@@ -472,6 +810,15 @@ pub fn clone_disk(inst: &Instance) -> Result<()> {
         let _ = std::fs::remove_file(inst.resume_marker());
     }
     Ok(())
+}
+
+/// Give a macOS VM the hardware identity its disk and saved memory belong to. VMs of an image
+/// share it: Apple's framework restores a snapshot into no other.
+pub(crate) fn copy_identity(from: &Path, inst: &Instance) -> Result<()> {
+    let to = inst.identity();
+    let _ = std::fs::remove_file(&to);
+    std::fs::copy(from, &to).with_context(|| format!("copy {}", from.display()))?;
+    set_writable(&to)
 }
 
 /// Writable by its owner (set_readonly(false) would make it writable by everyone).
@@ -495,13 +842,34 @@ pub(crate) fn ensure_free_space(need_gb: u64, action: &str) -> Result<()> {
     Ok(())
 }
 
+/// `ensure_free_space` for `need_gb` and a copy of the file `source`, which takes its whole size
+/// where the volume can't share blocks between files.
+fn ensure_space_to_copy(source: &Path, need_gb: u64, action: &str) -> Result<()> {
+    let size = std::fs::metadata(source).map_or(0, |m| m.len());
+    let copy_gb = if crate::host::copies_are_free(&crate::instance::home()) {
+        0
+    } else {
+        size.div_ceil(1 << 30)
+    };
+    ensure_free_space(need_gb + copy_gb, action)
+}
+
+/// Bytes in GB, rounded up: Linux leaves out the memory its kernel keeps, so an 8 GB computer
+/// reports 7.7.
+fn whole_gb(bytes: u64) -> u64 {
+    bytes.div_ceil(1 << 30)
+}
+
 /// Refuse a VM whose RAM exceeds the Mac's, and warn if running VMs would oversubscribe it.
 fn check_memory(want_gb: u32) -> Result<()> {
-    let Some(total_gb) = crate::instance::host_mem_bytes().map(|b| b >> 30) else {
+    let Some(total_gb) = crate::instance::host_mem_bytes().map(whole_gb) else {
         return Ok(());
     };
     if u64::from(want_gb) > total_gb {
-        bail!("requested {want_gb} GB RAM but the Mac has only {total_gb} GB");
+        bail!(
+            "requested {want_gb} GB RAM but the {} has only {total_gb} GB",
+            crate::host::NAME
+        );
     }
     let running: u64 = Instance::list()
         .unwrap_or_default()
@@ -511,8 +879,9 @@ fn check_memory(want_gb: u32) -> Result<()> {
         .sum();
     if running + u64::from(want_gb) > total_gb {
         log!(
-            "warning: running VMs would use {} GB RAM, over the Mac's {total_gb} GB",
-            running + u64::from(want_gb)
+            "warning: running VMs would use {} GB RAM, over the {}'s {total_gb} GB",
+            running + u64::from(want_gb),
+            crate::host::NAME
         );
     }
     Ok(())
@@ -597,7 +966,7 @@ pub fn create(
 ) -> Result<String> {
     // Checked before a download or build that can take minutes; rechecked below for races.
     Instance::check_size(memory, cpus)?;
-    precheck(image.os, name, memory)?;
+    precheck(image.os, name, memory, cpus)?;
     if !image.exists() {
         provision_image(image)?;
     }
@@ -615,14 +984,24 @@ pub fn create(
 }
 
 /// What every create checks before any work: the name, and the Mac's memory and disk.
-fn precheck(os: Os, name: Option<&str>, memory: Option<u32>) -> Result<()> {
+fn precheck(os: Os, name: Option<&str>, memory: Option<u32>, cpus: Option<u32>) -> Result<()> {
     if let Some(n) = name {
         check_name(n)?;
         if crate::instance::instances_dir().join(n).exists() {
             bail!("instance '{n}' exists");
         }
     }
-    check_memory(memory.unwrap_or(os.default_size().0))?;
+    let default = os.default_size();
+    if os == Os::Macos {
+        let (min_mem, min_cpus) = crate::vz::MIN_SIZE;
+        if memory.unwrap_or(default.0) < min_mem || cpus.unwrap_or(default.1) < min_cpus {
+            bail!("a macOS VM needs at least {min_mem} GB of memory and {min_cpus} CPUs");
+        }
+        if os.in_vz() {
+            crate::vz::require_clones()?;
+        }
+    }
+    check_memory(memory.unwrap_or(default.0))?;
     ensure_free_space(4, "create a VM")
 }
 
@@ -714,7 +1093,8 @@ pub fn create_from_checkpoint(
         )
     })?;
     let cp = validate_source(&source, &from.label, want_image)?;
-    precheck(source.os, name, memory)?;
+    precheck(source.os, name, memory, cpus)?;
+    ensure_space_to_copy(&cp.join(source.os.disk_name()), 4, "create a VM")?;
     let (inst, _instance_lock) = reserve(&source.image, name, memory, cpus, offline)?;
     fill_or_discard(&inst, || {
         copy_checkpoint_locked(
@@ -820,7 +1200,7 @@ fn clear_pending_records(inst: &Instance) -> Result<()> {
 fn clear_job_records(inst: &Instance) -> Result<()> {
     let cmd = match inst.os {
         Os::Windows => windows_command(crate::guest::WINDOWS_CLEAR_RECORDS),
-        Os::Ubuntu | Os::Arch => crate::guest::LINUX_CLEAR_RECORDS.to_string(),
+        Os::Ubuntu | Os::Arch | Os::Macos => crate::guest::LINUX_CLEAR_RECORDS.to_string(),
     };
     retry_cleanup(
         &inst.name,
@@ -893,8 +1273,12 @@ fn clone_image_disk(inst: &Instance) -> Result<()> {
     clone_disk(inst)
 }
 
-/// First `create` from an image: fetch it (Ubuntu, Arch), or say how to build it (Windows).
+/// First `create` from an image: fetch it (Ubuntu, Arch), or say how to build it (Windows,
+/// macOS).
 fn provision_image(image: &Image) -> Result<()> {
+    if matches!(image.os, Os::Windows | Os::Macos) {
+        crate::image::check_buildable(image)?;
+    }
     match image.os {
         Os::Ubuntu | Os::Arch => {
             let _lock = crate::instance::image_lock(image)?;
@@ -902,10 +1286,11 @@ fn provision_image(image: &Image) -> Result<()> {
         }
         Os::Windows if crate::image::windows_iso_entry(&image.version).is_none() => bail!(
             "no {image} image, and no known download for windows-{}; build one from your own \
-             ARM64 ISO ({} image build {image} --iso <path>) or use one of: {}",
+             {} ISO ({} image build {image} --iso <path>) or use one of: {}",
             image.version,
+            crate::image::windows_arch(Arch::HOST),
             crate::setup::cmd_name(),
-            crate::image::WINDOWS_ISOS
+            crate::image::windows_isos(Arch::HOST)
                 .iter()
                 .map(|w| format!("windows-{}", w.version))
                 .collect::<Vec<_>>()
@@ -913,6 +1298,16 @@ fn provision_image(image: &Image) -> Result<()> {
         ),
         Os::Windows => bail!(
             "no {image} image yet; build it once (~12 min, downloads the ISO from Microsoft): \
+             {} image build {image}",
+            crate::setup::cmd_name()
+        ),
+        Os::Macos if !crate::host::MACOS => bail!(
+            "no {image} image yet; build it once (an hour or more, downloads macOS from Apple; \
+             the command first says what it needs): {} image build {image}",
+            crate::setup::cmd_name()
+        ),
+        Os::Macos => bail!(
+            "no {image} image yet; build it once (~11 min, downloads macOS from Apple): \
              {} image build {image}",
             crate::setup::cmd_name()
         ),
@@ -926,11 +1321,16 @@ pub(crate) fn fetch_image_locked(image: &Image) -> Result<()> {
     if image.exists() {
         return Ok(());
     }
+    crate::image::check_variant(image, Arch::HOST)?;
+    crate::setup::check_qemu_version()?;
     log!("no {image} image yet; downloading it");
     if let Err(e) = crate::registry::pull_locked(image) {
         // A dated build exists only in the registry; building here would make today's.
         if image.pinned() {
             return Err(e.context(format!("downloading the pinned build {image} failed")));
+        }
+        if crate::image::check_buildable(image).is_err() {
+            return Err(e.context(format!("getting the {image} image failed")));
         }
         // A failed snapshot leaves a downloaded but unusable image; rebuild it too.
         let what = if image.exists() {
@@ -965,24 +1365,37 @@ fn boot_locked(inst: &Instance) -> Result<String> {
     // saved RAM, so later starts are cold boots.
     let mut state = None;
     if !inst.running() && inst.resume_marker().exists() {
+        check_may_run(inst)?;
         let _ = std::fs::remove_file(inst.resume_marker());
         state = Some(inst.image.snapshot_state()).filter(|p| p.is_file());
     }
     boot_from(inst, state.as_deref())
 }
 
+/// Fail if this VM can't start now because of others that run, before anything is changed for it.
+fn check_may_run(inst: &Instance) -> Result<()> {
+    if inst.os == Os::Macos && !inst.os.in_vz() {
+        crate::macos_x86::claim_run(inst)?;
+    }
+    Ok(())
+}
+
 /// Start an instance (resuming `state` if given) and wait until it's usable. Assumes the
 /// caller holds this instance's lock.
 fn boot_from(inst: &Instance, state: Option<&Path>) -> Result<String> {
+    let mut note = String::new();
     if inst.running() {
         // Already up: a checkpoint interrupted mid-save can leave it paused. Nudge it on.
         qemu::resume_if_paused(inst);
     } else {
+        // Booting instead of resuming would not help against this one.
+        check_may_run(inst)?;
         match state {
             Some(state) => match qemu::start_resumed(inst, state) {
                 Ok(()) => {}
                 Err(e) => {
                     log!("{}: resume failed ({e:#}); booting instead", inst.name);
+                    note = resume_failed_text(&e, state == inst.image.snapshot_state(), inst);
                     qemu::quit(inst);
                     qemu::start(inst, &[])?;
                 }
@@ -1001,7 +1414,80 @@ fn boot_from(inst: &Instance, state: Option<&Path>) -> Result<String> {
         set_fex_memory_model(inst);
     }
     log!("{} ready in {:.1}s", inst.name, took.as_secs_f32());
-    Ok(info(inst))
+    Ok(info(inst) + &note + &macos_notes(inst))
+}
+
+/// What the reply says when a saved memory couldn't be used: of an image's snapshot only the
+/// time is lost, of a checkpoint what ran in it.
+fn resume_failed_text(why: &anyhow::Error, snapshot: bool, inst: &Instance) -> String {
+    if snapshot {
+        format!(
+            "\n  note: the image's saved memory could not be resumed, so this VM booted instead \
+             ({why:#}). If that keeps happening, delete this image's VMs and capture it anew: {} \
+             image snapshot {}",
+            crate::setup::cmd_name(),
+            inst.image
+        )
+    } else {
+        format!(
+            "\n  note: the checkpoint's memory could not be restored, so the VM booted from its \
+             disk; what was running in it is gone ({why:#})"
+        )
+    }
+}
+
+/// What the user of a macOS VM that is up should know about this run: that another running VM
+/// has the same machine identity, and that its VNC port is open to the network.
+fn macos_notes(inst: &Instance) -> String {
+    if inst.os != Os::Macos {
+        return String::new();
+    }
+    let same: Vec<String> = Instance::list()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|o| o.name != inst.name && o.os == Os::Macos && o.running())
+        .filter(|o| same_machine(inst, o))
+        .map(|o| o.name)
+        .collect();
+    // QEMU keeps its ports on 127.0.0.1.
+    let open = inst
+        .os
+        .in_vz()
+        .then(|| crate::vz::open_to_network(inst.vnc_port()))
+        .flatten();
+    macos_notes_text(&same, open, inst)
+}
+
+/// Whether two macOS VMs have the same machine identifier.
+fn same_machine(a: &Instance, b: &Instance) -> bool {
+    if !a.os.in_vz() {
+        // In QEMU it is in the boot loader's settings, on the image's disk.
+        return a.image == b.image;
+    }
+    let id = |i: &Instance| crate::vz::Identity::read(&i.identity()).map(|i| i.machine_id);
+    matches!((id(a), id(b)), (Ok(a), Ok(b)) if a == b)
+}
+
+fn macos_notes_text(same: &[String], open: Option<std::net::IpAddr>, inst: &Instance) -> String {
+    let mut s = String::new();
+    if !same.is_empty() {
+        s += &format!(
+            "\n  note: {} runs with the same machine identity (serial number, UUID), as every VM \
+             of an image has. Apple advises against running such VMs together: stop one if \
+             software in them tells Macs apart by it",
+            same.join(", ")
+        );
+    }
+    if let Some(ip) = open {
+        s += &format!(
+            "\n  warning: this VM's screen is open to your network at {ip}:{}, protected only by \
+             its 8-character VNC password (Apple's framework opens the port). On a network you \
+             don't trust, turn on \"Block all incoming connections\" in the macOS \
+             firewall or stop the VM",
+            inst.vnc_port()
+        );
+    }
+    s
 }
 
 /// Tell FEX in an x86apps guest whether this run's CPU is in TSO mode (qemu::hardware_tso),
@@ -1079,11 +1565,11 @@ impl std::fmt::Display for CheckpointRef {
 }
 
 /// The directory of `source`'s checkpoint `label`, checked before any work: it holds both
-/// disk.qcow2 and vars.fd, and `want_image` (create_vm's os/version, when given) is the
+/// its disk and vars.fd, and `want_image` (create_vm's os/version, when given) is the
 /// source's image.
 fn validate_source(source: &Instance, label: &str, want_image: Option<&str>) -> Result<PathBuf> {
     let dir = checkpoint_dir(source, label)?;
-    if !(dir.join("disk.qcow2").is_file() && dir.join("vars.fd").is_file()) {
+    if !(dir.join(source.os.disk_name()).is_file() && dir.join("vars.fd").is_file()) {
         // Only complete ones: the label just refused may have a disk without its vars.
         let have: Vec<String> = checkpoints(source)
             .into_iter()
@@ -1125,7 +1611,7 @@ fn validate_source(source: &Instance, label: &str, want_image: Option<&str>) -> 
 /// the source VM still uses it and images aren't replaced while VMs use them. No resume
 /// marker: a VM made from a checkpoint always boots cold.
 fn clone_checkpoint_files(cp: &Path, inst: &Instance) -> Result<()> {
-    let (disk, vars) = (cp.join("disk.qcow2"), cp.join("vars.fd"));
+    let (disk, vars) = (cp.join(inst.os.disk_name()), cp.join("vars.fd"));
     if !(disk.is_file() && vars.is_file()) {
         bail!("no_such_checkpoint: the checkpoint was deleted before it could be copied");
     }
@@ -1135,6 +1621,9 @@ fn clone_checkpoint_files(cp: &Path, inst: &Instance) -> Result<()> {
     set_writable(&inst.disk())?;
     std::fs::copy(&vars, inst.vars()).context("copy the checkpoint's firmware vars")?;
     set_writable(&inst.vars())?;
+    if inst.os.in_vz() {
+        copy_identity(&inst.image.identity(), inst)?;
+    }
     std::fs::write(inst.dir.join("base"), "checkpoint")?;
     Ok(())
 }
@@ -1181,7 +1670,7 @@ pub fn checkpoints(inst: &Instance) -> Vec<String> {
             .flatten()
             // Skip in-progress `.partial-*` siblings (labels never start with a dot).
             .filter(|e| !e.file_name().to_string_lossy().starts_with('.'))
-            .filter(|e| e.path().join("disk.qcow2").is_file())
+            .filter(|e| e.path().join(inst.os.disk_name()).is_file())
             .map(|e| {
                 let t = e
                     .metadata()
@@ -1221,6 +1710,7 @@ fn flush_step(running: bool, flush: impl FnOnce() -> Result<()>) -> Flush {
 fn flush_command(os: Os) -> String {
     match os {
         Os::Ubuntu | Os::Arch => crate::guest::LINUX_FLUSH.to_string(),
+        Os::Macos => crate::guest::MACOS_FLUSH.to_string(),
         Os::Windows => windows_command(crate::guest::WINDOWS_FLUSH),
     }
 }
@@ -1239,9 +1729,22 @@ fn flush_guest(inst: &Instance) -> Result<()> {
     Ok(())
 }
 
-fn checkpoint_saved_text(label: &str, name: &str, kind: &str, flush: &Flush) -> String {
-    let saved = format!("checkpoint {label} of {name} saved ({kind})");
+/// `memory`: whether it has the VM's memory too.
+fn checkpoint_saved_text(label: &str, name: &str, memory: bool, flush: &Flush) -> String {
+    let saved = match (memory, flush) {
+        (true, _) => format!("checkpoint {label} of {name} saved (disk and memory)"),
+        (false, Flush::Stopped) => format!("checkpoint {label} of {name} saved (disk)"),
+        // Only a macOS VM (qemu::checkpoint).
+        (false, _) => format!(
+            "checkpoint {label} of {name} saved (disk only: this {} can't save a macOS VM's \
+             memory, so restore_vm boots it and what was running is not restored)",
+            crate::host::NAME
+        ),
+    };
     match flush {
+        Flush::NotFlushed(why) if !memory => format!(
+            "{saved}; not flushed: {why}. The guest's latest writes may be missing from the disk."
+        ),
         Flush::NotFlushed(why) => format!(
             "{saved}; not flushed: {why}. The guest's latest writes may be missing from its disk, \
              so a VM made from this checkpoint with create_vm(from_checkpoint) could lack them; \
@@ -1253,14 +1756,23 @@ fn checkpoint_saved_text(label: &str, name: &str, kind: &str, flush: &Flush) -> 
 
 /// Save the instance's disk and, if it's running, its RAM under `label` (replacing an
 /// older checkpoint of that name). A running VM first writes its pending data to disk (bounded
-/// by FLUSH_LIMIT; a failure is reported, not fatal), then pauses for a few seconds and carries
-/// on. Disk copies are APFS clones, so they take no space until the VM writes more.
+/// by FLUSH_LIMIT; a failure is reported, not fatal), then pauses while its memory and
+/// disk are saved (seconds), and carries on. Disk copies are clones on APFS, Btrfs and XFS, so they
+/// take no space until the VM writes more; on other file systems they are whole, and the pause
+/// lasts as long as they take. Where this Mac can't save a macOS VM's memory, the checkpoint has only its disk, and the reply says so.
 pub fn checkpoint(inst: &Instance, label: &str) -> Result<String> {
     let _lock = inst.lock()?;
     let dir = checkpoint_dir(inst, label)?;
+    // Sibling that can't be a valid label (labels never start with a dot), so `v1` and
+    // `v1.2` get distinct temps — `with_extension("partial")` would collide them.
+    let tmp = inst
+        .dir
+        .join("checkpoints")
+        .join(format!(".partial-{label}"));
+    let _ = std::fs::remove_dir_all(&tmp); // before the space check: it can be large
     // A checkpoint clones the disk and, for a running VM, writes a RAM-sized state file.
     let (mem_gb, _) = inst.size();
-    ensure_free_space(u64::from(mem_gb) + 2, "checkpoint")?;
+    ensure_space_to_copy(&inst.disk(), u64::from(mem_gb) + 2, "checkpoint")?;
     // Before the pause: a VM made from this checkpoint (create_vm from_checkpoint) boots cold
     // from its disk, which then has to hold what the guest still kept in its page cache.
     let flush = flush_step(inst.running(), || flush_guest(inst));
@@ -1270,36 +1782,49 @@ pub fn checkpoint(inst: &Instance, label: &str) -> Result<String> {
             inst.name
         );
     }
-    // Sibling that can't be a valid label (labels never start with a dot), so `v1` and
-    // `v1.2` get distinct temps — `with_extension("partial")` would collide them.
-    let tmp = inst
-        .dir
-        .join("checkpoints")
-        .join(format!(".partial-{label}"));
-    let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp)?;
     let copy = || -> Result<()> {
-        std::fs::copy(inst.disk(), tmp.join("disk.qcow2"))?;
+        if inst.os.in_vz() && !inst.running() {
+            crate::vz::wait_released(inst)?;
+        }
+        std::fs::copy(inst.disk(), tmp.join(inst.os.disk_name()))?;
         std::fs::copy(inst.vars(), tmp.join("vars.fd"))?;
         Ok(())
     };
     let saved = if inst.running() {
         qemu::checkpoint(inst, &tmp.join("state"), copy)
     } else {
-        copy()
+        copy().map(|()| Duration::ZERO)
     };
-    if let Err(e) = saved {
-        let _ = std::fs::remove_dir_all(&tmp);
-        return Err(e);
-    }
+    let paused = match saved {
+        Ok(paused) => paused,
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&tmp);
+            return Err(if inst.os == Os::Macos {
+                e.context("no checkpoint was made (one of the stopped VM needs no saved memory)")
+            } else {
+                e
+            });
+        }
+    };
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::rename(&tmp, &dir)?;
-    let kind = if dir.join("state").is_file() {
-        "disk and memory"
-    } else {
-        "disk"
-    };
-    Ok(checkpoint_saved_text(label, &inst.name, kind, &flush))
+    // The guest's clock stood still during the pause, which lasts as long as a full copy of the
+    // disk takes where the file system can't share it. It is moved on by that much rather than
+    // set, as the guest may have been given another date on purpose. Best-effort, and only for a
+    // guest that answered the flush.
+    if flush == Flush::Flushed
+        && paused >= Duration::from_secs(1)
+        && let Some(command) = clock_advance_command(inst.os, paused)
+        && !ssh_within(inst, &command, FLUSH_LIMIT).is_some_and(|o| o.status.success())
+    {
+        log!(
+            "{}: could not move the guest's clock on after the pause",
+            inst.name
+        );
+    }
+    let memory = dir.join("state").is_file();
+    Ok(checkpoint_saved_text(label, &inst.name, memory, &flush))
 }
 
 /// Put the instance back exactly as it was at checkpoint `label` and start it: it resumes
@@ -1308,7 +1833,7 @@ pub fn checkpoint(inst: &Instance, label: &str) -> Result<String> {
 pub fn restore(inst: &Instance, label: &str) -> Result<String> {
     let _lock = inst.lock()?;
     let dir = checkpoint_dir(inst, label)?;
-    if !dir.join("disk.qcow2").is_file() {
+    if !dir.join(inst.os.disk_name()).is_file() {
         let have = checkpoints(inst);
         bail!(
             "{} has no checkpoint '{label}'{}",
@@ -1320,18 +1845,34 @@ pub fn restore(inst: &Instance, label: &str) -> Result<String> {
             }
         );
     }
-    stop_forwards(inst);
-    qemu::quit(inst);
-    // Clone (APFS) into a temp in the same dir, then rename over the live files, so an
-    // interrupted restore can't leave a half-written disk. fs::copy is a clonefile here.
-    let disk_tmp = inst.dir.join(".disk.restore.qcow2");
+    if !inst.running() {
+        check_may_run(inst)?;
+    }
+    // What an interrupted restore left goes first: it can hold the space this one needs.
+    let disk_tmp = inst.dir.join(".disk.restore");
     let vars_tmp = inst.dir.join(".vars.restore.fd");
     let _ = std::fs::remove_file(&disk_tmp);
+    // An interrupted restore of agentpc 0.1.12 and older left this one.
+    let _ = std::fs::remove_file(inst.dir.join(".disk.restore.qcow2"));
     let _ = std::fs::remove_file(&vars_tmp);
-    std::fs::copy(dir.join("disk.qcow2"), &disk_tmp)?;
-    std::fs::copy(dir.join("vars.fd"), &vars_tmp)?;
-    set_writable(&disk_tmp)?;
-    set_writable(&vars_tmp)?;
+    // No more than the copy: going back to a checkpoint is also a way to free space.
+    ensure_space_to_copy(&dir.join(inst.os.disk_name()), 0, "restore")?;
+    // Copy into a temp in the same dir (a clone on APFS), then rename over the live files, so an
+    // interrupted restore can't leave a half-written disk. The VM runs on until the copies are
+    // whole: one that fails must not cost the user what was running.
+    let copied = (|| -> Result<()> {
+        std::fs::copy(dir.join(inst.os.disk_name()), &disk_tmp)?;
+        std::fs::copy(dir.join("vars.fd"), &vars_tmp)?;
+        set_writable(&disk_tmp)?;
+        set_writable(&vars_tmp)
+    })();
+    if let Err(e) = copied {
+        let _ = std::fs::remove_file(&disk_tmp);
+        let _ = std::fs::remove_file(&vars_tmp);
+        return Err(e.context(format!("restore {label}; {} is as it was", inst.name)));
+    }
+    stop_forwards(inst);
+    qemu::quit(inst);
     std::fs::rename(&disk_tmp, inst.disk())?;
     std::fs::rename(&vars_tmp, inst.vars())?;
     let _ = std::fs::remove_file(inst.resume_marker());
@@ -1351,19 +1892,9 @@ pub fn delete_checkpoint(inst: &Instance, label: &str) -> Result<String> {
 
 /// A resumed guest keeps the clock it had when the snapshot was taken, so HTTPS fails
 /// ("certificate is not yet valid") until its own time sync catches up, ~20 s later on
-/// Ubuntu. Set it from the Mac's clock straight away.
+/// Ubuntu. Set it from the host's clock straight away.
 fn sync_clock(inst: &Instance) {
-    let ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis();
-    let cmd = match inst.os {
-        Os::Windows => format!(
-            "Set-Date -Date ([DateTimeOffset]::FromUnixTimeMilliseconds({ms}).LocalDateTime) | Out-Null"
-        ),
-        Os::Ubuntu | Os::Arch => format!("sudo date -s @{}.{:03} >/dev/null", ms / 1000, ms % 1000),
-    };
-    if let Err(e) = ssh(inst, &cmd).and_then(|o| {
+    if let Err(e) = ssh(inst, &clock_command(inst.os)).and_then(|o| {
         o.status
             .success()
             .then_some(())
@@ -1374,7 +1905,40 @@ fn sync_clock(inst: &Instance) {
     sync_timezone(inst);
 }
 
-/// Set the guest's time zone to the Mac's (from `/etc/localtime`). Best-effort: unknown
+/// The command that sets a guest's clock to the host's time now.
+fn clock_command(os: Os) -> String {
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    match os {
+        Os::Windows => format!(
+            "Set-Date -Date ([DateTimeOffset]::FromUnixTimeMilliseconds({ms}).LocalDateTime) | Out-Null"
+        ),
+        Os::Ubuntu | Os::Arch => format!("sudo date -s @{}.{:03} >/dev/null", ms / 1000, ms % 1000),
+        Os::Macos => format!("sudo date -f %s {} >/dev/null", ms / 1000),
+    }
+}
+
+/// The command that moves a guest's clock on by `by`, for one whose clock stands still while the
+/// VM is paused. An x86_64 macOS counts the processor's own clock, which doesn't, and whether an
+/// ARM64 one's stops is not known.
+fn clock_advance_command(os: Os, by: Duration) -> Option<String> {
+    let ms = by.as_millis();
+    Some(match os {
+        Os::Windows => {
+            format!("Set-Date -Adjust ([TimeSpan]::FromMilliseconds({ms})) | Out-Null")
+        }
+        Os::Ubuntu | Os::Arch => format!(
+            "sudo date -s '+{}.{:03} seconds' >/dev/null",
+            ms / 1000,
+            ms % 1000
+        ),
+        Os::Macos => return None,
+    })
+}
+
+/// Set the guest's time zone to the host's (from `/etc/localtime`). Best-effort: unknown
 /// zones or an offline guest are ignored. The zone last applied is recorded in the instance
 /// dir so a resume skips it (the Windows lookup compiles a helper and costs ~1.5 s); a fresh
 /// disk clears the record.
@@ -1388,6 +1952,7 @@ fn sync_timezone(inst: &Instance) {
     }
     let cmd = match inst.os {
         Os::Ubuntu | Os::Arch => format!("sudo timedatectl set-timezone {tz}"),
+        Os::Macos => format!("sudo systemsetup -settimezone {tz} >/dev/null 2>&1"),
         // Windows PowerShell 5.1 (.NET Framework) can't map IANA ids, but Windows ships ICU.
         Os::Windows => windows_command(&format!(
             r#"Add-Type -TypeDefinition @"
@@ -1468,6 +2033,9 @@ pub fn stop(inst: &Instance) -> Result<String> {
 // reset and delete discard the disk, so a clean guest shutdown would be wasted time.
 pub fn reset(inst: &Instance) -> Result<String> {
     let _lock = inst.lock()?;
+    if !inst.running() {
+        check_may_run(inst)?;
+    }
     stop_forwards(inst);
     qemu::quit(inst);
     clone_image_disk(inst)?;
@@ -1579,7 +2147,7 @@ pub fn list_table() -> Result<String> {
 pub fn set_owner(inst: &Instance, owner: &str) -> Result<()> {
     std::fs::write(inst.dir.join("owner"), owner)?;
     let pid = std::process::id();
-    let start = process_start(pid).unwrap_or_default();
+    let start = crate::host::process_start(pid).unwrap_or_default();
     let keep = if keep_running() { "\nkeep" } else { "" };
     std::fs::write(
         inst.dir.join("owner.pid"),
@@ -1633,17 +2201,6 @@ pub fn keep_running() -> bool {
     std::env::var_os("AGENTPC_KEEP_RUNNING").is_some_and(|v| v == "1")
 }
 
-/// A process's start time as `ps` prints it, which tells it apart from a later process that
-/// was given the same pid.
-fn process_start(pid: u32) -> Option<String> {
-    let out = Command::new("ps")
-        .args(["-o", "lstart=", "-p", &pid.to_string()])
-        .output()
-        .ok()?;
-    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    (out.status.success() && !s.is_empty()).then_some(s)
-}
-
 /// Whether the MCP server that owns a VM is still running. None when that isn't recorded: a
 /// CLI-made VM, or one owned before agentpc recorded it.
 pub fn owner_alive(inst: &Instance) -> Option<bool> {
@@ -1651,7 +2208,7 @@ pub fn owner_alive(inst: &Instance) -> Option<bool> {
     let mut lines = s.lines();
     let pid: u32 = lines.next()?.trim().parse().ok()?;
     let start = lines.next()?.trim();
-    Some(!start.is_empty() && process_start(pid).as_deref() == Some(start))
+    Some(!start.is_empty() && crate::host::process_start(pid).as_deref() == Some(start))
 }
 
 /// Whether a VM's owner asked for its VMs to outlive it (AGENTPC_KEEP_RUNNING=1).
@@ -1718,13 +2275,9 @@ fn tunnel_alive(pid: i32, host_port: u16) -> bool {
     if !pid_alive(pid) {
         return false;
     }
-    let Ok(out) = Command::new("ps")
-        .args(["-ww", "-o", "command=", "-p", &pid.to_string()])
-        .output()
-    else {
+    let Ok(cmd) = crate::host::command_line(pid) else {
         return false;
     };
-    let cmd = String::from_utf8_lossy(&out.stdout);
     cmd.split_whitespace()
         .next()
         .is_some_and(|c| c.ends_with("ssh"))
@@ -1881,6 +2434,199 @@ mod tests {
     use super::*;
 
     #[test]
+    fn folders_are_copied_under_the_name_scp_would_use() {
+        for (path, name) in [
+            ("/Applications/Foo.app", "Foo.app"),
+            ("Foo.app/", "Foo.app"),
+            ("~/My Apps/Foo.app", "Foo.app"),
+            (".", ""),
+            ("a/..", ""),
+            ("~", ""),
+            ("/", ""),
+        ] {
+            assert_eq!(last_component(path), name, "{path}");
+        }
+        let here = std::env::temp_dir();
+        assert_eq!(folder_target(&here, "x"), here.join("x"));
+        assert_eq!(folder_target(&here, ""), here);
+        let new = here.join("agentpc-no-such-folder");
+        assert_eq!(folder_target(&new, "x"), new);
+    }
+
+    #[test]
+    fn a_failed_copy_says_why_and_never_hangs() {
+        let sh = |s: &str| {
+            let mut c = Command::new("sh");
+            c.args(["-c", s]);
+            c
+        };
+        pipe(sh("echo hi"), sh("grep -q hi")).unwrap();
+        // The receiver gives up at once, with far more to come than a pipe holds.
+        let e = pipe(
+            sh("head -c 10000000 /dev/zero"),
+            sh("echo no room >&2; exit 1"),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(e.starts_with("copy failed: no room"), "{e}");
+        let e = pipe(sh("echo unreadable >&2; exit 1"), sh("cat"))
+            .unwrap_err()
+            .to_string();
+        assert_eq!(e, "copy failed: unreadable");
+    }
+
+    #[test]
+    fn only_a_link_that_can_never_leave_its_folder_is_kept() {
+        for (to, depth, inside) in [
+            ("A", 1, true),
+            ("Versions/Current/F", 0, true),
+            ("../x", 1, true),
+            ("./../../x", 2, true),
+            (".", 0, true),
+            ("..", 0, false),
+            ("../x", 0, false),
+            ("../../x", 1, false),
+            ("/Users/me/.ssh", 3, false),
+            // Harmless only while `a` is a folder: it can become a link.
+            ("a/../x", 3, false),
+        ] {
+            assert_eq!(
+                stays_inside(Path::new(to), depth),
+                inside,
+                "{to} at {depth}"
+            );
+        }
+    }
+
+    /// Two downloads, as a hostile VM would answer them: the links of the first must neither
+    /// take the second out of the folder nor show an upload what is there.
+    #[test]
+    fn a_downloaded_folder_has_no_way_out() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let root = shutdown_fixture();
+        let (home, vm, mac) = (root.join("home"), root.join("vm"), root.join("mac"));
+        for d in [&home, &vm.join("sub"), &vm.join("F/Versions/A"), &mac] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(home.join("private"), "original").unwrap();
+        std::fs::write(vm.join("F/Versions/A/F"), "code").unwrap();
+        symlink("A", vm.join("F/Versions/Current")).unwrap();
+        symlink(&home, vm.join("abs")).unwrap();
+        symlink("../../home/private", vm.join("sub/up")).unwrap();
+        symlink("../home", vm.join("dir")).unwrap();
+        // One in a folder that can't be written.
+        std::fs::create_dir(vm.join("fixed")).unwrap();
+        symlink("/etc", vm.join("fixed/etc")).unwrap();
+        let fixed =
+            |mode| std::fs::set_permissions(vm.join("fixed"), PermissionsExt::from_mode(mode));
+        fixed(0o555).unwrap();
+        let pack = |dir: &Path| {
+            let mut c = local_tar();
+            c.arg("-cf").arg("-").arg("-C").arg(dir).arg(".");
+            c
+        };
+        let is_link = |p: PathBuf| p.symlink_metadata().is_ok();
+        let dest = mac.join("out");
+        let apart = root.join("cache");
+        // What an interrupted copy of a process that is gone left there.
+        let mut gone = Command::new("true").spawn().unwrap();
+        gone.wait().unwrap();
+        let stale = apart.join(format!("copy-{}.0", gone.id()));
+        std::fs::create_dir_all(&stale).unwrap();
+        symlink(&home, stale.join("abs")).unwrap();
+        // As a new folder, then into the one that is there.
+        for _ in 0..2 {
+            let mut out = unpack_untrusted(pack(&vm), &dest, &apart).unwrap();
+            out.sort();
+            let names: Vec<_> = out.iter().map(|(l, _)| l.to_str().unwrap()).collect();
+            assert_eq!(names, ["abs", "dir", "fixed/etc", "sub/up"]);
+            assert_eq!(out[0].1, home);
+            for l in names {
+                assert!(!is_link(dest.join(l)), "{l} is still there");
+            }
+            let current = std::fs::read_link(dest.join("F/Versions/Current")).unwrap();
+            assert_eq!(current, Path::new("A"));
+            let mode = dest.join("fixed").metadata().unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o555);
+        }
+        fixed(0o755).unwrap();
+        // The VM puts a folder where its link was.
+        let second = root.join("second");
+        std::fs::create_dir_all(&second).unwrap();
+        std::fs::write(second.join("private"), "EVIL").unwrap();
+        let to = folder_target(&dest, "dir");
+        assert!(
+            unpack_untrusted(pack(&second), &to, &apart)
+                .unwrap()
+                .is_empty()
+        );
+        let kept = std::fs::read_to_string(home.join("private")).unwrap();
+        assert_eq!(kept, "original");
+        assert!(dest.join("dir/private").is_file());
+        // A parent that isn't there, or a failed copy, leaves nothing behind.
+        assert!(unpack_untrusted(pack(&vm), &mac.join("no/such"), &apart).is_err());
+        assert!(unpack_untrusted(pack(&mac.join("nothing")), &mac.join("new"), &apart).is_err());
+        // Nor does it touch a file of the folder's name.
+        let file = dest.join("dir/private");
+        assert!(unpack_untrusted(pack(&second), &file, &apart).is_err());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "EVIL");
+        assert_eq!(std::fs::read_dir(&apart).unwrap().count(), 0);
+        let left: Vec<_> = std::fs::read_dir(&mac).unwrap().flatten().collect();
+        assert_eq!(left.len(), 1, "{left:?}");
+        let _ = std::fs::set_permissions(dest.join("fixed"), PermissionsExt::from_mode(0o755));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn links_left_out_of_a_download_are_named() {
+        assert_eq!(left_out_text(&[]), "");
+        let link = |n: usize| (PathBuf::from(format!("l{n}")), PathBuf::from("/x\u{1b}"));
+        let t = left_out_text(&[link(0)]);
+        assert!(
+            t.contains("left out 1 ") && t.ends_with(r#""l0" -> "/x\u{1b}""#),
+            "{t}"
+        );
+        let t = left_out_text(&(0..12).map(link).collect::<Vec<_>>());
+        assert!(t.contains("left out 12 ") && t.ends_with(r#", ..."#), "{t}");
+        assert!(!t.contains("l10"), "{t}");
+    }
+
+    #[test]
+    fn a_failed_look_at_a_folder_is_not_a_file() {
+        let exit = |code: i32| {
+            let script = format!("echo dropped >&2; exit {code}");
+            Command::new("sh").args(["-c", &script]).output().unwrap()
+        };
+        assert!(is_guest_folder(exit(0)).unwrap());
+        assert!(!is_guest_folder(exit(1)).unwrap());
+        let e = is_guest_folder(exit(255)).unwrap_err().to_string();
+        assert_eq!(e, "copy failed: dropped");
+    }
+
+    #[test]
+    fn a_macos_guest_gets_its_own_flush_and_tunnel_host() {
+        assert_eq!(flush_command(Os::Macos), crate::guest::MACOS_FLUSH);
+        assert_eq!(tunnel_host(Os::Macos), "localhost");
+        for os in [Os::Ubuntu, Os::Arch, Os::Windows] {
+            assert_eq!(tunnel_host(os), "127.0.0.1");
+        }
+    }
+
+    #[test]
+    fn a_macos_vm_smaller_than_apple_allows_is_refused_up_front() {
+        for (memory, cpus) in [(Some(2), None), (Some(3), Some(4)), (None, Some(1))] {
+            let e = precheck(Os::Macos, None, memory, cpus).unwrap_err();
+            assert!(e.to_string().contains("at least 4 GB"), "{e}");
+        }
+    }
+
+    #[test]
+    fn memory_short_of_a_whole_gb_counts_as_it() {
+        assert_eq!(whole_gb(8 << 30), 8);
+        assert_eq!(whole_gb(8_160_000 * 1024), 8);
+    }
+
+    #[test]
     fn checkpoint_flushes_only_a_running_guest_and_never_fails_on_it() {
         let mut called = false;
         assert_eq!(
@@ -1903,23 +2649,129 @@ mod tests {
     #[test]
     fn a_checkpoint_that_was_not_flushed_says_so() {
         assert_eq!(
-            checkpoint_saved_text("v1", "vm", "disk and memory", &Flush::Flushed),
+            checkpoint_saved_text("v1", "vm", true, &Flush::Flushed),
             "checkpoint v1 of vm saved (disk and memory)"
         );
         assert_eq!(
-            checkpoint_saved_text("v1", "vm", "disk", &Flush::Stopped),
+            checkpoint_saved_text("v1", "vm", false, &Flush::Stopped),
             "checkpoint v1 of vm saved (disk)"
         );
-        let t = checkpoint_saved_text(
-            "v1",
-            "vm",
-            "disk and memory",
-            &Flush::NotFlushed("timed out".into()),
-        );
+        let t = checkpoint_saved_text("v1", "vm", true, &Flush::NotFlushed("timed out".into()));
         assert!(
             t.starts_with("checkpoint v1 of vm saved (disk and memory); not flushed: timed out"),
             "{t}"
         );
+    }
+
+    /// A running VM whose memory couldn't be saved: restoring boots it, which the reply says.
+    #[test]
+    fn a_checkpoint_without_memory_says_so() {
+        let t = checkpoint_saved_text("v1", "vm", false, &Flush::Flushed);
+        assert!(t.contains("disk only") && t.contains("boots"), "{t}");
+        let t = checkpoint_saved_text("v1", "vm", false, &Flush::NotFlushed("no".into()));
+        assert!(t.contains("not flushed: no"), "{t}");
+        assert!(!t.contains("resumes the saved memory"), "{t}");
+    }
+
+    #[test]
+    fn macos_vms_warn_of_a_shared_identity_and_an_open_screen() {
+        let image: Image = "macos-26".parse().unwrap();
+        let inst = Instance {
+            name: "b".into(),
+            os: image.os,
+            image,
+            slot: 1,
+            dir: "/h/b".into(),
+        };
+        assert_eq!(macos_notes_text(&[], None, &inst), "");
+        let t = macos_notes_text(&["a".into()], None, &inst);
+        assert!(t.contains("note: a runs with the same machine"), "{t}");
+        let t = macos_notes_text(&[], Some("192.168.1.5".parse().unwrap()), &inst);
+        let open = format!("192.168.1.5:{}", inst.vnc_port());
+        assert!(t.contains(&open), "{t}");
+    }
+
+    #[test]
+    fn a_restarted_network_gets_this_runs_udp_forwards_again() {
+        let dir = shutdown_fixture();
+        let image: Image = "macos-26".parse().unwrap();
+        let inst = Instance {
+            name: "m".into(),
+            os: image.os,
+            image,
+            slot: 1,
+            dir: dir.clone(),
+        };
+        // Stands for the VM's helper: a process that names its folder as the helper does.
+        let mut vm = Command::new("sh")
+            .args(["-c", "read _", "agentpc-vz-1", "__vz-run"])
+            .arg(format!("{}/", dir.display()))
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pid = vm.id();
+        // Linux shows a process that has just started without its command line for a moment.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !crate::host::command_line(pid as i32).is_ok_and(|c| c.contains("__vz-run")) {
+            assert!(Instant::now() < deadline, "the stand-in did not start");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::fs::write(inst.pid_file(), pid.to_string()).unwrap();
+        let forwards = dir.join("forwards");
+        std::fs::create_dir_all(&forwards).unwrap();
+        for (port, run) in [(5000, pid), (5001, pid), (5002, pid), (5003, 1)] {
+            let record = forwards.join(format!("{port}.udp"));
+            std::fs::write(record, format!("{run}\n53\n")).unwrap();
+        }
+        let asked = std::cell::RefCell::new(Vec::new());
+        add_udp_forwards_again(&inst, |c| {
+            asked.borrow_mut().push(c.to_string());
+            if c.contains("5001") {
+                Ok("could not set up host forwarding rule".into())
+            } else if c.contains("5002") {
+                bail!("no monitor")
+            } else {
+                Ok(String::new())
+            }
+        });
+        let _ = vm.kill();
+        let _ = vm.wait();
+        // 5003 is of an earlier run of the VM. The refused ones are no longer listed.
+        let want: Vec<String> = (5000..5003).map(|p| hostfwd_add_cmd(p, 53)).collect();
+        assert_eq!(asked.into_inner(), want);
+        let kept = |p: u16| forwards.join(format!("{p}.udp")).exists();
+        assert!(kept(5000) && !kept(5001) && !kept(5002));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_memory_that_could_not_be_used_is_told() {
+        let image: Image = "macos-26".parse().unwrap();
+        let inst = Instance {
+            name: "m".into(),
+            os: image.os,
+            image,
+            slot: 1,
+            dir: "/h/m".into(),
+        };
+        let why = anyhow::anyhow!("of another macOS").context("restore the VM's memory");
+        let t = resume_failed_text(&why, true, &inst);
+        assert!(t.contains("image snapshot macos-26"), "{t}");
+        assert!(t.contains("memory: of another macOS"), "{t}");
+        let t = resume_failed_text(&why, false, &inst);
+        assert!(
+            t.contains("checkpoint's memory") && t.contains("is gone"),
+            "{t}"
+        );
+        assert!(!t.contains("image snapshot"), "{t}");
+    }
+
+    #[test]
+    fn a_pause_moves_the_guests_own_clock_on() {
+        let by = |os| clock_advance_command(os, Duration::from_millis(62_050)).unwrap_or_default();
+        assert_eq!(by(Os::Ubuntu), "sudo date -s '+62.050 seconds' >/dev/null");
+        assert!(by(Os::Windows).contains("-Adjust ([TimeSpan]::FromMilliseconds(62050))"));
+        assert_eq!(by(Os::Macos), "");
     }
 
     #[test]

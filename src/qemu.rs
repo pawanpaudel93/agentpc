@@ -1,4 +1,4 @@
-//! Launching QEMU (HVF) and driving it over QMP.
+//! Launching QEMU (HVF on macOS, KVM on Linux) and driving it over QMP.
 
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
@@ -10,29 +10,74 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 
+use crate::host::Arch;
 use crate::instance::{Instance, Os, kill};
 use crate::log;
 
 pub fn qemu_bin() -> Result<PathBuf> {
-    which("qemu-system-aarch64")
-        .with_context(|| format!("qemu not found; {}", crate::setup::QEMU_HINT))
+    which(Arch::HOST.qemu()).with_context(|| format!("qemu not found; {}", crate::setup::QEMU_HINT))
 }
 
-/// EDK2 firmware shipped next to the QEMU binary (<prefix>/share/qemu).
-pub fn edk2() -> Result<PathBuf> {
+/// The EDK2 (UEFI) firmware VMs start with.
+pub fn edk2() -> Result<crate::host::Firmware> {
     let bin = qemu_bin()?;
-    for base in [bin.clone(), std::fs::canonicalize(&bin).unwrap_or(bin)] {
-        if let Some(prefix) = base.parent().and_then(Path::parent) {
-            let fw = prefix.join("share/qemu/edk2-aarch64-code.fd");
-            if fw.is_file() {
-                return Ok(fw);
-            }
-        }
+    crate::host::firmware(Arch::HOST, &bin).with_context(|| {
+        format!(
+            "no {} UEFI firmware found for {}; {}",
+            Arch::HOST.name(),
+            bin.display(),
+            crate::setup::QEMU_HINT
+        )
+    })
+}
+
+/// Write an empty firmware variable store.
+pub fn create_vars(vars: &Path) -> Result<()> {
+    if Arch::HOST == Arch::Arm64 {
+        // The ARM64 firmware formats a blank one.
+        std::fs::File::create(vars)?.set_len(64 << 20)?;
+        return Ok(());
     }
-    bail!(
-        "edk2-aarch64-code.fd not found next to {}",
-        qemu_bin()?.display()
+    let template = edk2()?.vars;
+    crate::ops::run(
+        "qemu-img",
+        &[
+            "convert",
+            "-f",
+            &template.format,
+            "-O",
+            "raw",
+            &template.path.to_string_lossy(),
+            &vars.to_string_lossy(),
+        ],
     )
+}
+
+/// Replace a variable store this computer's firmware can't use with an empty one. On a PC it sits
+/// right below the firmware's code, so its size must be the one that build was made for, and
+/// distributions ship different ones: an image or a VM can come from another. Losing the
+/// variables is harmless, as the disks boot from the default path.
+fn fit_vars(inst: &Instance) -> Result<()> {
+    if Arch::HOST == Arch::X86_64 && std::fs::metadata(inst.vars())?.len() != edk2()?.vars.size()? {
+        log!(
+            "{}: resetting its firmware settings to fit this computer's",
+            inst.name
+        );
+        create_vars(&inst.vars())?;
+    }
+    Ok(())
+}
+
+/// The display device VMs use.
+pub const DISPLAY_DEVICE: &str = "virtio-gpu-pci";
+
+/// Whether QEMU has it: some distributions package it apart, and no VM starts without it.
+pub fn has_display_device() -> bool {
+    qemu_bin()
+        .and_then(|bin| Ok(Command::new(bin).args(["-device", "help"]).output()?))
+        .is_ok_and(|out| {
+            String::from_utf8_lossy(&out.stdout).contains(&format!("\"{DISPLAY_DEVICE}\""))
+        })
 }
 
 pub fn which(cmd: &str) -> Option<PathBuf> {
@@ -43,33 +88,35 @@ pub fn which(cmd: &str) -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
-/// The concrete versioned machine type that `virt` currently aliases (e.g. `virt-11.1`),
-/// from `-machine help`. Saved states record it so they resume on the exact machine they
-/// were made on; a fresh boot uses whatever `virt` means today. Falls back to `virt`.
+/// The concrete versioned machine type that `virt` (`q35` on x86_64) currently aliases (e.g.
+/// `virt-11.1`), from `-machine help`. Saved states record it so they resume on the exact
+/// machine they were made on; a fresh boot uses whatever `virt` means today. Falls back to
+/// `virt`.
 pub fn machine_type() -> String {
     static CACHED: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     CACHED
         .get_or_init(|| {
+            let alias = Arch::HOST.machine();
             let Ok(bin) = qemu_bin() else {
-                return "virt".into();
+                return alias.into();
             };
             let Ok(out) = Command::new(bin).args(["-machine", "help"]).output() else {
-                return "virt".into();
+                return alias.into();
             };
             String::from_utf8_lossy(&out.stdout)
                 .lines()
                 .find_map(|l| {
                     let mut it = l.split_whitespace();
-                    (it.next() == Some("virt")).then(|| {
+                    (it.next() == Some(alias)).then(|| {
                         l.split_once("alias of ")
                             .and_then(|(_, r)| {
                                 r.trim().trim_end_matches(')').split_whitespace().next()
                             })
-                            .unwrap_or("virt")
+                            .unwrap_or(alias)
                             .to_string()
                     })
                 })
-                .unwrap_or_else(|| "virt".into())
+                .unwrap_or_else(|| alias.into())
         })
         .clone()
 }
@@ -86,15 +133,37 @@ fn machine_sidecar(state: &Path) -> PathBuf {
 fn resume_machine(state: &Path) -> String {
     std::fs::read_to_string(machine_sidecar(state))
         .ok()
-        .map(|s| s.trim().to_string())
+        .and_then(|s| Some(s.lines().next()?.trim().to_string()))
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "virt".into())
+        .unwrap_or_else(|| Arch::HOST.machine().into())
+}
+
+/// What `machine_sidecar` records on this computer: the machine type and, on Linux, the
+/// processor (see `check_same_cpu`).
+fn sidecar_text(machine: &str, cpu: Option<&str>) -> String {
+    cpu.map_or(machine.into(), |cpu| format!("{machine}\n{cpu}"))
+}
+
+/// Fail if `state` was saved on another processor model than `cpu`. QEMU loads such memory, and
+/// the guest then crashes on what this processor lacks. One that doesn't say passes.
+fn check_same_cpu(state: &Path, cpu: Option<&str>) -> Result<()> {
+    let saved = std::fs::read_to_string(machine_sidecar(state)).unwrap_or_default();
+    match (saved.lines().nth(1), cpu) {
+        (Some(saved), Some(cpu)) if saved != cpu => {
+            bail!("its memory was saved on another processor ({saved}; this is {cpu})")
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Boot an instance in the background. `extra` adds install media for image builds.
 /// src/hvf_tso.c, built by build.rs: injected into QEMU for x86apps VMs, it turns on the
 /// CPU's TSO mode for every vCPU so FEX needn't emulate x86 memory ordering.
+#[cfg(target_os = "macos")]
 const HVF_TSO: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/hvf-tso.dylib"));
+/// KVM has no switch for TSO, so FEX emulates it on Linux.
+#[cfg(not(target_os = "macos"))]
+const HVF_TSO: &[u8] = &[];
 
 /// Where this build's TSO library lives, named by its hash so an upgrade never rewrites one
 /// a running QEMU has loaded (`clean` removes the other builds' copies).
@@ -140,6 +209,17 @@ pub fn start(inst: &Instance, extra: &[String]) -> Result<()> {
     launch(inst, extra, None, false)
 }
 
+/// Start a macOS VM's helper (`vz`), which stands where QEMU does.
+pub fn launch_macos(inst: &Instance, incoming: Option<&Path>, boot: crate::vz::Boot) -> Result<()> {
+    ensure_down(inst)?;
+    // Apple's service can hold the disk a moment longer than the VM ran.
+    crate::vz::wait_released(inst)?;
+    let mut cmd = Command::new(crate::vz::helper()?);
+    cmd.args(crate::vz::run_args(inst, incoming, boot));
+    // Its control socket opens once the VM runs; restoring memory comes before that.
+    spawn(inst, cmd, Duration::from_secs(240))
+}
+
 /// Boot the Windows installer. WinPE has no virtio-gpu driver, so it gets ramfb.
 pub fn start_windows_installer(inst: &Instance, extra: &[String]) -> Result<()> {
     launch(inst, extra, None, true)
@@ -147,6 +227,7 @@ pub fn start_windows_installer(inst: &Instance, extra: &[String]) -> Result<()> 
 
 /// Resume a clone from a saved RAM snapshot instead of booting it.
 pub fn start_resumed(inst: &Instance, state: &Path) -> Result<()> {
+    check_same_cpu(state, crate::host::cpu_model().as_deref())?;
     launch(inst, &[], Some(state), false)?;
     let mut q = Qmp::connect(inst)?;
     wait_for_migration(
@@ -164,6 +245,7 @@ pub fn start_resumed(inst: &Instance, state: &Path) -> Result<()> {
 /// Pause the VM, write its RAM and device state to `out`, then quit QEMU.
 /// Migration flushes the disks, so the disk image matches the saved state.
 pub fn save_state(inst: &Instance, out: &Path) -> Result<()> {
+    let pid = inst.pid();
     let mut q = Qmp::connect(inst)?;
     pause_and_save(inst, &mut q, out)?;
     let _ = q.execute("quit", None);
@@ -171,20 +253,45 @@ pub fn save_state(inst: &Instance, out: &Path) -> Result<()> {
     while inst.running() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(100));
     }
+    if let Some(pid) = pid {
+        wait_released(pid);
+    }
     Ok(())
 }
 
 /// Like `save_state`, but the VM runs on: `copy_disk` runs while it is still paused, so
-/// the disk it copies matches the saved RAM.
+/// the disk it copies matches the saved RAM. Where this computer can't save a macOS VM's memory
+/// at all, only the disk is copied and `out` isn't written. Returns how long the VM was paused.
 pub fn checkpoint(
     inst: &Instance,
     out: &Path,
     copy_disk: impl FnOnce() -> Result<()>,
-) -> Result<()> {
+) -> Result<Duration> {
     let mut q = Qmp::connect(inst)?;
-    let saved = pause_and_save(inst, &mut q, out).and_then(|()| copy_disk());
+    let paused = Instant::now();
+    if !can_save_memory(inst) {
+        // Pausing also writes what QEMU still holds of the disk.
+        q.execute("stop", None)?;
+        let saved = copy_disk();
+        q.execute("cont", None)?;
+        return saved.map(|()| paused.elapsed());
+    }
+    let saved = match pause_and_save(inst, &mut q, out) {
+        // Refused before anything was saved, so the VM is still paused.
+        Err(e) if crate::vz::cant_save(&e) => {
+            log!("{}: {e:#}; saving its disk only", inst.name);
+            copy_disk()
+        }
+        saved => saved.and_then(|()| copy_disk()),
+    };
     q.execute("cont", None)?;
-    saved
+    saved.map(|()| paused.elapsed())
+}
+
+/// Whether saved memory brings this VM back. For macOS in QEMU that is only known once an image's
+/// snapshot was made, which tries it (`image::snapshot_locked`).
+fn can_save_memory(inst: &Instance) -> bool {
+    inst.os != Os::Macos || inst.os.in_vz() || inst.image.has_snapshot()
 }
 
 fn pause_and_save(inst: &Instance, q: &mut Qmp, out: &Path) -> Result<()> {
@@ -212,7 +319,8 @@ fn pause_and_save(inst: &Instance, q: &mut Qmp, out: &Path) -> Result<()> {
         .map(|m| m.trim().to_string())
         .filter(|m| !m.is_empty())
         .unwrap_or_else(machine_type);
-    std::fs::write(machine_sidecar(out), machine)?;
+    let cpu = crate::host::cpu_model();
+    std::fs::write(machine_sidecar(out), sidecar_text(&machine, cpu.as_deref()))?;
     Ok(())
 }
 
@@ -263,18 +371,33 @@ fn wait_for_migration(
     }
 }
 
+/// Refuse to relaunch a VM that's already up, rather than unlinking a live control socket.
+fn ensure_down(inst: &Instance) -> Result<()> {
+    if Qmp::connect(inst).is_ok() {
+        bail!("{} is already running", inst.name);
+    }
+    let _ = std::fs::remove_file(inst.qmp_socket());
+    // A start that was killed can have left it.
+    let _ = std::fs::remove_file(crate::macos_x86::smc_config(inst));
+    Ok(())
+}
+
 fn launch(
     inst: &Instance,
     extra: &[String],
     incoming: Option<&Path>,
     installer: bool,
 ) -> Result<()> {
-    let d = &inst.dir;
-    // Refuse to relaunch a VM that's already up, rather than unlinking a live control socket.
-    if Qmp::connect(inst).is_ok() {
-        bail!("{} is already running", inst.name);
+    if inst.os.in_vz() {
+        return launch_macos(inst, incoming, crate::vz::Boot::Normal);
     }
-    let _ = std::fs::remove_file(inst.qmp_socket());
+    let d = &inst.dir;
+    ensure_down(inst)?;
+    // Held until this VM counts as running.
+    let _claim = match inst.os {
+        Os::Macos => Some(crate::macos_x86::claim_run(inst)?),
+        _ => None,
+    };
     let machine = match incoming {
         Some(state) => resume_machine(state),
         None => machine_type(),
@@ -282,14 +405,26 @@ fn launch(
     // What this run is on: a checkpoint of it must resume on the same machine, which after a
     // QEMU upgrade isn't the default one.
     std::fs::write(d.join("machine"), &machine)?;
+    crate::image::check_arch(&inst.image)?;
+    crate::host::check_acceleration()?;
+    if incoming.is_none() {
+        fit_vars(inst)?;
+    }
     let fwd = format!("hostfwd=tcp:127.0.0.1:{}-:22", inst.ssh_port());
     let (mem, cpus) = inst.size();
-    let mut args: Vec<String> = vec![
-        "-smp".into(),
-        cpus.to_string(),
-        "-m".into(),
-        format!("{mem}G"),
-    ];
+    let (cpu, smp) = if inst.os == Os::Macos {
+        crate::macos_x86::check_host()?;
+        (crate::macos_x86::cpu()?, crate::macos_x86::smp(cpus))
+    } else {
+        let cpu = match inst.os {
+            Os::Windows => crate::host::windows_cpu(Arch::HOST, crate::host::MACOS),
+            _ => "host",
+        };
+        (cpu.into(), cpus.to_string())
+    };
+    // Before `qemu_args` below writes a file that must not stay behind.
+    let (qemu, firmware) = (qemu_bin()?, edk2()?);
+    let mut args: Vec<String> = vec!["-smp".into(), smp, "-m".into(), format!("{mem}G")];
     match inst.os {
         Os::Windows => {
             args.extend(
@@ -329,20 +464,20 @@ fn launch(
                 "type=11,value=agentpc-ssh-key={}",
                 key.trim().replace(',', ",,")
             ));
-            args.extend(["-device", "virtio-gpu-pci"].map(String::from));
+            args.extend(["-device", DISPLAY_DEVICE].map(String::from));
             args.push("-drive".into());
             args.push(format!(
                 "file={},if=virtio,format=qcow2,discard=unmap,cache=writeback",
                 inst.disk().display()
             ));
         }
+        Os::Macos => args.extend(crate::macos_x86::qemu_args(inst)?),
     }
     if let Some(state) = incoming {
         args.extend(["-incoming".into(), format!("file:{}", state.display())]);
     }
-    let log_file = std::fs::File::create(d.join("qemu.log"))?;
-    let mut cmd = Command::new(qemu_bin()?);
-    if inst.image.x86_apps() {
+    let mut cmd = Command::new(qemu);
+    if crate::host::MACOS && inst.image.x86_apps() {
         match hvf_tso() {
             Ok(lib) => {
                 cmd.env("DYLD_INSERT_LIBRARIES", lib);
@@ -350,23 +485,20 @@ fn launch(
             Err(e) => log!("{}: no hardware TSO ({e:#})", inst.name),
         }
     }
-    cmd.args(["-machine", &format!("{machine},highmem=on")])
-        .args(["-accel", "hvf", "-cpu", "host"])
+    let host_args = crate::host::machine_args(Arch::HOST, crate::host::MACOS, &machine, &cpu);
+    cmd.args(host_args)
         .args(&args)
         .arg("-drive")
         .arg(format!(
-            "if=pflash,unit=0,format=raw,readonly=on,file={}",
-            edk2()?.display()
+            "if=pflash,unit=0,format={},readonly=on,file={}",
+            firmware.code.format,
+            firmware.code.path.display()
         ))
         .arg("-drive")
         .arg(format!(
             "if=pflash,unit=1,format=raw,file={}",
             inst.vars().display()
         ))
-        .args([
-            "-fw_cfg",
-            "name=opt/org.tianocore/UninstallMemAttrProtocol,string=y",
-        ])
         // Enough root ports: EDK2 makes no boot entry for USB media behind a hub.
         .args([
             "-device",
@@ -405,21 +537,39 @@ fn launch(
         .arg(format!("file:{}", d.join("serial.log").display()))
         .arg("-pidfile")
         .arg(inst.pid_file())
-        .args(extra)
-        .stdin(Stdio::null())
+        .args(extra);
+    let started = spawn(inst, cmd, Duration::from_secs(30));
+    if inst.os == Os::Macos {
+        // QEMU has read it.
+        let _ = std::fs::remove_file(crate::macos_x86::smc_config(inst));
+    }
+    started
+}
+
+/// Run a VM's process in the background, logging to `qemu.log`, and wait up to `limit` for its
+/// control socket.
+fn spawn(inst: &Instance, mut cmd: Command, limit: Duration) -> Result<()> {
+    let log_path = inst.dir.join("qemu.log");
+    let log_file = std::fs::File::create(&log_path)?;
+    let program = if inst.os.in_vz() {
+        "the virtualization helper"
+    } else {
+        "qemu"
+    };
+    cmd.stdin(Stdio::null())
         .stdout(log_file.try_clone()?)
         .stderr(log_file)
         // Own process group: Ctrl-C in the CLI must not take the VM down.
         .process_group(0);
     // Spawned detached rather than with -daemonize: QEMU's fork-based daemonizing
     // crashes during RAM snapshot save/restore under HVF.
-    let mut child = cmd.spawn().context("spawn qemu")?;
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut child = cmd.spawn().with_context(|| format!("spawn {program}"))?;
+    let deadline = Instant::now() + limit;
     while !inst.qmp_socket().exists() {
         if let Some(st) = child.try_wait()? {
-            let log = std::fs::read_to_string(d.join("qemu.log")).unwrap_or_default();
+            let log = std::fs::read_to_string(&log_path).unwrap_or_default();
             bail!(
-                "qemu exited while starting {} ({st}): {}",
+                "{program} exited while starting {} ({st}): {}",
                 inst.name,
                 log.trim()
             );
@@ -428,7 +578,10 @@ fn launch(
             // Don't leave a wedged QEMU holding the slot's ports and the disk.
             let _ = child.kill();
             let _ = child.wait();
-            bail!("qemu did not open its control socket for {}", inst.name);
+            bail!(
+                "{program} did not open its control socket for {}",
+                inst.name
+            );
         }
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -468,7 +621,10 @@ fn set_vnc_password(inst: &Instance) {
 
 /// Terminate QEMU immediately, without a guest shutdown.
 pub fn quit(inst: &Instance) {
-    let Some(pid) = inst.pid() else { return };
+    let Some(pid) = inst.pid() else {
+        // It may have shut itself down just now.
+        return crate::vz::settle(inst);
+    };
     let _ = Qmp::connect(inst).and_then(|mut q| q.execute("quit", None));
     let deadline = Instant::now() + Duration::from_secs(5);
     while inst.running() && Instant::now() < deadline {
@@ -478,6 +634,14 @@ pub fn quit(inst: &Instance) {
         kill(pid, 9);
         wait_gone(inst);
     }
+    wait_released(pid);
+    crate::vz::settle(inst);
+}
+
+/// Wait until the QEMU that was process `pid` has let go of its disk and ports, which the next
+/// one needs.
+fn wait_released(pid: i32) {
+    crate::host::wait_exited(pid, "qemu-system", Duration::from_secs(15));
 }
 
 /// After a SIGKILL: wait until QEMU is really gone (its disk and sockets released) before a
@@ -492,13 +656,31 @@ fn wait_gone(inst: &Instance) {
     }
 }
 
+/// Ask the guest to shut down, by its power button. macOS answers that with a question on the
+/// screen, so in QEMU it is told over SSH.
+fn ask_to_shut_down(inst: &Instance, deadline: Instant) {
+    if inst.os == Os::Macos && !inst.os.in_vz() {
+        let limit = deadline.saturating_duration_since(Instant::now());
+        // It may cut the connection before it answers.
+        let _ = crate::ops::ssh_within(inst, "sudo -n shutdown -h now", limit);
+        return;
+    }
+    let _ = Qmp::connect_until(inst, deadline)
+        .and_then(|mut q| q.execute("system_powerdown", None).map(|_| ()));
+}
+
 /// Clean ACPI shutdown, forcing QEMU to quit if the guest ignores it.
 pub fn stop(inst: &Instance) -> Result<()> {
-    let Some(pid) = inst.pid() else { return Ok(()) };
-    let _ = Qmp::connect(inst).and_then(|mut q| q.execute("system_powerdown", None));
+    let Some(pid) = inst.pid() else {
+        crate::vz::settle(inst);
+        return Ok(());
+    };
+    ask_to_shut_down(inst, Instant::now() + Duration::from_secs(20));
     let deadline = Instant::now() + Duration::from_secs(180);
     while Instant::now() < deadline {
         if !inst.running() {
+            wait_released(pid);
+            crate::vz::settle(inst);
             return Ok(());
         }
         std::thread::sleep(Duration::from_millis(500));
@@ -513,6 +695,8 @@ pub fn stop(inst: &Instance) -> Result<()> {
     if inst.running() {
         bail!("{}: QEMU would not exit", inst.name);
     }
+    wait_released(pid);
+    crate::vz::settle(inst);
     Ok(())
 }
 
@@ -520,10 +704,21 @@ pub fn stop(inst: &Instance) -> Result<()> {
 /// Reserve time for QMP quit and SIGKILL observation rather than timing out a blocking stop.
 pub fn stop_until(inst: &Instance, deadline: Instant) -> Result<()> {
     let Some(pid) = inst.pid() else { return Ok(()) };
+    // Telling macOS over SSH takes a login; a power button only a moment.
+    let ask = Duration::from_secs(if inst.os == Os::Macos && !inst.os.in_vz() {
+        15
+    } else {
+        1
+    });
     if !stop_before(
         deadline,
+        ask,
         || inst.running(),
         |command, deadline| {
+            if command == "system_powerdown" {
+                ask_to_shut_down(inst, deadline);
+                return Ok(());
+            }
             Qmp::connect_until(inst, deadline)
                 .and_then(|mut q| q.execute(command, None).map(|_| ()))
         },
@@ -539,6 +734,7 @@ pub fn stop_until(inst: &Instance, deadline: Instant) -> Result<()> {
 
 fn stop_before(
     deadline: Instant,
+    ask: Duration,
     running: impl Fn() -> bool,
     mut signal: impl FnMut(&str, Instant) -> Result<()>,
     force: impl FnOnce(),
@@ -550,10 +746,7 @@ fn stop_before(
         .checked_sub(Duration::from_secs(2))
         .unwrap_or(force_at);
     if Instant::now() < quit_at {
-        let _ = signal(
-            "system_powerdown",
-            quit_at.min(Instant::now() + Duration::from_secs(1)),
-        );
+        let _ = signal("system_powerdown", quit_at.min(Instant::now() + ask));
     }
     if wait_until(&running, quit_at) {
         return true;
@@ -676,7 +869,7 @@ impl Qmp {
         Self::connect_path_until(&inst.qmp_socket(), deadline)
     }
 
-    fn connect_path_until(path: &Path, deadline: Instant) -> Result<Self> {
+    pub(crate) fn connect_path_until(path: &Path, deadline: Instant) -> Result<Self> {
         // A local Unix-socket connect returns at once (accepted, or refused with no
         // listener); the deadline then bounds every read and write below.
         if deadline <= Instant::now() {
@@ -825,7 +1018,10 @@ mod tests {
         }
         assert_eq!(RunState::Running.as_str(), "running");
     }
-    use super::{Migration, RunState, stop_before, tso_on_every_vcpu};
+    use super::{
+        Migration, RunState, check_same_cpu, machine_sidecar, resume_machine, sidecar_text,
+        stop_before, tso_on_every_vcpu,
+    };
     use serde_json::{Value, json};
     use std::cell::{Cell, RefCell};
     use std::time::{Duration, Instant};
@@ -841,6 +1037,7 @@ mod tests {
         let forced = Cell::new(false);
         let stopped = stop_before(
             deadline,
+            Duration::from_secs(1),
             || up.get(),
             |cmd, _| {
                 sent.borrow_mut().push(cmd.to_string());
@@ -879,6 +1076,24 @@ mod tests {
             stop_with(Instant::now() + Duration::from_millis(100), &[], false),
             (false, vec![], true)
         );
+    }
+
+    #[test]
+    fn saved_memory_only_comes_back_on_the_same_processor() {
+        let state = std::env::temp_dir().join(format!("agentpc-state-{}", std::process::id()));
+        let sidecar = machine_sidecar(&state);
+        std::fs::write(&sidecar, sidecar_text("pc-q35-8.2", Some("AMD 17"))).unwrap();
+        assert_eq!(resume_machine(&state), "pc-q35-8.2");
+        check_same_cpu(&state, Some("AMD 17")).unwrap();
+        check_same_cpu(&state, None).unwrap();
+        let e = check_same_cpu(&state, Some("Intel 6")).unwrap_err();
+        assert!(e.to_string().contains("(AMD 17; this is Intel 6)"), "{e}");
+        // A Mac records the machine alone, as before.
+        std::fs::write(&sidecar, sidecar_text("virt-11.1", None)).unwrap();
+        assert_eq!(std::fs::read_to_string(&sidecar).unwrap(), "virt-11.1");
+        check_same_cpu(&state, Some("Intel 6")).unwrap();
+        std::fs::remove_file(&sidecar).unwrap();
+        check_same_cpu(&state, Some("Intel 6")).unwrap();
     }
 
     #[test]

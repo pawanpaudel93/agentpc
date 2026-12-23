@@ -3,23 +3,23 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>agentpc — Desktop VMs for AI Agents on Apple Silicon</title>
+    <title>agentpc — Desktop VMs for AI Agents on Mac and Linux</title>
     <meta
       name="description"
-      content="Run resettable Windows, Ubuntu and Arch Linux ARM desktop VMs on your Apple Silicon Mac. Connect Claude Code, Codex and other AI agents through MCP."
+      content="Run resettable Windows, Ubuntu and Arch desktop VMs on your Apple Silicon Mac or Linux computer, and macOS VMs on a Mac. Connect Claude Code, Codex and other AI agents through MCP."
     />
-    <meta property="og:title" content="agentpc — Desktop VMs for AI Agents on Apple Silicon" />
+    <meta property="og:title" content="agentpc — Desktop VMs for AI Agents on Mac and Linux" />
     <meta
       property="og:description"
-      content="Run resettable Windows, Ubuntu and Arch Linux ARM desktop VMs on your Apple Silicon Mac. Connect Claude Code, Codex and other AI agents through MCP."
+      content="Run resettable Windows, Ubuntu and Arch desktop VMs on your Apple Silicon Mac or Linux computer, and macOS VMs on a Mac. Connect Claude Code, Codex and other AI agents through MCP."
     />
     <meta property="og:type" content="website" />
     <meta property="og:image" content="https://agentpc.pawanpaudel.com.np/og.png" />
     <meta name="twitter:card" content="summary_large_image" />
     <meta property="og:url" content="https://agentpc.pawanpaudel.com.np/" />
     <link rel="canonical" href="https://agentpc.pawanpaudel.com.np/" />
-    <meta name="twitter:title" content="agentpc — Desktop VMs for AI Agents on Apple Silicon" />
-    <meta name="twitter:description" content="Run resettable Windows, Ubuntu and Arch Linux ARM desktop VMs on your Apple Silicon Mac. Connect Claude Code, Codex and other AI agents through MCP." />
+    <meta name="twitter:title" content="agentpc — Desktop VMs for AI Agents on Mac and Linux" />
+    <meta name="twitter:description" content="Run resettable Windows, Ubuntu and Arch desktop VMs on your Apple Silicon Mac or Linux computer, and macOS VMs on a Mac. Connect Claude Code, Codex and other AI agents through MCP." />
     <meta name="twitter:image" content="https://agentpc.pawanpaudel.com.np/og.png" />
     <meta property="og:image:alt" content="agentpc — desktop VMs for AI agents" />
     <meta name="theme-color" content="#1b1f4b" />
@@ -31,12 +31,12 @@
       "@context": "https://schema.org",
       "@type": "SoftwareSourceCode",
       "name": "agentpc",
-      "description": "Run resettable Windows, Ubuntu and Arch Linux ARM desktop VMs on your Apple Silicon Mac. Connect Claude Code, Codex and other AI agents through MCP.",
+      "description": "Run resettable Windows, Ubuntu and Arch desktop VMs on your Apple Silicon Mac or Linux computer, and macOS VMs on a Mac. Connect Claude Code, Codex and other AI agents through MCP.",
       "url": "https://agentpc.pawanpaudel.com.np/",
       "codeRepository": "https://github.com/pawanpaudel93/agentpc",
       "license": "https://opensource.org/license/mit",
       "programmingLanguage": "Rust",
-      "runtimePlatform": "macOS on Apple Silicon",
+      "runtimePlatform": "macOS on Apple Silicon, Linux on x86_64 and ARM64",
       "author": {
         "@type": "Person",
         "name": "Pawan Paudel",
@@ -68,11 +68,11 @@
     <main id="main">
       <section class="shell hero hero-split" id="install">
         <div class="hero-inner">
-          <p class="eyebrow">MCP server · Apple Silicon</p>
-          <h1>Windows and Linux desktop VMs for AI agents</h1>
+          <p class="eyebrow">MCP server · macOS and Linux</p>
+          <h1>Windows, macOS and Linux desktop VMs for AI agents</h1>
           <p class="hero-copy">
-            agentpc runs Windows, Ubuntu and Arch Linux ARM desktop VMs on your Mac and hands them to AI agents
-            over MCP. The agent clicks, types, runs commands and takes screenshots, then resets
+            agentpc runs Windows, Ubuntu and Arch Linux desktop VMs on your Mac or Linux computer, and macOS VMs
+            on a Mac, and hands them to AI agents over MCP. The agent clicks, types, runs commands and takes screenshots, then resets
             the VM to a clean install in seconds.
           </p>
           <div class="actions">
@@ -112,7 +112,7 @@
             <span class="copy-status" aria-live="polite"></span>
           </div>
           <p class="requirements">
-            Free and open source (MIT). Apple Silicon Mac, M1 or later. The installer adds QEMU
+            Free and open source (MIT). Apple Silicon Mac (M1 or later), or x86_64 or ARM64 Linux with KVM. The installer adds QEMU
             and registers the MCP server with the agents it finds.
           </p>
         </div>
@@ -154,7 +154,7 @@
       <section class="shell section" id="features" aria-labelledby="features-title">
         <div class="section-head">
           <h2 id="features-title">What it does</h2>
-          <p>A single Rust binary that runs VMs with QEMU on Apple's hypervisor and serves them to agents over MCP.</p>
+          <p>A single Rust binary that runs VMs with QEMU on Apple's hypervisor or Linux's KVM (macOS VMs in Apple's Virtualization framework) and serves them to agents over MCP.</p>
         </div>
         <dl class="feature-list">
           <div>
@@ -167,7 +167,7 @@
           </div>
           <div>
             <dt>Real desktops</dt>
-            <dd>Windows 11 (ARM), and Ubuntu or Arch Linux ARM with XFCE, each with a desktop-control server (cua-driver) that agents drive with clicks and keystrokes.</dd>
+            <dd>Windows 11 (ARM), macOS, and Ubuntu or Arch Linux ARM with XFCE, each with a desktop-control server (cua-driver) that agents drive with clicks and keystrokes.</dd>
           </div>
           <div>
             <dt>One MCP server</dt>
@@ -179,11 +179,11 @@
           </div>
           <div>
             <dt>Files and ports</dt>
-            <dd>Copy files and folders between your Mac and a VM, and reach a server running inside a VM from your Mac.</dd>
+            <dd>Copy files and folders between your computer and a VM, and reach a server running inside a VM from your computer.</dd>
           </div>
           <div>
             <dt>Watch along</dt>
-            <dd>Every VM has a browser viewer, so you can watch what the agent is doing, live. Use <code translate="no">--open</code> on CLI create or <code translate="no">open_in_browser: true</code> over MCP to open it in your Mac’s default browser once ready; both are opt-in.</dd>
+            <dd>Every VM has a browser viewer, so you can watch what the agent is doing, live. Use <code translate="no">--open</code> on CLI create or <code translate="no">open_in_browser: true</code> over MCP to open it in your computer’s default browser once ready; both are opt-in.</dd>
           </div>
           <div>
             <dt>x86 apps</dt>
@@ -191,7 +191,7 @@
           </div>
           <div>
             <dt>Local and private</dt>
-            <dd>Everything runs on your Mac and listens on <code translate="no">127.0.0.1</code> only. Offline VMs can't reach the internet or your Mac.</dd>
+            <dd>Everything runs on your computer and listens on <code translate="no">127.0.0.1</code> (<a href="/guide#security">one caveat</a> for macOS VMs). Offline VMs can't reach the internet or your computer.</dd>
           </div>
         </dl>
       </section>
@@ -269,14 +269,14 @@
 
       <section class="shell section" id="guests" aria-labelledby="guests-title">
         <div class="section-head">
-          <h2 id="guests-title">Windows, Ubuntu and Arch Linux ARM desktops</h2>
+          <h2 id="guests-title">Windows, macOS, Ubuntu and Arch Linux ARM desktops</h2>
           <p>Every VM is a copy-on-write clone of a read-only image, so it starts from a clean install and costs only a few MB.</p>
         </div>
         <div class="grid two">
           <div class="card">
             <p class="card-kicker" translate="no">ubuntu · ubuntu-22.04 · ubuntu-x86apps · arch · arch-x86apps</p>
             <h3>Ubuntu and Arch Linux ARM</h3>
-            <p>XFCE on X11, and every Ubuntu and Arch image downloads on first use (building locally only if the download fails). Ubuntu comes with Google Chrome for the browser tools (~1.2 GB download); <code translate="no">arch</code> comes with Chromium and pacman. <code translate="no">ubuntu-x86apps</code> and <code translate="no">arch-x86apps</code> also run x86_64 and i386 Linux programs and amd64 containers, through FEX.</p>
+            <p>XFCE on X11, and every Ubuntu and Arch image downloads on first use (built locally if the download fails, and on x86_64 Linux). Ubuntu comes with Google Chrome for the browser tools (~1.2 GB download); <code translate="no">arch</code> comes with Chromium and pacman. <code translate="no">ubuntu-x86apps</code> and <code translate="no">arch-x86apps</code> also run x86_64 and i386 Linux programs and amd64 containers, through FEX.</p>
             <pre class="terminal"><code translate="no"><span class="prompt">$ </span>agentpc create ubuntu</code></pre>
             <div class="stat-row">
               <div><strong>~1 s</strong><span>to a new VM</span></div>
@@ -287,13 +287,25 @@
           <div class="card">
             <p class="card-kicker" translate="no">windows (11-25h2) · windows-11-24h2 · windows-11-23h2</p>
             <h3>Windows 11 ARM</h3>
-            <p>Built once on your Mac from Microsoft's official ISO, since Windows images can't be redistributed. Includes Edge, and x64 apps run through Windows' Prism emulation.</p>
+            <p>Built once on your computer from Microsoft's official ISO, since Windows images can't be redistributed. Includes Edge, and x64 apps run through Windows' Prism emulation (directly on x86_64 Linux).</p>
             <pre class="terminal"><code translate="no"><span class="prompt">$ </span>agentpc image build windows  <span class="comment"># once, ~12 min</span>
 <span class="prompt">$ </span>agentpc create windows</code></pre>
             <div class="stat-row">
               <div><strong>~4 s</strong><span>to a new VM</span></div>
               <div><strong>8 GB</strong><span>RAM per VM</span></div>
               <div><strong>PowerShell</strong><span>over SSH</span></div>
+            </div>
+          </div>
+          <div class="card">
+            <p class="card-kicker" translate="no">macos (your Mac's release) · macos-26 · macos-15</p>
+            <h3>macOS (experimental)</h3>
+            <p>Built once on your Mac from Apple's own restore image, in Apple's Virtualization framework. Includes Safari and Google Chrome. Apple allows two running macOS VMs per Mac. Tested with macOS 15 so far.</p>
+            <pre class="terminal"><code translate="no"><span class="prompt">$ </span>agentpc image build macos  <span class="comment"># once, ~11 min</span>
+<span class="prompt">$ </span>agentpc create macos</code></pre>
+            <div class="stat-row">
+              <div><strong>2</strong><span>running VMs at most</span></div>
+              <div><strong>8 GB</strong><span>RAM per VM</span></div>
+              <div><strong>bash</strong><span>over SSH</span></div>
             </div>
           </div>
         </div>

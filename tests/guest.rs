@@ -106,6 +106,84 @@ fn the_linux_flush_is_sync_and_parses() {
 }
 
 #[test]
+fn the_macos_flush_waits_for_the_data_volume() {
+    let out = Command::new("bash")
+        .args(["-n", "-c", MACOS_FLUSH])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    // _IOW('A', 1, uint32_t): an ioctl that copies 4 bytes in.
+    let sync_volume = 0x8000_0000u32 | 4 << 16 | u32::from(b'A') << 8 | 1;
+    assert!(MACOS_FLUSH.contains(&format!("{sync_volume:#x}")));
+    assert!(MACOS_FLUSH.contains(r#""/System/Volumes/Data""#));
+    // Its perl really runs, up to the kernel's answer: the number is another call here, whose
+    // failure perl reports as its own only if it got that far. On a Mac it needs root.
+    if Command::new("perl").arg("-v").output().is_ok() {
+        let home = tempdir();
+        let script = MACOS_FLUSH
+            .strip_prefix("sudo -n /usr/bin/")
+            .expect("sudo runs perl");
+        let out = bash(&home.0, script);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success() || err.starts_with("sync: "), "{out:?}");
+    }
+}
+
+/// A framework as an app holds it: its links are what its signature covers.
+fn framework(at: &Path) {
+    std::fs::create_dir_all(at.join("Versions/A")).unwrap();
+    std::fs::write(at.join("Versions/A/F"), "code").unwrap();
+    std::os::unix::fs::symlink("A", at.join("Versions/Current")).unwrap();
+    std::os::unix::fs::symlink("Versions/Current/F", at.join("F")).unwrap();
+}
+
+fn is_framework(at: &Path) {
+    let link = |p: &str| std::fs::read_link(at.join(p)).unwrap_or_else(|e| panic!("{p}: {e}"));
+    assert_eq!(link("Versions/Current"), Path::new("A"));
+    assert_eq!(link("F"), Path::new("Versions/Current/F"));
+    assert_eq!(std::fs::read_to_string(at.join("F")).unwrap(), "code");
+}
+
+#[test]
+fn folders_go_to_and_from_macos_with_their_links() {
+    let home = tempdir();
+    let home = &home.0;
+    let odd = "It's -a $HOME \"dir\"";
+    framework(&home.join(odd));
+    let copy = |from: &str, to: &str, name: &str| {
+        let script = format!(
+            "cd \"$HOME\"; ( {} ) | ( {} )",
+            pack_folder(from),
+            unpack_folder(to, name)
+        );
+        bash(home, &script)
+    };
+    // As a new folder, then into that one under its name; from the home folder and by full path.
+    for (from, to, name, made) in [
+        (odd, "new one", "F", "new one"),
+        (odd, "~/new one", "In.framework", "new one/In.framework"),
+        ("~/new one/In.framework", "-dash", "F", "-dash"),
+        ("-dash", "-dash/", "It's", "-dash/It's"),
+        (&home.join(odd).to_string_lossy(), "empty/", "", "empty"),
+    ] {
+        let out = copy(from, to, name);
+        assert!(out.status.success(), "{from} to {to}: {out:?}");
+        is_framework(&home.join(made));
+    }
+    // Copied again: the links stay links.
+    assert!(copy(odd, "~/new one", "In.framework").status.success());
+    is_framework(&home.join("new one/In.framework"));
+    // A parent that isn't there fails, as with scp.
+    assert!(!copy(odd, "no/such/place", "F").status.success());
+    assert!(!home.join("no").exists());
+
+    for (path, folder) in [(odd, true), ("~", true), ("", true), ("nothing", false)] {
+        let out = bash(home, &format!("cd \"$HOME\"; {}", is_folder(path)));
+        assert_eq!(out.status.success(), folder, "{path:?}");
+    }
+}
+
+#[test]
 fn the_windows_flush_parses() {
     if !have_pwsh() {
         return;

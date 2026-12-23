@@ -18,7 +18,9 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 
-use crate::execution::{linux_own, linux_own_by, windows_own, windows_own_by};
+use crate::execution::{
+    MACOS_BOOT, linux_own, linux_own_by, macos_own_by, windows_own, windows_own_by,
+};
 
 /// Layout version of [`JobStatus`]; bumped only for incompatible changes.
 pub const SCHEMA_VERSION: u32 = 1;
@@ -588,7 +590,12 @@ pub fn vm_generation(dir: &Path, slot: u16) -> String {
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
             .map_or(0, |d| d.as_secs())
     };
-    let disk = dir.join("disk.qcow2");
+    // A macOS VM's disk is a raw image.
+    let disk = ["disk.qcow2", "disk.img"]
+        .map(|n| dir.join(n))
+        .into_iter()
+        .find(|p| p.exists())
+        .unwrap_or_else(|| dir.join("disk.qcow2"));
     let ino = std::fs::metadata(&disk).map_or(0, |m| m.ino());
     format!("{slot}:{}:{ino}:{}", birth(dir), birth(&disk))
 }
@@ -1235,7 +1242,7 @@ p=$(cat $d/__ID__.pid 2>/dev/null); case $p in ''|*[!0-9]*) p= ;; esac
 __OWN__
 x=; [ -f $d/__ID__.exit ] && x=$(tr -d ' \r\n\t' < $d/__ID__.exit 2>/dev/null)
 __XCHECK__
-boot=$(cat __BOOT__ 2>/dev/null)
+boot=$(__BOOT__)
 emit boot "$boot"
 __STATE__
 if [ $fg = 1 ]; then emit log none; emit end ok; exit 0; fi
@@ -1275,7 +1282,37 @@ pub fn linux_script(id: u64, q: &Query) -> String {
     linux_script_with(id, q, &LinuxPaths::default())
 }
 
+/// GNU tools the shared scripts call, on top of what macOS has.
+const MACOS_TOOLS: &str = r#"stat() {
+  local l= f; if [ "$1" = -L ]; then l=-L; shift; fi
+  case $2 in %s) f=%z ;; %d:%i) f=%d:%i ;; %Y) f=%m ;; *) return 1 ;; esac
+  /usr/bin/stat $l -f "$f" "$3"
+}
+sha256sum() { if [ -x /usr/bin/shasum ]; then /usr/bin/shasum -a 256; else /sbin/sha256sum; fi; }
+base64() { /usr/bin/base64; }
+"#;
+
+/// get_job_status's bash for macOS: the Linux script on macOS's tools. The log is read by
+/// name (there, reopening a descriptor shares its position), so a log replaced during the
+/// read itself is noticed at the next one.
+pub fn macos_script(id: u64, q: &Query) -> String {
+    MACOS_TOOLS.to_string()
+        + &job_script(id, q, &macos_own_by(&id.to_string()), MACOS_BOOT, r#""$f""#)
+}
+
 pub fn linux_script_with(id: u64, q: &Query, paths: &LinuxPaths) -> String {
+    job_script(
+        id,
+        q,
+        &linux_own(id),
+        &format!("cat {} 2>/dev/null", token_path(&paths.boot_id)),
+        &token_path(&paths.fd),
+    )
+}
+
+/// The script, given its guest's ways to recognize the job's process (shell function `own`),
+/// to print the boot's id, and to name the log opened on descriptor 3.
+fn job_script(id: u64, q: &Query, own: &str, boot: &str, fd: &str) -> String {
     let cap = q.cap.to_string();
     let section = match &q.mode {
         Mode::Tail => fill(LINUX_TAIL, &[("__CAP__", &cap)]),
@@ -1297,14 +1334,14 @@ pub fn linux_script_with(id: u64, q: &Query, paths: &LinuxPaths) -> String {
     fill(
         LINUX_HEAD,
         &[
-            ("__OWN__", &linux_own(id)),
+            ("__OWN__", own),
             ("__XCHECK__", LINUX_XCHECK),
             (
                 "__STATE__",
                 &fill(LINUX_STATE, &[("__ID__", &id.to_string())]),
             ),
-            ("__BOOT__", &token_path(&paths.boot_id)),
-            ("__FD__", &token_path(&paths.fd)),
+            ("__BOOT__", boot),
+            ("__FD__", fd),
             ("__CAP__", &cap),
             ("__ID__", &id.to_string()),
             ("__SECTION__", &section),
@@ -2469,10 +2506,19 @@ emit end ok"#;
 /// list_jobs's bash. It only reads: no file is created, changed or removed, and no launch
 /// script or log is opened.
 pub fn linux_list_script(q: &ListQuery) -> String {
+    list_script(q, &linux_own_by("$id"))
+}
+
+/// `linux_list_script` for macOS.
+pub fn macos_list_script(q: &ListQuery) -> String {
+    MACOS_TOOLS.to_string() + &list_script(q, &macos_own_by("$id"))
+}
+
+fn list_script(q: &ListQuery, own: &str) -> String {
     fill(
         LINUX_LIST,
         &[
-            ("__OWN__", &linux_own_by("$id")),
+            ("__OWN__", own),
             ("__XCHECK__", LINUX_XCHECK),
             ("__STATE__", &fill(LINUX_STATE, &[("__ID__", "$id")])),
             ("__SCAN__", &q.scan_max.to_string()),
@@ -2714,20 +2760,22 @@ mod tests {
     #[test]
     fn the_vm_generation_follows_the_disk_not_the_name() {
         let dir = std::env::temp_dir().join(format!("agentpc-gen-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("disk.qcow2"), b"a").unwrap();
-        let g1 = vm_generation(&dir, 3);
-        assert_eq!(g1, vm_generation(&dir, 3), "stable while nothing changes");
-        // A reset or restore swaps the disk file for a new one.
-        std::fs::write(dir.join("new.qcow2"), b"b").unwrap();
-        std::fs::rename(dir.join("new.qcow2"), dir.join("disk.qcow2")).unwrap();
-        assert_ne!(g1, vm_generation(&dir, 3));
-        assert!(
-            vm_generation(&dir, 3)
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == ':')
-        );
+        for disk in ["disk.qcow2", "disk.img"] {
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(disk), b"a").unwrap();
+            let g1 = vm_generation(&dir, 3);
+            assert_eq!(g1, vm_generation(&dir, 3), "stable while nothing changes");
+            // A reset or restore swaps the disk file for a new one.
+            std::fs::write(dir.join("new"), b"b").unwrap();
+            std::fs::rename(dir.join("new"), dir.join(disk)).unwrap();
+            assert_ne!(g1, vm_generation(&dir, 3), "{disk}");
+            assert!(
+                vm_generation(&dir, 3)
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == ':')
+            );
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3288,7 +3336,9 @@ mod tests {
         // The only thing it takes from the execution module is the read-only liveness check.
         assert_eq!(prod.matches("crate::execution").count(), 1);
         assert!(prod.contains(
-            "use crate::execution::{linux_own, linux_own_by, windows_own, windows_own_by};"
+            "use crate::execution::{
+    MACOS_BOOT, linux_own, linux_own_by, macos_own_by, windows_own, windows_own_by,
+};"
         ));
     }
 

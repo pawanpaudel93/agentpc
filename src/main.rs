@@ -1,10 +1,13 @@
-//! agentpc: instant, resettable Windows, Ubuntu and Arch Linux ARM desktop VMs for AI agents on Apple Silicon Macs.
+//! agentpc: instant, resettable Windows, macOS, Ubuntu and Arch Linux ARM desktop VMs for AI agents on Apple Silicon Macs and Linux computers.
 
 mod execution;
 mod guest;
+mod host;
 mod image;
 mod instance;
 mod jobs;
+mod macos;
+mod macos_x86;
 mod mcp;
 mod ops;
 mod qemu;
@@ -13,6 +16,7 @@ mod registry;
 mod setup;
 mod update;
 mod viewer;
+mod vz;
 
 use std::path::PathBuf;
 
@@ -35,7 +39,7 @@ macro_rules! log {
 #[command(
     name = "agentpc",
     version,
-    about = "Instant, resettable Windows, Ubuntu and Arch Linux ARM desktops for AI agents"
+    about = "Instant, resettable Windows, macOS, Ubuntu and Arch Linux ARM desktops for AI agents"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -47,7 +51,7 @@ enum Cmd {
     /// Create a VM from an image and boot it (default name: <os>-<n>); gets the image if
     /// missing. With --from, from a checkpoint of another VM instead (it boots cold)
     Create {
-        /// ubuntu, windows, arch, or a version: ubuntu-22.04, ubuntu-x86apps, arch-x86apps, windows-11-23h2 (see image build --help). Optional with --from (then it must be the source's image)
+        /// ubuntu, windows, macos, arch, or a version: ubuntu-22.04, ubuntu-x86apps, arch-x86apps, windows-11-23h2, macos-15 (see image build --help). Optional with --from (then it must be the source's image)
         #[arg(required_unless_present = "from")]
         image: Option<String>,
         /// VM name: up to 64 letters, digits, . - _ (default: <os>-<n>)
@@ -58,16 +62,16 @@ enum Cmd {
         /// Make the VM from checkpoint <vm>/<label>: a copy of its disk, booted cold; its memory, port forwards and job records are not carried over
         #[arg(long, value_name = "VM/LABEL")]
         from: Option<String>,
-        /// Memory in GB (default 8 Windows, 4 Ubuntu and Arch); a non-default size cold-boots
+        /// Memory in GB (default 8 Windows and macOS, 4 Ubuntu and Arch); a non-default size cold-boots
         #[arg(long)]
         memory: Option<u32>,
         /// CPUs (default 4); a non-default count cold-boots
         #[arg(long)]
         cpus: Option<u32>,
-        /// No internet or access to this Mac (SSH, the viewer and forwarded ports still work)
+        /// No internet or access to this computer (SSH, the viewer and forwarded ports still work)
         #[arg(long)]
         offline: bool,
-        /// Open the ready VM's desktop viewer in this Mac's default browser
+        /// Open the ready VM's desktop viewer in this computer's default browser
         #[arg(long, visible_alias = "open-in-browser")]
         open: bool,
     },
@@ -132,7 +136,7 @@ enum Cmd {
         /// Checkpoint name (agentpc info <name> lists them)
         label: String,
     },
-    /// Shell into a VM, or run a command (PowerShell on Windows, bash on Ubuntu and Arch)
+    /// Shell into a VM, or run a command (PowerShell on Windows, bash on macOS, Ubuntu and Arch)
     Ssh {
         /// VM name
         name: String,
@@ -140,11 +144,11 @@ enum Cmd {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         command: Vec<String>,
     },
-    /// Copy files between this Mac and a VM: `agentpc cp ./app.msi windows-1:Downloads/`
+    /// Copy files between this computer and a VM: `agentpc cp ./app.msi windows-1:Downloads/`
     Cp {
-        /// Source: a path on this Mac, or <vm>:<path>
+        /// Source: a path on this computer, or <vm>:<path>
         src: String,
-        /// Destination: a path on this Mac, or <vm>:<path>
+        /// Destination: a path on this computer, or <vm>:<path>
         dst: String,
     },
     /// Forward 127.0.0.1:<host_port> to a port inside a running VM (free port if omitted).
@@ -154,7 +158,7 @@ enum Cmd {
         name: String,
         /// Port a server listens on inside the VM (omit with --list/--rm)
         guest_port: Option<u16>,
-        /// Port on this Mac (default: a free one)
+        /// Port on this computer (default: a free one)
         host_port: Option<u16>,
         /// List this VM's active forwards instead of adding one
         #[arg(long)]
@@ -193,8 +197,8 @@ enum Cmd {
     },
     /// Free disk space: downloaded ISOs and cloud images, and leftovers of interrupted work
     ///
-    /// Removes downloads fetched again when needed (Windows ISOs, cloud images, virtio drivers,
-    /// the Arch Linux ARM tarball), leftovers of interrupted builds, pulls, pushes and
+    /// Removes downloads fetched again when needed (Windows ISOs, macOS restore images, cloud
+    /// images, virtio drivers, the Arch Linux ARM tarball), leftovers of interrupted builds, pulls, pushes and
     /// checkpoints, and other agentpc versions' TSO libraries. Never touches images or VMs, and
     /// keeps what a running build, pull or push is using; lists images no VM uses.
     Clean {
@@ -218,7 +222,7 @@ enum Cmd {
         #[arg(long)]
         check: bool,
     },
-    /// Check prerequisites: Apple Silicon, macOS and QEMU versions, free disk, images
+    /// Check prerequisites: processor and system, virtualization, QEMU version, free disk, images
     Doctor,
     /// Print a shell completion script: agentpc completions zsh > ~/.zfunc/_agentpc
     Completions {
@@ -227,36 +231,61 @@ enum Cmd {
     },
     #[command(name = "__viewer", hide = true)]
     Viewer,
+    /// Run a macOS VM (its background process, see `vz`)
+    #[command(name = vz::RUN_COMMAND, hide = true)]
+    VzRun {
+        dir: PathBuf,
+        #[arg(long)]
+        state: Option<PathBuf>,
+        #[arg(long, conflicts_with = "state")]
+        recovery: bool,
+        #[arg(long, conflicts_with_all = ["state", "recovery"])]
+        provision: bool,
+    },
+    #[command(name = vz::INSTALL_COMMAND, hide = true)]
+    VzInstall {
+        dir: PathBuf,
+        ipsw: PathBuf,
+        disk_gb: u64,
+    },
+    #[command(name = vz::RESTORE_IMAGE_COMMAND, hide = true)]
+    VzRestoreImage { ipsw: Option<PathBuf> },
 }
 
 #[derive(Subcommand)]
 enum ImageCmd {
     /// Build an image locally by installing the OS (Ubuntu ~3 min, Arch ~6 min, ubuntu-x86apps ~8 min,
-    /// arch-x86apps ~10 min, Windows ~12 min)
+    /// arch-x86apps ~10 min, Windows ~12 min, macOS ~11 min)
     #[command(after_help = "\
 Images are <os>-<version>; a bare os means the default version.
   ubuntu-<release>            any release at cloud-images.ubuntu.com/releases (default 24.04)
-  ubuntu-<release>-x86apps    also runs x86_64/i386 Linux programs, through FEX (22.04, 24.04)
+  ubuntu-<release>-x86apps    also runs x86_64/i386 Linux programs, through FEX (22.04, 24.04; ARM64 only)
   windows-11-25h2             Windows 11 25H2 Home/Pro (default: windows, windows-11)
-  windows-11-24h2             Windows 11 24H2 Home/Pro (archive mirror)
-  windows-11-23h2             Windows 11 23H2 Home/Pro (archive mirror)
+  windows-11-24h2             Windows 11 24H2 Home/Pro (archive mirror; x86_64 Linux needs --iso)
+  windows-11-23h2             Windows 11 23H2 Home/Pro (archive mirror; x86_64 Linux needs --iso)
+  macos-<major>               macOS 14 or newer, no newer than this Mac's (default: this Mac's release; on Linux 15 or 26, default 15)
   arch-rolling                Arch Linux ARM (default: arch), installed from an Ubuntu helper VM
-  arch-rolling-x86apps        Arch that also runs x86_64/i386 Linux programs, through FEX (arch-x86apps)
+  arch-rolling-x86apps        Arch that also runs x86_64/i386 Linux programs, through FEX (arch-x86apps; ARM64 only)
 Dated builds (ubuntu-24.04-YYYYMMDD, arch-rolling-x86apps-YYYYMMDD, ...) can only be pulled.
 Build and rm refuse while a running build uses the image (an Arch build runs in a clone of
 the Ubuntu image); rm also while a pull or snapshot of it runs.
 ISOs are checksum-verified. --iso installs your own: it must match a release name above,
-or use any other name (windows-custom).")]
+or use any other name (windows-custom). For macOS it is a restore image (.ipsw) of that release
+(on Linux, its Recovery: BaseSystem.dmg).")]
     Build {
-        /// Image to build, e.g. ubuntu, ubuntu-22.04, ubuntu-x86apps, arch, arch-x86apps, windows, windows-11-24h2
+        /// Image to build, e.g. ubuntu, ubuntu-22.04, ubuntu-x86apps, arch, arch-x86apps, windows, windows-11-24h2, macos
         image: String,
-        /// Windows ARM64 ISO to install from (default: $WIN_ISO, an earlier download,
-        /// a Home/Pro ISO of that release in ~/Downloads, else download it)
+        /// Windows ISO for this computer's processor type to install from (default: $WIN_ISO, an earlier download,
+        /// a Home/Pro ISO of that release in ~/Downloads, else download it), or macOS restore
+        /// image (.ipsw; default: an earlier download, else Apple's)
         #[arg(long)]
         iso: Option<PathBuf>,
+        /// macOS on Linux: you have read Apple's license and may run macOS on this computer
+        #[arg(long)]
+        accept_apple_license: bool,
     },
     /// Download a published image, e.g. ubuntu-22.04, ubuntu-x86apps, arch or arch-x86apps
-    /// (Windows can't be redistributed); pulling again after a failure resumes it
+    /// (Windows and macOS can't be redistributed); pulling again after a failure resumes it
     Pull {
         /// Image, e.g. ubuntu, ubuntu-22.04, ubuntu-x86apps, arch, arch-x86apps, or a pinned
         /// build such as ubuntu-24.04-YYYYMMDD or arch-rolling-YYYYMMDD
@@ -341,7 +370,7 @@ fn run(cli: Cli) -> Result<()> {
                 }
                 None => {
                     let image = image.context(
-                        "an image is required (ubuntu, windows, arch, ...) unless --from is given",
+                        "an image is required (ubuntu, windows, macos, arch, ...) unless --from is given",
                     )?;
                     ops::create(
                         &Image::resolve(&image)?,
@@ -428,7 +457,18 @@ fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Cmd::Image(cmd) => match cmd {
-            ImageCmd::Build { image: i, iso } => image::build(&i.parse()?, iso),
+            ImageCmd::Build {
+                image: i,
+                iso,
+                accept_apple_license,
+            } => {
+                let image: Image = i.parse()?;
+                if image.os == instance::Os::Macos && !host::MACOS {
+                    image::check_buildable(&image)?;
+                    macos_x86::require_consent(&image, accept_apple_license)?;
+                }
+                image::build(&image, iso)
+            }
             ImageCmd::Pull { image: i } => registry::pull(&i.parse()?),
             ImageCmd::Push { image: i } => registry::push(&i.parse()?),
             ImageCmd::Ls => out(image::list()),
@@ -462,6 +502,21 @@ fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Cmd::Viewer => viewer::serve(),
+        Cmd::VzRun {
+            dir,
+            state,
+            recovery,
+            provision,
+        } => {
+            let boot = match (recovery, provision) {
+                (true, _) => vz::Boot::Recovery,
+                (_, true) => vz::Boot::Provision,
+                _ => vz::Boot::Normal,
+            };
+            vz::run_main(&dir, state.as_deref(), boot)
+        }
+        Cmd::VzInstall { dir, ipsw, disk_gb } => vz::install_main(&dir, &ipsw, disk_gb),
+        Cmd::VzRestoreImage { ipsw } => vz::restore_image_main(ipsw.as_deref()),
     }
 }
 
@@ -486,7 +541,7 @@ fn ensure_path() {
     unsafe { std::env::set_var("PATH", dirs.join(":")) };
 }
 
-/// `agentpc cp` endpoints: `<vm>:<path>` inside a VM, anything else on this Mac.
+/// `agentpc cp` endpoints: `<vm>:<path>` inside a VM, anything else on this computer.
 fn copy(src: &str, dst: &str) -> Result<String> {
     let guest = |arg: &str| {
         arg.split_once(':')

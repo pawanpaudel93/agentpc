@@ -6,12 +6,12 @@
     <title>VM Installation, Networking and Troubleshooting | agentpc</title>
     <meta
       name="description"
-      content="Install agentpc on Apple Silicon and learn about VM images, Windows setup, Linux x86 apps, networking, security and troubleshooting."
+      content="Install agentpc on a Mac or Linux and learn about VM images, Windows setup, Linux x86 apps, networking, security and troubleshooting."
     />
     <meta property="og:title" content="VM Installation, Networking and Troubleshooting | agentpc" />
     <meta
       property="og:description"
-      content="Install agentpc on Apple Silicon and learn about VM images, Windows setup, Linux x86 apps, networking, security and troubleshooting."
+      content="Install agentpc on a Mac or Linux and learn about VM images, Windows setup, Linux x86 apps, networking, security and troubleshooting."
     />
     <meta property="og:type" content="website" />
     <meta property="og:image" content="https://agentpc.pawanpaudel.com.np/og.png" />
@@ -19,7 +19,7 @@
     <meta property="og:url" content="https://agentpc.pawanpaudel.com.np/guide" />
     <link rel="canonical" href="https://agentpc.pawanpaudel.com.np/guide" />
     <meta name="twitter:title" content="VM Installation, Networking and Troubleshooting | agentpc" />
-    <meta name="twitter:description" content="Install agentpc on Apple Silicon and learn about VM images, Windows setup, Linux x86 apps, networking, security and troubleshooting." />
+    <meta name="twitter:description" content="Install agentpc on a Mac or Linux and learn about VM images, Windows setup, Linux x86 apps, networking, security and troubleshooting." />
     <meta name="twitter:image" content="https://agentpc.pawanpaudel.com.np/og.png" />
     <meta property="og:image:alt" content="agentpc — desktop VMs for AI agents" />
     <meta name="theme-color" content="#1b1f4b" />
@@ -104,11 +104,11 @@
                 <tr><th>Requirement</th><th>Details</th></tr>
               </thead>
               <tbody>
-                <tr><td>Hardware</td><td>Apple Silicon Mac, M1 or later (tested on M4).</td></tr>
-                <tr><td>macOS</td><td>A version QEMU supports: the current one and, for up to two years, the previous one (tested on macOS 15).</td></tr>
-                <tr><td>Runtime</td><td>QEMU from Homebrew. The installer handles it, installing Homebrew too if needed.</td></tr>
-                <tr><td>Memory</td><td>4 GB per running Ubuntu or Arch VM, 8 GB per running Windows VM.</td></tr>
-                <tr><td>Disk</td><td>~10 GB per Ubuntu or Arch image, ~30 GB per Windows image, each including its snapshot.</td></tr>
+                <tr><td>Hardware</td><td>Apple Silicon Mac, M1 or later (tested on M4), or an x86_64 or ARM64 Linux computer with KVM (tested on x86_64).</td></tr>
+                <tr><td>macOS version</td><td>On a Mac: a version QEMU supports: the current one and, for up to two years, the previous one (tested on macOS 15).</td></tr>
+                <tr><td>Runtime</td><td>QEMU, from Homebrew on a Mac (the installer adds Homebrew too if needed) or the distribution's packages on Linux (8.2 or newer). The installer handles it.</td></tr>
+                <tr><td>Memory</td><td>4 GB per running Ubuntu or Arch VM, 8 GB per running Windows or macOS VM.</td></tr>
+                <tr><td>Disk</td><td>~10 GB per Ubuntu or Arch image, ~30 GB per Windows image, each including its snapshot. A macOS build needs ~70 GB free, ~18 GB of it for the download, which stays in the cache, on an APFS volume.</td></tr>
               </tbody>
             </table>
           </section>
@@ -122,7 +122,7 @@
             <ol>
               <li>downloads the latest release and verifies its checksum,</li>
               <li>installs <code translate="no">agentpc</code> to <code translate="no">~/.local/bin</code> (no <code translate="no">sudo</code>) and adds it to your <code translate="no">PATH</code>,</li>
-              <li>installs QEMU with Homebrew if it's missing (installing Homebrew first if needed, which asks for your password once),</li>
+              <li>installs QEMU if it's missing: on a Mac with Homebrew (installing that first if needed, which asks for your password once), on Linux with apt, dnf, pacman or zypper,</li>
               <li>registers the MCP server with the agents it finds,</li>
               <li>checks everything with <code translate="no">agentpc doctor</code>.</li>
             </ol>
@@ -180,11 +180,15 @@
                 </tr>
                 <tr>
                   <td><code translate="no">windows-11-24h2</code>, <code translate="no">windows-11-23h2</code></td>
-                  <td>Earlier Windows 11 releases. <code translate="no">image build windows-11-23h2</code>.</td>
+                  <td>Earlier Windows 11 releases. <code translate="no">image build windows-11-23h2</code> (on x86_64 Linux with <code translate="no">--iso &lt;path&gt;</code>).</td>
                 </tr>
                 <tr>
                   <td><code translate="no">windows-&lt;name&gt;</code></td>
-                  <td>Your own Windows 11 ARM64 Home/Pro ISO. <code translate="no">image build windows-&lt;name&gt; --iso &lt;path&gt;</code>.</td>
+                  <td>Your own Windows 11 Home/Pro ISO, for your computer's processor type. <code translate="no">image build windows-&lt;name&gt; --iso &lt;path&gt;</code>.</td>
+                </tr>
+                <tr>
+                  <td><code translate="no">macos</code>, <code translate="no">macos-26</code>, <code translate="no">macos-15</code></td>
+                  <td>Experimental. Apple's restore image of that macOS release (14 or newer, no newer than your Mac's; a bare <code translate="no">macos</code> is your Mac's own). <code translate="no">image build macos</code>, ~11 min plus the ~18 GB download, or <code translate="no">--iso &lt;file&gt;.ipsw</code>. Can't be redistributed, so there is no pull or push. On x86_64 Linux it hasn't been tried with real macOS yet; there it is macOS 15 by default, runs in QEMU and also needs <code translate="no">--accept-apple-license</code> and a key from your own Apple computer (see the README); ARM64 Linux can't build it.</td>
                 </tr>
               </tbody>
             </table>
@@ -217,15 +221,15 @@
           <section class="doc-section" id="how">
             <h2>How it works</h2>
             <ul>
-              <li><strong>Hypervisor.</strong> VMs run in QEMU on Apple's Hypervisor.framework, natively on Apple Silicon.</li>
+              <li><strong>Hypervisor.</strong> VMs run in QEMU on Apple's Hypervisor.framework on a Mac and on KVM on Linux, natively on the computer's own processor type. macOS guests on a Mac use Apple's Virtualization framework in a helper process that takes QEMU's place, on the same network and ports.</li>
               <li><strong>Instant start.</strong> After building or downloading an image, agentpc boots it once, waits until the desktop and its control server are running, and saves the VM's memory. New VMs resume from that state instead of booting: ~1 s / ~4 s instead of ~14 s / ~25 s.</li>
-              <li><strong>Checkpoints.</strong> A checkpoint pauses the VM for a few seconds, writes its memory to a file and clones its disk with an APFS copy-on-write clone.</li>
+              <li><strong>Checkpoints.</strong> A checkpoint pauses the VM for a few seconds, writes its memory to a file and clones its disk copy-on-write (APFS, Btrfs, XFS). On ext4 the disk is copied in full, which takes longer and more space.</li>
               <li><strong>VMs from a checkpoint.</strong> <code translate="no">create_vm</code> with <code translate="no">from_checkpoint</code> (CLI <code translate="no">--from</code>) clones a checkpoint's disk into a new, independent VM and boots it cold; agentpc first deletes its own job records in that guest, so the new VM starts with none. Prepare a VM once and checkpoint it: <code translate="no">restore_vm</code> per task is fastest (same VM), <code translate="no">from_checkpoint</code> gives independent copies.</li>
               <li><strong>Snapshots stay local.</strong> A memory snapshot depends on the Mac's chip and QEMU version, so only the disk is published; the snapshot is recaptured after each pull (about a minute).</li>
               <li><strong>Image distribution.</strong> Ubuntu and Arch images are OCI artifacts on GitHub Container Registry: a compressed qcow2 split into 64 MB parts, downloaded in parallel and checksum-verified. A pull checks free disk space first; an interrupted one keeps its verified parts, and pulling again resumes from them. Every layer and the image config are checked against their manifest digest and size, and the joined disk must pass <code translate="no">qemu-img check</code> before it replaces the current image.</li>
               <li><strong>Dated image tags.</strong> An <code translate="no">image push</code> updates rolling tags but preserves an existing <code translate="no">…-YYYYMMDD</code> tag. A refreshed rolling image can therefore differ from the dated build. Publishers on different machines must serialize pushes for a new date unless the registry enforces immutable tags.</li>
               <li><strong>Pinned downloads.</strong> What an image build fetches is pinned and verified: FEX by tag and commit, the Ubuntu and Arch x86 root filesystems and cua-driver's installers and binaries by SHA-256, the Arch Linux ARM tarball by its signature, and Chrome from Google's signed apt repository. Builds and snapshots check that the guest runs the pinned cua-driver.</li>
-              <li><strong>Agent-ready guests.</strong> Each snapshot capture turns off what interrupts unattended work (SmartScreen, updates, first-run pop-ups, Ubuntu's background apt jobs, Arch's pacman timers) and installs Chrome on Ubuntu.</li>
+              <li><strong>Agent-ready guests.</strong> Each snapshot capture turns off what interrupts unattended work (SmartScreen, updates, first-run pop-ups, Ubuntu's background apt jobs, Arch's pacman timers, macOS's automatic updates, security ones included, and its screen lock) and installs Chrome on Ubuntu.</li>
               <li><strong>Arch build.</strong> A clone of the Ubuntu image installs the Arch Linux ARM tarball onto a blank second disk (systemd-boot, XFCE, Chromium, cua-driver); that disk becomes the image. The verified tarball is cached in <code translate="no">~/.agentpc/cache/alarm</code> for the next build.</li>
               <li><strong>x86apps build.</strong> FEX (pinned by tag and commit) is built from source as a static-pie, with a patch so x86 containers work, plus an x86 root filesystem: Ubuntu's as a squashfs the kernel mounts at boot, Arch Linux's unpacked so <code translate="no">fex-pacman</code> can add to it. QEMU for these VMs turns on the CPU's TSO mode (macOS 15+); agentpc tells FEX after each boot whether it got it.</li>
             </ul>
@@ -244,7 +248,7 @@
               <tbody>
                 <tr>
                   <td>A VM server from the Mac</td>
-                  <td><code translate="no">agentpc forward &lt;name&gt; &lt;guest-port&gt;</code> (MCP: <code translate="no">forward_port</code>), then connect to <code translate="no">127.0.0.1:&lt;host-port&gt;</code>. Works for servers bound to the guest's own <code translate="no">127.0.0.1</code>; the Windows firewall doesn't apply. For a UDP server add <code translate="no">--udp</code> (MCP: <code translate="no">protocol: "udp"</code>); it must listen on <code translate="no">0.0.0.0</code>, and on Windows needs a firewall rule.</td>
+                  <td><code translate="no">agentpc forward &lt;name&gt; &lt;guest-port&gt;</code> (MCP: <code translate="no">forward_port</code>), then connect to <code translate="no">127.0.0.1:&lt;host-port&gt;</code>. Works for servers bound to the guest's own <code translate="no">127.0.0.1</code> (or, on macOS, <code translate="no">::1</code>); the Windows firewall doesn't apply. For a UDP server add <code translate="no">--udp</code> (MCP: <code translate="no">protocol: "udp"</code>); it must listen on <code translate="no">0.0.0.0</code>, and on Windows needs a firewall rule.</td>
                 </tr>
                 <tr>
                   <td>The Mac from a VM</td>
@@ -256,7 +260,7 @@
                 </tr>
                 <tr>
                   <td>Through a corporate proxy</td>
-                  <td>Guests inherit no proxy. Set <code translate="no">HTTP_PROXY</code>/<code translate="no">HTTPS_PROXY</code> in the guest and import your root CA (<code translate="no">Import-Certificate</code> on Windows, <code translate="no">update-ca-certificates</code> on Ubuntu, <code translate="no">sudo trust anchor --store &lt;cert&gt;</code> on Arch).</td>
+                  <td>Guests inherit no proxy. Set <code translate="no">HTTP_PROXY</code>/<code translate="no">HTTPS_PROXY</code> in the guest and import your root CA (<code translate="no">Import-Certificate</code> on Windows, <code translate="no">update-ca-certificates</code> on Ubuntu, <code translate="no">sudo trust anchor --store &lt;cert&gt;</code> on Arch, <code translate="no">sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain &lt;cert&gt;</code> on macOS, in a Terminal on its desktop: its password dialog can't be answered over SSH).</td>
                 </tr>
               </tbody>
             </table>
@@ -283,13 +287,13 @@
             <p>Each VM gets its own ports on <code translate="no">127.0.0.1</code>, derived from its slot number <em>n</em>:</p>
             <table class="data-table">
               <thead>
-                <tr><th>Port</th><th>Use</th></tr>
+                <tr><th>On a Mac</th><th>On Linux</th><th>Use</th></tr>
               </thead>
               <tbody>
-                <tr><td><code translate="no">47000 + n</code></td><td>SSH</td></tr>
-                <tr><td><code translate="no">47200 + n</code></td><td>noVNC WebSocket, for the viewer</td></tr>
-                <tr><td><code translate="no">47300 + n</code></td><td>VNC</td></tr>
-                <tr><td><code translate="no">8100</code></td><td>Browser viewer, shared by all VMs</td></tr>
+                <tr><td><code translate="no">47000 + n</code></td><td><code translate="no">23000 + n</code></td><td>SSH</td></tr>
+                <tr><td><code translate="no">47200 + n</code></td><td><code translate="no">23200 + n</code></td><td>noVNC WebSocket, for the viewer</td></tr>
+                <tr><td><code translate="no">47300 + n</code></td><td><code translate="no">23300 + n</code></td><td>VNC</td></tr>
+                <tr><td><code translate="no">8100</code></td><td><code translate="no">8100</code></td><td>Browser viewer, shared by all VMs</td></tr>
               </tbody>
             </table>
           </section>
@@ -321,10 +325,22 @@ Stop-Service wuauserv; Set-Service wuauserv -StartupType Disabled</code></pre>
             </div>
             <h3>Windows: x64 apps run through emulation</h3>
             <p>
-              The guest is Windows 11 ARM64. x64 and x86 programs (installers, desktop apps, CLIs) run
+              On an x86_64 Linux computer the guest is x64 Windows 11, and this section doesn't apply.
+              Elsewhere it is Windows 11 ARM64. x64 and x86 programs (installers, desktop apps, CLIs) run
               through Windows' built-in Prism emulation, roughly 2–4× slower than native. x64 drivers,
               kernel-mode software and anti-cheat don't run. Prefer an ARM64 build when one exists.
             </p>
+            <h3>macOS guest tips</h3>
+            <ul>
+            <li><strong>Tested with macOS 15</strong> so far.</li>
+            <li><strong>Two at a time.</strong> Apple allows two running macOS VMs per Mac.</li>
+              <li><strong>On APFS.</strong> <code translate="no">~/.agentpc</code> (or <code translate="no">AGENTPC_HOME</code>) must be on an APFS volume: anywhere else each copy of a VM's disk would take its full 80 GB, so agentpc refuses.</li>
+              <li><strong>On a Mac used only over SSH,</strong> log in once at its screen (Screen Sharing works) and unlock the login keychain (<code translate="no">security unlock-keychain login.keychain</code>). Apple's framework needs both, and its own error may not say so.</li>
+              <li><strong>System Integrity Protection is off</strong> in the guest: only then can agentpc give the desktop driver its Accessibility and Screen Recording permissions. Don't test there what depends on it.</li>
+              <li><strong>Clean install.</strong> Homebrew and the Xcode command line tools aren't installed; bash is 3.2 and the shell tools are BSD's. <code translate="no">agent</code> has passwordless <code translate="no">sudo</code>.</li>
+              <li><strong>No Apple Account.</strong> Don't sign in to one: every VM of an image shares the image's machine identity (serial number, UUID). Apple advises against running two such VMs at the same time; agentpc allows it and says so when the second one starts.</li>
+              <li><strong>Checkpoints without memory.</strong> Where Apple's framework can't save a VM's memory, <code translate="no">checkpoint</code> keeps the disk only and says so; <code translate="no">restore</code> then boots it.</li>
+            </ul>
             <h3>Arch guest tips</h3>
             <ul>
               <li><strong>Packages:</strong> <code translate="no">sudo pacman -Syu --noconfirm &lt;pkg&gt;</code> (Arch doesn't support partial upgrades). The first <code translate="no">-Syu</code> may upgrade the whole system, so give <code translate="no">run_command</code> a longer <code translate="no">timeout</code> or <code translate="no">background: true</code>; after a kernel upgrade, reboot (<code translate="no">start_vm</code>) before loading new modules.</li>
@@ -332,7 +348,8 @@ Stop-Service wuauserv; Set-Service wuauserv -StartupType Disabled</code></pre>
             </ul>
             <h3>x86_64 Linux programs</h3>
             <p>
-              The Ubuntu and Arch guests are arm64. Create a VM from <code translate="no">ubuntu-x86apps</code>
+              On an x86_64 Linux computer guests run these directly. On a Mac or ARM64 Linux, the Ubuntu
+              and Arch guests are arm64. Create a VM from <code translate="no">ubuntu-x86apps</code>
               or <code translate="no">arch-x86apps</code> (<code translate="no">create_vm</code> with
               <code translate="no">version: "x86apps"</code>) and x86_64 and i386
               programs run through <a href="https://fex-emu.com">FEX</a>, which translates each one to arm64:
@@ -359,7 +376,7 @@ Stop-Service wuauserv; Set-Service wuauserv -StartupType Disabled</code></pre>
               <code translate="no">sudo apt install docker.io</code> on Ubuntu, <code translate="no">sudo pacman -Syu --noconfirm docker &amp;&amp; sudo systemctl start docker</code> on Arch). x86 kernel modules don't run: it's translation, not an x86 machine.
             </p>
             <h3>Hardware limits</h3>
-            <p>Guests have a fixed 1280×800 display, a 2D-only GPU (no 3D acceleration; WebGL is software-rendered or unavailable) and no audio device.</p>
+            <p>Guests have a fixed 1280×800 display, no audio device and a 2D-only GPU (no 3D acceleration; WebGL is software-rendered or unavailable); macOS VMs draw with Apple's paravirtual GPU instead.</p>
           </section>
 
           <section class="doc-section" id="troubleshooting">
@@ -371,7 +388,7 @@ Stop-Service wuauserv; Set-Service wuauserv -StartupType Disabled</code></pre>
               <tbody>
                 <tr><td>Something's off with the setup</td><td><code translate="no">agentpc doctor</code></td></tr>
                 <tr><td>Can't tell what the VM is doing</td><td><code translate="no">agentpc screenshot &lt;name&gt;</code>, or open the viewer URL from <code translate="no">agentpc info &lt;name&gt;</code>.</td></tr>
-                <tr><td>VM won't boot</td><td>Read <code translate="no">qemu.log</code> and <code translate="no">serial.log</code> in <code translate="no">~/.agentpc/instances/&lt;name&gt;/</code> (MCP: <code translate="no">read_vm_log</code>).</td></tr>
+                <tr><td>VM won't boot</td><td>Read <code translate="no">qemu.log</code> and <code translate="no">serial.log</code> in <code translate="no">~/.agentpc/instances/&lt;name&gt;/</code> (MCP: <code translate="no">read_vm_log</code>); macOS VMs only have <code translate="no">qemu.log</code>.</td></tr>
                 <tr><td>VM is in a bad state</td><td><code translate="no">agentpc reset &lt;name&gt;</code></td></tr>
                 <tr><td>SSH dropped after a reboot</td><td><code translate="no">agentpc start &lt;name&gt;</code> waits until the desktop is ready again.</td></tr>
                 <tr><td><code translate="no">image build</code>/<code translate="no">pull</code>/<code translate="no">rm</code> refuses</td><td>VMs still use that image; <code translate="no">agentpc rm</code> them first. Build and rm also refuse while a running build uses the image (an Arch build runs in a clone of the Ubuntu image), and rm while a pull or snapshot of it runs: try again when it finishes. A pinned <code translate="no">…-YYYYMMDD</code> image can only be pulled.</td></tr>
@@ -385,11 +402,11 @@ Stop-Service wuauserv; Set-Service wuauserv -StartupType Disabled</code></pre>
           <section class="doc-section" id="security">
             <h2>Security</h2>
             <ul>
-              <li>Everything listens on <code translate="no">127.0.0.1</code> only.</li>
+              <li>Everything listens on <code translate="no">127.0.0.1</code> only, with one possible exception: Apple's framework opens a macOS VM's VNC port (<code translate="no">47300 + n</code>) and takes no address to bind to, so it may also accept connections from your network. It asks for the VM's VNC password, and agentpc warns at the VM's start if the port answers on your network address.</li>
               <li>Before handing out a viewer link, agentpc authenticates the local viewer with a fresh HMAC-SHA256 challenge. The private identity key is not returned over HTTP; a recorded response cannot authenticate a different challenge.</li>
               <li>The desktop-control servers inside VMs are unauthenticated; any process on your Mac can reach them.</li>
               <li>Each VM has its own VNC password. The viewer URL from <code translate="no">agentpc info</code> carries it in the URL fragment, so the browser viewer connects without a prompt. <code translate="no">--open</code> and <code translate="no">open_in_browser: true</code> open that same local viewer. Treat these links as credentials: do not share them, include them in logs, or capture the address bar in screenshots; browsers can retain visited URLs in history.</li>
-              <li>Guests use the fixed login <code translate="no">agent</code> / <code translate="no">agent</code> for the desktop and sudo; SSH takes only agentpc's key. Windows VMs have UAC prompts, SmartScreen and Windows Update turned off.</li>
+              <li>Guests use the fixed login <code translate="no">agent</code> / <code translate="no">agent</code> for the desktop and sudo; SSH takes only agentpc's key. Windows VMs have UAC prompts, SmartScreen and Windows Update turned off; macOS VMs have System Integrity Protection, automatic updates (security ones included) and the screen lock off.</li>
               <li>VMs can reach the internet and your Mac through <code translate="no">10.0.2.2</code>. Use <code translate="no">--offline</code> for untrusted software.</li>
               <li>Treat VMs as throwaway sandboxes, not a place for secrets.</li>
             </ul>

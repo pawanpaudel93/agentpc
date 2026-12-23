@@ -467,9 +467,7 @@ async fn unconfirmed_cancel_is_bounded_even_with_pipes_held_open() {
     let elapsed = started.elapsed();
     // The orphaned sleeps still hold the pipes; clean them up (their process group).
     let pgid = std::fs::read_to_string(&pidfile).unwrap();
-    let _ = std::process::Command::new("kill")
-        .args(["-9", &format!("-{}", pgid.trim())])
-        .status();
+    let _ = bash_kill("-9", pgid.trim()).status();
     assert!(
         elapsed < FAST.session_grace + FAST.drain_grace + Duration::from_secs(3),
         "{elapsed:?}"
@@ -506,9 +504,7 @@ async fn a_cancel_that_hangs_is_cut_off_at_its_deadline() {
     .await
     .unwrap();
     let pgid = std::fs::read_to_string(&pidfile).unwrap();
-    let _ = std::process::Command::new("kill")
-        .args(["-9", &format!("-{}", pgid.trim())])
-        .status();
+    let _ = bash_kill("-9", pgid.trim()).status();
     assert!(
         matches!(f.cancel, Some(Cancel::Unconfirmed(_))),
         "{:?}",
@@ -824,6 +820,40 @@ fn linux_stop_reports_the_recorded_exit_and_tombstones_unknown_ids() {
     assert!(d.join("33.cancel").exists());
 }
 
+/// A job whose loop keeps starting short processes: those that end between being listed and
+/// being looked at must not be waited for, as "would not stop".
+#[test]
+#[cfg(target_os = "linux")]
+fn linux_stop_of_a_job_that_keeps_starting_short_processes_is_confirmed() {
+    use std::os::unix::process::CommandExt;
+    let home = tempdir();
+    let d = home.join("agentpc-bg");
+    std::fs::create_dir_all(&d).unwrap();
+    // Its mark is looked for in the whole system, so no other test's number.
+    let id = 7_000_000_000 + u64::from(std::process::id());
+    std::fs::write(d.join(format!("{id}.log")), "").unwrap();
+    let mut job = std::process::Command::new("bash")
+        .args([
+            "-c",
+            "for i in 1 2 3 4; do (while :; do sleep 0.02; done) & done; wait",
+        ])
+        .env("AGENTPC_JOB", id.to_string())
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let group = job.id().to_string();
+    // As init does for a real job: until it is reaped, a dead process still counts.
+    let reaped = std::thread::spawn(move || job.wait());
+    std::thread::sleep(Duration::from_millis(300));
+    let out = bash_in(&home, &linux_stop_script(id, false));
+    // Whatever happened, leave nothing behind.
+    let _ = bash_kill("KILL", &group).status();
+    let _ = reaped.join();
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{said}");
+    assert!(said.contains(&format!("stopped job {id}")), "{said}");
+}
+
 /// Review finding 6: the Linux foreground wrapper, run for real by local bash with HOME at a
 /// temp dir (no systemd or /proc here, so it takes the plain path and its proof stays
 /// empty): the payload never lands on disk or in the payload's environment, keeps `$0`
@@ -1129,22 +1159,38 @@ fn group(pidfile: &std::path::Path) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+/// bash's own `kill`: procps 4.0.4's takes `-TERM -<group>` for a signal to every process.
+fn bash_kill(sig: &str, group: &str) -> std::process::Command {
+    let mut c = std::process::Command::new("bash");
+    c.args(["-c", r#"kill "$1" -- "-$2""#, "kill", sig, group]);
+    c
+}
+
 fn kill_group(pidfile: &std::path::Path, sig: &str) {
     if let Some(g) = group(pidfile) {
-        let _ = std::process::Command::new("kill")
-            .args([sig, &format!("-{g}")])
-            .status();
+        let _ = bash_kill(sig, &g).status();
     }
 }
 
 fn group_alive(pidfile: &std::path::Path) -> bool {
     group(pidfile).is_some_and(|g| {
-        std::process::Command::new("kill")
-            .args(["-0", &format!("-{g}")])
+        bash_kill("-0", &g)
             .stderr(std::process::Stdio::null())
             .status()
             .is_ok_and(|s| s.success())
     })
+}
+/// Whether anything of the group is left after it was told to end. A killed orphan counts as
+/// alive to `kill -0` until pid 1 reaps it, so it gets a moment (far less than its `sleep 30`).
+async fn group_survives(pidfile: &std::path::Path) -> bool {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while group_alive(pidfile) {
+        if std::time::Instant::now() > deadline {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    false
 }
 
 /// The guest-side stop, played locally: records why it was asked, kills the recorded group
@@ -1274,7 +1320,7 @@ async fn a_cancelled_request_stops_its_started_run_once_and_keeps_partial_output
         res.structured_content.as_ref().unwrap()["request_cancelled"],
         true
     );
-    assert!(!group_alive(&pidfile));
+    assert!(!group_survives(&pidfile).await);
     drained(&sup).await;
 }
 
@@ -1327,7 +1373,7 @@ async fn dropping_the_waiting_handler_still_stops_the_run() {
     assert_eq!(cleanups.calls(), [StopCause::RequestCancelled]);
     assert_eq!(o.state, ExecutionState::Cancelled);
     assert_eq!(o.termination_confirmed, Some(true));
-    assert!(!group_alive(&pidfile));
+    assert!(!group_survives(&pidfile).await);
     drained(&sup).await;
 }
 
@@ -1678,7 +1724,7 @@ async fn shutdown_signals_and_drains_runs_within_its_deadline() {
         [StopCause::RequestCancelled, StopCause::RequestCancelled]
     );
     for p in &pidfiles {
-        assert!(!group_alive(p));
+        assert!(!group_survives(p).await);
     }
     // Closed: nothing new starts.
     let mut invoked = false;
@@ -1818,7 +1864,7 @@ async fn a_cancellation_after_a_lost_connection_still_stops_the_command() {
         )
         .await
         .unwrap();
-        let alive = group_alive(&pidfile);
+        let alive = group_survives(&pidfile).await;
         kill_group(&pidfile, "-KILL");
         assert_eq!(cleanups.calls(), [StopCause::RequestCancelled], "{n}");
         assert!(!alive, "{n}: the command was left running");
@@ -1865,12 +1911,8 @@ async fn a_cancellation_after_a_lost_connection_still_stops_the_command() {
     )
     .await
     .unwrap();
-    let member_pid = std::fs::read_to_string(&member).unwrap();
-    let member_alive = std::process::Command::new("kill")
-        .args(["-0", member_pid.trim()])
-        .stderr(std::process::Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success());
+    // The member is in the run's group.
+    let member_alive = group_survives(&pidfile).await;
     kill_group(&pidfile, "-KILL");
     assert_eq!(cleanups.calls(), [StopCause::RequestCancelled]);
     assert!(!member_alive, "the nohup'd member was left running");
@@ -1918,7 +1960,7 @@ async fn a_cancellation_after_a_lost_connection_still_stops_the_command() {
     .await
     .unwrap();
     let took = started.elapsed();
-    let alive = group_alive(&pidfile);
+    let alive = group_survives(&pidfile).await;
     kill_group(&pidfile, "-KILL");
     assert!(took < Duration::from_secs(5), "{took:?}");
     assert_eq!(cleanups.calls(), [StopCause::RequestCancelled]);
@@ -2241,7 +2283,7 @@ mod rpc {
         .await;
         assert_eq!(*srv.returned.lock().unwrap(), ["Cancelled"]);
         assert_eq!(srv.cleanups.calls(), [StopCause::RequestCancelled]);
-        assert!(!group_alive(&srv.pidfile));
+        assert!(!group_survives(&srv.pidfile).await);
         drained(&srv.sup).await;
     }
 
@@ -2285,7 +2327,7 @@ mod rpc {
         assert_eq!(srv.cleanups.calls(), [StopCause::RequestCancelled]);
         let _ = tokio::time::timeout(Duration::from_secs(10), served).await;
         drained(&srv.sup).await;
-        assert!(!group_alive(&srv.pidfile));
+        assert!(!group_survives(&srv.pidfile).await);
     }
 
     /// Cancelling a background start's request mid-launch doesn't stop the launch or the job

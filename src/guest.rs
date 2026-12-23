@@ -1,10 +1,52 @@
-//! Guest-side scripts for checkpoint_vm's flush and for create_vm(from_checkpoint)'s job-record
-//! cleanup. No `crate::` dependencies, so tests/guest.rs runs them for real (bash, and pwsh when
+//! Guest-side scripts for checkpoint_vm's flush, for create_vm(from_checkpoint)'s job-record
+//! cleanup and for copying folders to and from macOS. No `crate::` dependencies, so tests/guest.rs runs them for real (bash, and pwsh when
 //! this machine has it). The Windows ones are raw PowerShell 5.1: `ops::windows_command` wraps
 //! them for the guest's SSH shell.
 
 /// Bash: write the guest's pending data (page cache) to disk.
 pub const LINUX_FLUSH: &str = "sync";
+
+/// The same on macOS, whose `sync` only starts the writes: `fsctl` (system call 242) on the
+/// volume all of the user's data is on, with FSIOC_SYNC_VOLUME and
+/// FSCTL_SYNC_FULLSYNC | FSCTL_SYNC_WAIT (xnu's bsd/sys/fsctl.h). No command of macOS's does it,
+/// but its perl can (whose `syscall` takes strings from variables only). Exits nonzero if it
+/// could not.
+pub const MACOS_FLUSH: &str = r#"sudo -n /usr/bin/perl -e 'my ($vol, $how) = ("/System/Volumes/Data", pack("L", 3)); syscall(242, $vol, 0x80044101, $how, 0) == 0 or die "sync: $!\n"'"#;
+
+/// `s` as one word of bash.
+fn quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', r"'\''"))
+}
+
+/// Bash: `$p` is the path `guest`, as scp takes it: from the home folder, which `~` names too.
+fn set_path(guest: &str) -> String {
+    format!(
+        r#"p={}; case $p in "~") p=$HOME ;; "~/"*) p=$HOME/${{p#"~/"}} ;; "") p=. ;; esac; case $p in -*) p=./$p ;; esac"#,
+        quote(guest)
+    )
+}
+
+const GUEST_TAR: &str = "COPYFILE_DISABLE=1 LC_ALL=en_US.UTF-8 /usr/bin/tar";
+
+/// Bash: succeeds if `guest` is a folder.
+pub fn is_folder(guest: &str) -> String {
+    format!(r#"{}; [ -d "$p" ]"#, set_path(guest))
+}
+
+/// Bash: a tar of what is in the folder `guest`, with its symbolic links as they are.
+pub fn pack_folder(guest: &str) -> String {
+    format!(r#"{}; {GUEST_TAR} -cf - -C "$p" ."#, set_path(guest))
+}
+
+/// Bash: unpack such a tar as scp would copy a folder `name` to `guest`: into it if it is a
+/// folder already, else as it.
+pub fn unpack_folder(guest: &str, name: &str) -> String {
+    format!(
+        r#"{}; n={}; if [ -d "$p" ] && [ -n "$n" ]; then p=$p/$n; fi; [ -d "$p" ] || mkdir "$p" || exit 1; {GUEST_TAR} -xf - -C "$p""#,
+        set_path(guest),
+        quote(name)
+    )
+}
 
 /// PowerShell 5.1: write the pending data of every fixed NTFS volume with a drive letter (the
 /// system drive if none is listed) to disk: `Write-VolumeCache`, or where that cmdlet is

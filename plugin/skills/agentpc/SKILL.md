@@ -1,11 +1,11 @@
 ---
 name: agentpc
-description: Use agentpc to get an instant, resettable Windows, Ubuntu or Arch Linux ARM desktop VM on the user's Mac. Use it when a task needs a real, clean Windows or Linux machine, such as testing an installer, script or app on a fresh OS, reproducing a platform-specific bug, operating a GUI application, running x86_64 Linux programs or amd64 containers on the Mac, or taking screenshots of a desktop, and when the user mentions agentpc or asks for a Windows, Ubuntu or Arch Linux (ARM) VM.
+description: Use agentpc to get an instant, resettable Windows, macOS, Ubuntu or Arch Linux ARM desktop VM on the user's own computer (a Mac or Linux). Use it when a task needs a real, clean Windows, macOS or Linux machine, such as testing an installer, script or app on a fresh OS, reproducing a platform-specific bug, operating a GUI application, running x86_64 Linux programs or amd64 containers on a Mac, or taking screenshots of a desktop, and when the user mentions agentpc or asks for a Windows, macOS, Ubuntu or Arch Linux (ARM) VM.
 ---
 
 # agentpc: instant, resettable desktops
 
-agentpc runs Windows 11, Ubuntu (24.04 by default, or another release) and Arch Linux ARM
+agentpc runs Windows 11, macOS, Ubuntu (24.04 by default, or another release) and Arch Linux ARM
 VMs locally and exposes them through the `agentpc` MCP server. A new VM is ready in about 1 s
 (Ubuntu, Arch) or 4 s (Windows) and can be reset to a clean install just as fast, so treat VMs as
 throwaway sandboxes.
@@ -13,7 +13,7 @@ throwaway sandboxes.
 ## If the tools are missing
 
 If the agentpc tools (`list_vms`, `create_vm`, ...) aren't available, the `agentpc` binary isn't installed or isn't on `PATH`.
-Tell the user to install it (Apple Silicon Mac only), then restart the session:
+Tell the user to install it (Apple Silicon Mac, or x86_64 or ARM64 Linux with KVM), then restart the session:
 
 ```sh
 curl -fsSL https://agentpc.pawanpaudel.com.np/install.sh | sh
@@ -21,24 +21,31 @@ curl -fsSL https://agentpc.pawanpaudel.com.np/install.sh | sh
 
 ## Tools
 
+"The Mac" below is the computer agentpc runs on, which can also be a Linux one. On an x86_64 Linux
+computer guests are x86_64 too: x64 Windows and x86 Linux programs run directly, so ignore what is
+said about `x86apps`, FEX and Prism, and Ubuntu and Arch images are built on first use, not downloaded.
+i386 programs on Ubuntu first need `sudo dpkg --add-architecture i386 && sudo apt update`, then their
+libraries (`libc6:i386`). On ext4 a checkpoint or restore copies the VM's whole disk, so it takes longer
+and that much space, and a running VM is paused meanwhile by `checkpoint_vm`.
+
 | Tool | Use |
 | --- | --- |
 | `list_vms` | VMs (owner, state, size, checkpoints, viewer and, for running x86apps VMs, `x86_tso`) and the available images with OS versions. Start here. |
-| `create_vm(os, version?, name?, memory_gb?, cpus?, offline?, open_in_browser?, from_checkpoint?)` | New VM (`ubuntu`, `windows` or `arch`, optionally a version such as `22.04`, `x86apps` or `22.04-x86apps`; x86apps is for 22.04 and 24.04 only); returns when the desktop is ready. `name`: up to 64 letters, digits, `.` `-` `_`; retrying with the same `name` and image in the same session returns the VM already made (booting it if stopped). `offline: true` cuts it off from the internet and this Mac. `open_in_browser: true` opens the ready VM’s viewer in the Mac’s default browser (default false; not a saved VM setting). A browser-launch failure warns without failing creation. `from_checkpoint: "<vm>/<label>"` makes a new, independent VM from that checkpoint's disk (the source may be running or stopped; `os` may then be omitted, and `os`/`version`, if given, must be the source's image): it boots cold (~15 s Ubuntu and Arch, ~25 s Windows), so `memory_gb`/`cpus` are free; the checkpoint's memory, port forwards, owner, `offline` and job records are not carried over (`list_jobs` starts empty), and deleting the source or the checkpoint later doesn't affect it. Retrying with the same `name` and `from_checkpoint` returns the VM already made. Errors before any work: `invalid_checkpoint_ref`, `no_such_vm`, `no_such_checkpoint`, `image_mismatch`. |
+| `create_vm(os, version?, name?, memory_gb?, cpus?, offline?, open_in_browser?, from_checkpoint?)` | New VM (`ubuntu`, `windows`, `macos` or `arch`, optionally a version such as `22.04`, `x86apps` or `22.04-x86apps`; x86apps is for 22.04 and 24.04 only); returns when the desktop is ready. `name`: up to 64 letters, digits, `.` `-` `_`; retrying with the same `name` and image in the same session returns the VM already made (booting it if stopped). `memory_gb` 2–64, `cpus` 1–16 (default 4); macos needs at least 4 GB and 2. `offline: true` cuts it off from the internet and this Mac. `open_in_browser: true` opens the ready VM’s viewer in the Mac’s default browser (default false; not a saved VM setting). A browser-launch failure warns without failing creation. `from_checkpoint: "<vm>/<label>"` makes a new, independent VM from that checkpoint's disk (the source may be running or stopped; `os` may then be omitted, and `os`/`version`, if given, must be the source's image): it boots cold (~15 s Ubuntu and Arch, ~25 s Windows), so `memory_gb`/`cpus` are free; the checkpoint's memory, port forwards, owner, `offline` and job records are not carried over (`list_jobs` starts empty), and deleting the source or the checkpoint later doesn't affect it. Retrying with the same `name` and `from_checkpoint` returns the VM already made. Errors before any work: `invalid_checkpoint_ref`, `no_such_vm`, `no_such_checkpoint`, `image_mismatch`. |
 | `start_vm` / `stop_vm` | Boot a stopped VM / shut one down |
 | `reset_vm(name)` | Discard all changes: back to a clean install |
 | `checkpoint_vm(name, label)` / `restore_vm(name, label)` / `delete_checkpoint(name, label)` | Save the VM's disk and memory; go back to that state in seconds; or drop one checkpoint. On a running VM the guest first writes its pending data to disk (at most ~10 s; if that fails the reply says "not flushed" and the checkpoint is still saved). `create_vm(from_checkpoint)` starts new VMs from a checkpoint |
 | `delete_vm(name)` | Delete a VM with its disk and checkpoints |
 | `take_screenshot(name, save_to?)` | PNG screenshot; works even while booting or hung. `save_to` also writes it to a Mac path |
-| `run_command(name, command, timeout?, background?)` | Shell command: PowerShell on Windows, bash on Ubuntu and Arch. Returns typed `structuredContent` (`state`, `exit_code`, `stdout`, `stderr`, `timed_out`, `termination_confirmed`, `effect_unknown`, `job_id`, ...) plus the readable `exit code: N` text; each stream is trimmed to its first and last 10,000 characters. At a foreground run's `timeout` (default 120 s) agentpc attempts to stop it and returns its partial output, and the reply says whether the stop was confirmed; `background: true` (servers, long jobs) returns a job id to poll with `get_job_status`. See "Running commands" |
+| `run_command(name, command, timeout?, background?)` | Shell command: PowerShell on Windows, bash on macOS, Ubuntu and Arch. Returns typed `structuredContent` (`state`, `exit_code`, `stdout`, `stderr`, `timed_out`, `termination_confirmed`, `effect_unknown`, `job_id`, ...) plus the readable `exit code: N` text; each stream is trimmed to its first and last 10,000 characters. At a foreground run's `timeout` (default 120 s) agentpc attempts to stop it and returns its partial output, and the reply says whether the stop was confirmed; `background: true` (servers, long jobs) returns a job id to poll with `get_job_status`. See "Running commands" |
 | `get_job_status(name, id, tail_lines?, wait_seconds?, cursor?)` | Job state (queued, running, exited with its code, stopped, ended without an exit code, or missing) plus its log, typed. `wait_seconds` (0 by default, at most 30) waits without ever stopping the job; `cursor` reads the log incrementally. Also takes a foreground run's `job_id`. See "Watching jobs" |
 | `list_jobs(name, limit?, cursor?)` | Find jobs again when their id was lost (a cancelled or disconnected `run_command`): the VM's job records, newest id first, metadata only, never a command or output. `limit` 1 to 100 (default 20); `next_cursor` continues. Read-only. See "Finding jobs again" |
 | `wait_for_service(name, guest_port, protocol?, timeout_seconds?, path?, expected_status?, job_id?)` | Wait until a TCP port accepts a connection, or an HTTP path answers its expected status, on the VM's own `127.0.0.1`. `timeout_seconds` 1 to 120 (default 30). Read-only: never stops the service or a job. See "Waiting for a service" |
-| `stop_job(name, id)` | Stop a background job (or a foreground run's `job_id`) and everything it started; for an exited job, only what it left running |
-| `upload_file` / `download_file` | Copy files or folders between this Mac and a VM |
-| `forward_port(name, guest_port, host_port?, protocol?)` | Reach a server in the VM from the Mac at `127.0.0.1:<host_port>` (a free port if omitted). TCP (default) is an SSH tunnel: reaches a server on the guest's own `127.0.0.1`. `protocol: "udp"` is a QEMU host forward: the guest server must listen on `0.0.0.0`; not on offline VMs. Lasts until the VM stops |
+| `stop_job(name, id)` | Stop a background job (or a foreground run's `job_id`) and everything it started (best effort on macOS: what carries the job's mark, and its descendants); for an exited job, only what it left running |
+| `upload_file` / `download_file` | Copy files or folders between this Mac and a VM. To and from macOS VMs, folders keep their symbolic links, so an app keeps its signature. A download leaves out links that lead out of the folder, and names them |
+| `forward_port(name, guest_port, host_port?, protocol?)` | Reach a server in the VM from the Mac at `127.0.0.1:<host_port>` (a free port if omitted). TCP (default) is an SSH tunnel: reaches a server on the guest's own `127.0.0.1` (on macOS also `::1`, where `localhost` servers listen). `protocol: "udp"` is a QEMU host forward: the guest server must listen on `0.0.0.0`; not on offline VMs. Lasts until the VM stops |
 | `list_forwards(name)` / `delete_forward(name, host_port, protocol?)` | List a VM's forwards (with protocol) / stop one |
-| `read_vm_log(name, which, tail_lines?)` | Tail a VM's `qemu` or `serial` log when it won't boot or the desktop is unreachable |
+| `read_vm_log(name, which, tail_lines?)` | Tail a VM's `qemu` or `serial` log when it won't boot or the desktop is unreachable. macOS VMs only have `qemu` |
 | `list_desktop_tools(name, tool?)` | Desktop-control tools in that VM with their required arguments and read-only marks, or one tool's full schema with its annotations |
 | `use_desktop_tool(name, tool, arguments?)` | Call a GUI tool: click, type, launch apps, read the UI tree. A wrong name returns close matches. Marked destructive |
 | `inspect_desktop(name, tool, arguments?)` | Read-only twin of `use_desktop_tool` (same arguments): runs a tool only if the VM's driver explicitly marks it read-only, and refuses anything else before dispatching it. See "Looking without acting" |
@@ -85,7 +92,7 @@ copy, so a client that joins text blocks sees the same text as ever. Read the ty
   processes marked with its execution id and their descendants (all that is checked without a user
   manager, where a process that clears its environment and detaches can be missed), and its verified
   root; on Windows its verified process tree (best effort: a process whose launcher had exited can be
-  missed). It is not a sandbox guarantee. System services (`systemctl`), other systemd units, and Windows
+  missed); on macOS the marked processes, their descendants and the verified root, best effort. It is not a sandbox guarantee. System services (`systemctl`), other systemd units, and Windows
   services, scheduled tasks and WMI-created processes are not covered. With
   `termination_confirmed: false` or `effect_unknown: true` (`connection_lost` with `effect_unknown: true`
   included) it may still be running: use `job_id` with `get_job_status` / `stop_job` and don't rerun it
@@ -98,8 +105,8 @@ copy, so a client that joins text blocks sees the same text as ever. Read the ty
   may have held its output, or it ended right at the deadline) returns that exit code with
   `timed_out: true`, after cleanup verified that none of the processes agentpc identified remains: start
   servers with `background: true`.
-- On Linux a foreground command is limited to 92 KiB (94,208 UTF-8 bytes) of text (base64 in one SSH
-  command line, and an environment string, each capped at 128 KiB by the kernel). agentpc checks it
+- On Linux and macOS a foreground command is limited to 92 KiB (94,208 UTF-8 bytes) of text (base64 in one SSH
+  command line, and an environment string, each capped at 128 KiB by Linux's kernel). agentpc checks it
   before sending: a bigger one is `not_started` with no `execution_id` and no `recovery_action`. For a
   bigger script, `upload_file` it and run the file.
 
@@ -168,7 +175,8 @@ log text or path.
 ## Waiting for a service
 
 `wait_for_service {name, guest_port, protocol?, timeout_seconds?, path?, expected_status?, job_id?}`
-looks only at the VM's own IPv4 `127.0.0.1` (not another host, a URL or a proxy) and is read-only.
+looks only at the VM's own IPv4 `127.0.0.1` (and `::1` on macOS; not another host, a URL or a proxy)
+and is read-only.
 
 - `protocol: "tcp"` (default): ready when a connection is accepted. `"http"`: ready when one `GET path`
   (`/` by default; a path, not a URL; no credentials in it, because it is echoed back and visible in the
@@ -237,6 +245,25 @@ pinned driver's schema). Tools that act still go through `use_desktop_tool`.
   no PowerShell 7. A missing `VCRUNTIME140.dll` means the app under test doesn't ship its
   runtime; report that rather than installing it, unless the user asks.
 
+## macOS (desktop tools from cua-driver)
+
+- `launch_app` takes a `bundle_id` (preferred, e.g. `com.apple.TextEdit`) or a `name` and returns
+  the `pid` and its `windows`. `get_window_state` returns numbered elements and a `snapshot_id`,
+  used as on Windows.
+- Safari and Google Chrome are installed. To read a page: `launch_app` with
+  `bundle_id: "com.google.Chrome"` and the URL in `urls`, then `get_window_state` on the window it
+  returns. Don't use `additional_arguments` for it: an app that already runs never gets those, and
+  the old page stays.
+- `run_command` runs bash 3.2 as `agent`, with passwordless `sudo` and macOS's own (BSD) tools.
+  Homebrew and the Xcode tools are not installed. The screen is 1280x800.
+- System Integrity Protection is off in the guest, so don't use it to test what depends on SIP.
+- Apple allows two running macOS VMs per Mac: stop or delete one before starting a third. VMs of
+  one image share its machine identity (serial number, UUID), which a reply notes when two run together.
+- A `checkpoint_vm` reply of "disk only" means this Mac can't save a macOS VM's memory:
+  `restore_vm` then boots it.
+- If a macOS VM can't start on a Mac that is only used over SSH, the user must log in at its screen
+  once (Screen Sharing works) and unlock the login keychain.
+
 ## Ubuntu (desktop tools from cua-driver, XFCE on X11)
 
 - `get_desktop_state` returns a screenshot plus the `pid` and `window_id` values other
@@ -294,10 +321,13 @@ pinned driver's schema). Tools that act still go through `use_desktop_tool`.
   CLIs) run through Windows' built-in Prism emulation, roughly 2–4× slower than native. x64
   drivers, kernel-mode software and anti-cheat don't. Prefer an ARM64 build when one exists.
 - **Proxy / corporate CA.** The guest inherits no Mac proxy; set `HTTP(S)_PROXY` inside it and
-  import a corporate root with `Import-Certificate` (Windows), `update-ca-certificates` (Ubuntu)
-  or `sudo trust anchor --store <cert>` (Arch).
+  import a corporate root with `Import-Certificate` (Windows), `update-ca-certificates` (Ubuntu),
+  `sudo trust anchor --store <cert>` (Arch) or `sudo security add-trusted-cert -d -r trustRoot -k
+  /Library/Keychains/System.keychain <cert>` (macOS, in a Terminal on its desktop: its password dialog
+  can't be answered over SSH).
   Mac VPNs apply automatically (the VM's NAT rides the Mac's network).
-- **No GPU acceleration** (2D virtio GPU: WebGL is software or off), **no audio device**, fixed
+- **No GPU acceleration** (2D virtio GPU: WebGL is software or off; macOS draws with Apple's
+  paravirtual GPU), **no audio device**, fixed
   1280x800.
 
 ## Rules
@@ -322,7 +352,7 @@ pinned driver's schema). Tools that act still go through `use_desktop_tool`.
   <vm>/<label> --name <name>`.
 - Output that needs more than 10,000 characters from each end (`output_truncated`): write it to a
   file in the VM and `download_file` it.
-- Don't create VMs you won't use. Each running VM uses 4 GB (Ubuntu, Arch) or 8 GB (Windows) of RAM.
+- Don't create VMs you won't use. Each running VM uses 4 GB (Ubuntu, Arch) or 8 GB (Windows, macOS) of RAM.
 - The first `create_vm ubuntu` downloads the Ubuntu image (~1.2 GB). Another Ubuntu release
   (`version: "22.04"`, `"26.04"`, ...) is fetched or built the same way (~3 min). A dated
   version (`"24.04-YYYYMMDD"`) pins one published build: download-only, never built.
@@ -355,8 +385,12 @@ pinned driver's schema). Tools that act still go through `use_desktop_tool`.
 - Windows images can't be downloaded. If `list_vms` shows no Windows image, ask the user to
   build one once (~12 min) and don't start it yourself:
   `agentpc image build windows` (downloads the official ISO from Microsoft, 7.3 GB). Other
-  versions: `windows-11-24h2`, `windows-11-23h2`. Pass `version` (e.g. `"11-24h2"`) when the
+  versions: `windows-11-24h2`, `windows-11-23h2` (on x86_64 Linux with `--iso <path>`). Pass `version` (e.g. `"11-24h2"`) when the
   Windows release matters; without it you get 25H2, or the newest Windows 11 image installed.
+- macOS images can't be downloaded either. If there is none, ask the user to build one once with
+  `agentpc image build macos` (~11 min, ~18 GB from Apple, ~70 GB free disk with it); `version` is a major
+  release such as `"26"`, no newer than the Mac's own. On an x86_64 Linux host the command also needs
+  `--accept-apple-license`: only the user can accept that license, so never run it with the flag yourself.
 - Don't put real credentials or secrets into a VM. The guest login is `agent` / `agent` (desktop
   and sudo; SSH takes only agentpc's key), and the VMs are reachable from anything on the Mac.
 - VMs you create, start, reset or restore are stopped (never deleted) when the session ends,

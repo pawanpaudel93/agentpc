@@ -2,7 +2,7 @@
   "name": "agentpc",
   "displayName": "agentpc",
   "version": "0.1.12",
-  "description": "Instant, resettable Windows, Ubuntu and Arch Linux ARM desktops on your Mac that Claude can create in seconds, then click, type, screenshot, run commands in, and reset.",
+  "description": "Instant, resettable Windows, Ubuntu and Arch Linux desktops on your Mac or Linux computer (and macOS ones on a Mac) that Claude can create in seconds, then click, type, screenshot, run commands in, and reset.",
   "author": {
     "name": "Pawan Paudel",
     "url": "https://github.com/pawanpaudel93"
@@ -10,5 +10,5 @@
   "homepage": "https://github.com/pawanpaudel93/agentpc",
   "repository": "https://github.com/pawanpaudel93/agentpc",
   "license": "MIT",
-  "keywords": ["virtual-machine", "windows", "ubuntu", "computer-use", "desktop", "qemu", "apple-silicon", "testing", "arch", "linux", "x86"]
+  "keywords": ["virtual-machine", "windows", "macos", "ubuntu", "computer-use", "desktop", "qemu", "apple-silicon", "testing", "arch", "linux", "x86"]
 }

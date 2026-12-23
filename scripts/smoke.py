@@ -9,6 +9,7 @@ Run after changing an image, a guest script or the desktop driver:
     scripts/smoke.py --bin target/release/agentpc --os x86apps  # ubuntu-x86apps (not a default)
     scripts/smoke.py --bin target/release/agentpc --os arch     # Arch Linux ARM (not a default)
     scripts/smoke.py --bin target/release/agentpc --os arch-x86apps  # (not a default)
+    scripts/smoke.py --bin target/release/agentpc --os macos    # (not a default; needs its image)
 
 Each OS gets its own throwaway VM (deleted afterwards). Checks that the guest isn't blocked
 by first-run dialogs, that the desktop tools read and type, and that the gateway explains
@@ -37,6 +38,7 @@ without an owner, because a new server stops such VMs.
 
 import argparse
 import hashlib
+import http.server
 import json
 import os
 import platform
@@ -1053,6 +1055,10 @@ def listing_checks(m, vm, r, windows):
     bg = guest(m, vm, f"'{synthetic}'; exit 7" if windows else f"printf '{synthetic}\\n'; exit 7",
                background=True).get("job_id")
     live = guest(m, vm, "Start-Sleep 900" if windows else "sleep 900", background=True).get("job_id")
+    if windows:
+        poll(lambda: job_state(m, vm, live) == "running", 40, 0.5)
+        seen = guest(m, vm, "Start-Sleep 3; @(Get-Process WindowsTerminal -ErrorAction SilentlyContinue).Count")
+        r.check("a running background job opens no terminal window", seen.get("stdout", "").strip() == "0", brief(seen))
     for _ in range(3):
         guest(m, vm, "'tiny'" if windows else "printf tiny")
     poll(lambda: job_state(m, vm, bg) == "exited", 40, 0.5)
@@ -1981,7 +1987,8 @@ def windows(m, vm, r):
     observation(m, vm, r, windows=True)
     windows_lifecycle(m, vm, r)
 
-    # The guest is ARM64; x64 programs run through Prism, and see an AMD64 environment.
+    # On an ARM64 guest x64 programs run through Prism, and see an AMD64 environment.
+    arch = "AMD64" if platform.machine() in ("x86_64", "AMD64") else "ARM64"
     ok, out = m.tool(
         "run_command", name=vm, timeout=180,
         command=(
@@ -1992,8 +1999,8 @@ def windows(m, vm, r):
         ),
     )
     r.check(
-        "an x64 program runs through Prism",
-        ok and "host=ARM64" in out and "x64=AMD64" in out,
+        "an x64 program runs" + (" through Prism" if arch == "ARM64" else ""),
+        ok and f"host={arch}" in out and "x64=AMD64" in out,
         out[:300],
     )
 
@@ -2035,6 +2042,243 @@ def windows(m, vm, r):
     r.check("the text landed in Notepad", poll(titled, 15))
 
 
+def macos_lifecycle(m, vm, r):
+    """Jobs, ports, checkpoints and reset on a macOS guest, whose tools are BSD's."""
+    def sh(command, **kw):
+        return m.tool("run_command", name=vm, command=command, **kw)
+    def sh2(other, command):
+        return m.tool("run_command", name=other, command=command)
+    ok, out = sh("sudo sshd -T | grep -iE '^(passwordauthentication|kbdinteractiveauthentication) '")
+    r.check("macos: sshd takes keys only (no password logins)", ok and stdout(out).lower().split() == ["passwordauthentication", "no", "kbdinteractiveauthentication", "no"], out[-200:])
+
+    ok, out = sh("echo started; sleep 2; echo finished; exit 5", background=True)
+    job = re.search(r"\(id (\d+)", out)
+    if r.check("macos: background run_command returns a job id", ok and job, out[:300]):
+        jid = int(job.group(1))
+        def job_done():
+            _, st = m.tool("get_job_status", name=vm, id=jid)
+            return "STATE: exited 5" in st and "started" in st and "finished" in st
+        r.check("macos: get_job_status reports the exit code and log tail", poll(job_done, 30))
+        listed = structured(m.call("list_jobs", name=vm)).get("jobs", [])
+        r.check("macos: list_jobs finds the job", any(j.get("job_id") == jid and j.get("exit_code") == 5 for j in listed), str(listed)[:300])
+
+    # `set -m` puts the second sleep in a process group of its own.
+    ok, out = sh("sleep 8401 & set -m; sleep 8402 & wait", background=True)
+    job = re.search(r"\(id (\d+)", out)
+    if job:
+        jid = int(job.group(1))
+        left = "pgrep -f '^sleep 840[12]$' | grep -c . || true"
+        r.check("macos: the job's processes are running", poll(lambda: stdout(sh(left)[1]).strip() == "2", 15))
+        ok, out = m.tool("stop_job", name=vm, id=jid)
+        r.check("macos: stop_job stops the job", ok and "stopped job" in out, out[:300])
+        r.check("macos: stop_job leaves no child behind", stdout(sh(left)[1]).strip() == "0")
+
+    ok, out = sh("sleep 60; echo late", timeout=3)
+    r.check("macos: a foreground run stops at its timeout", not ok and "timed out after 3s" in out and "late" not in out, out[:300])
+
+    res = m.call("wait_for_service", name=vm, guest_port=22, timeout_seconds=10)
+    r.check("macos: wait_for_service sees the guest's sshd", structured(res).get("state") == "ready", brief(res))
+    res = m.call("wait_for_service", name=vm, guest_port=1, timeout_seconds=2)
+    r.check("macos: wait_for_service times out on a closed port", structured(res).get("state") == "timed_out", brief(res))
+
+    ok, out = m.tool("forward_port", name=vm, guest_port=22)
+    fwd = re.search(r"127\.0\.0\.1:(\d+)", out) if ok else None
+    if r.check("macos: forward_port", fwd, out[:200]):
+        port = int(fwd.group(1))
+        def banner():
+            try:
+                with socket.create_connection(("127.0.0.1", port), timeout=5) as c:
+                    return c.recv(64).startswith(b"SSH-")
+            except OSError:
+                return False
+        r.check("macos: the forward reaches the guest's sshd", poll(banner, 20))
+        m.tool("delete_forward", name=vm, host_port=port)
+
+    # A server on `localhost` has only ::1 there, as Vite's and Node's do.
+    serve6 = ("/usr/bin/perl -MIO::Socket::IP -e '$s = IO::Socket::IP->new(LocalHost => \"::1\", LocalPort => 8766, "
+              "Listen => 5, ReuseAddr => 1) or die; while ($c = $s->accept) { print $c \"six\\n\"; close $c }'")
+    sh(serve6, background=True)
+    res = m.call("wait_for_service", name=vm, guest_port=8766, timeout_seconds=15)
+    r.check("macos: wait_for_service sees a server on ::1", structured(res).get("state") == "ready", brief(res))
+    ok, out = m.tool("forward_port", name=vm, guest_port=8766)
+    fwd = re.search(r"127\.0\.0\.1:(\d+)", out) if ok else None
+    if r.check("macos: forward_port to it", fwd, out[:200]):
+        port = int(fwd.group(1))
+        def six():
+            try:
+                with socket.create_connection(("127.0.0.1", port), timeout=5) as c:
+                    return c.recv(16) == b"six\n"
+            except OSError:
+                return False
+        r.check("macos: the forward reaches a server on ::1", poll(six, 20))
+        m.tool("delete_forward", name=vm, host_port=port)
+
+    ok, out = sh("ls ~/Downloads ~/Desktop ~/Documents")
+    r.check("macos: run_command reads Downloads, Desktop and Documents", ok, out[-300:])
+
+    # An app's frameworks hold links, which its signature covers.
+    tmp = tempfile.mkdtemp(prefix="agentpc-smoke-")
+    try:
+        up = os.path.join(tmp, "Up.framework")
+        os.makedirs(os.path.join(up, "Versions", "A"))
+        with open(os.path.join(up, "Versions", "A", "Up"), "w") as f:
+            f.write("code\n")
+        os.symlink("A", os.path.join(up, "Versions", "Current"))
+        os.symlink("Versions/Current/Up", os.path.join(up, "Up"))
+        ok, out = m.tool("upload_file", name=vm, host_path=up, guest_path="smoke-dir")
+        _, links = sh("cd ~/smoke-dir && readlink Up Versions/Current && cat Up")
+        r.check("macos: upload_file keeps a folder's links", ok and stdout(links).split() == ["Versions/Current/Up", "A", "code"], f"{out[:200]} | {links[-200:]}")
+        down = os.path.join(tmp, "down")
+        ok, out = m.tool("download_file", name=vm, guest_path="smoke-dir", host_path=down)
+        r.check("macos: download_file keeps a folder's links", ok and os.path.islink(os.path.join(down, "Up")) and os.path.islink(os.path.join(down, "Versions", "Current")), out[:300])
+        # The driver's app, whose signature the build checked, there and back.
+        app = os.path.join(tmp, "smoke.app")
+        ok, out = m.tool("download_file", name=vm, guest_path="/Applications/CuaDriver.app", host_path=app)
+        r.check("macos: download_file takes an app, all its links included", ok and "left out" not in out, out[:300])
+        ok, out = m.tool("upload_file", name=vm, host_path=app, guest_path="smoke-app.app")
+        _, sealed = sh("codesign --verify --deep --strict ~/smoke-app.app && echo sealed")
+        r.check("macos: a copied app keeps its signature", ok and stdout(sealed).strip() == "sealed", f"{out[:200]} | {sealed[-300:]}")
+        # Links out of the folder would lead a later copy to any file of this Mac's.
+        sh("mkdir -p ~/smoke-out/sub && cd ~/smoke-out && echo x > sub/file && ln -s sub/file in && ln -s /etc abs && ln -s ../../x sub/up")
+        got = os.path.join(tmp, "out")
+        ok, out = m.tool("download_file", name=vm, guest_path="smoke-out", host_path=got)
+        r.check("macos: download_file leaves out links that lead out of the folder, and says so",
+                ok and "left out 2 " in out and os.path.islink(os.path.join(got, "in"))
+                and not os.path.lexists(os.path.join(got, "abs")) and not os.path.lexists(os.path.join(got, "sub", "up")), out[:300])
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+    sh("echo before > ~/smoke-marker")
+    _, sums = sh("dd if=/dev/urandom of=$HOME/smoke-big bs=1m count=512 2>/dev/null; shasum -a 256 ~/smoke-big")
+    # Runs on after a restore only if the memory came back too.
+    sh("sleep 8403", background=True)
+    page_cursor = stale_cursor_before(m, vm)
+    ok, out = m.tool("checkpoint_vm", name=vm, label="smoke")
+    r.check("macos: the guest's writes reach the disk before a checkpoint", ok and "not flushed" not in out, out[:300])
+    r.check("macos: a checkpoint holds the memory", ok and "(disk and memory)" in out, out[:300])
+    if r.check("macos: checkpoint_vm", ok, out[:200]):
+        copy = f"{vm}-copy"
+        try:
+            ok, out = m.tool("create_vm", from_checkpoint=f"{vm}/smoke", name=copy)
+            _, copied = m.tool("run_command", name=copy, command="shasum -a 256 ~/smoke-big")
+            digest = stdout(sums).split()[:1]
+            r.check("macos: a VM made from the checkpoint has what was written just before it", ok and digest and digest == stdout(copied).split()[:1], f"{out[:200]} | {copied[-200:]}")
+        finally:
+            ok, out = m.tool("delete_vm", name=copy)
+            r.check("macos: delete_vm of that VM", ok, out[:200])
+        sh("echo after > ~/smoke-marker")
+        ok, out = m.tool("restore_vm", name=vm, label="smoke")
+        stale_cursor_after(m, vm, r, page_cursor)
+        _, marker = sh("cat ~/smoke-marker")
+        r.check("macos: restore_vm returns to the checkpoint", ok and stdout(marker).strip() == "before", f"{out[:150]} | {marker[:100]}")
+        _, runs = sh("pgrep -f '^sleep 8403$' | grep -c . || true")
+        r.check("macos: restore_vm brings back what was running", ok and stdout(runs).strip() == "1", f"{out[-300:]} | {runs[-100:]}")
+        m.tool("delete_checkpoint", name=vm, label="smoke")
+    ok, out = m.tool("reset_vm", name=vm)
+    _, left = sh("test -e ~/smoke-marker && echo there || echo gone")
+    r.check("macos: reset_vm returns to a clean install", ok and stdout(left).strip() == "gone", f"{out[:150]} | {left[:100]}")
+
+    # UDP: a forward in the QEMU that is the VM's network, to a server on 0.0.0.0.
+    sh("/usr/bin/perl -MIO::Socket::INET -e 'my $s = IO::Socket::INET->new(LocalAddr => \"0.0.0.0\", "
+       "LocalPort => 8767, Proto => \"udp\") or die; while ($s->recv(my $d, 2048)) { $s->send(\"echo:$d\") }'",
+       background=True)
+    ok, out = m.tool("forward_port", name=vm, guest_port=8767, protocol="udp")
+    fwd = re.search(r"udp 127\.0\.0\.1:(\d+)", out) if ok else None
+    if r.check("macos: forward_port with protocol udp", fwd, out[:200]):
+        port = int(fwd.group(1))
+        def echo():
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as u:
+                u.settimeout(3)
+                try:
+                    u.sendto(b"smoke-udp", ("127.0.0.1", port))
+                    return u.recvfrom(64)[0] == b"echo:smoke-udp"
+                except OSError:
+                    return False
+        r.check("macos: the UDP forward reaches the guest and back", poll(echo, 20))
+        m.tool("delete_forward", name=vm, host_port=port, protocol="udp")
+
+    # One at a time: Apple allows two macOS VMs at once.
+    extra = f"{vm}-offline"
+    try:
+        ok, out = m.tool("create_vm", os="macos", name=extra, offline=True)
+        if r.check("macos: create_vm offline", ok, out[:200]):
+            ok, out = sh2(extra, "curl -sS -m 8 -o /dev/null https://example.com && echo reached || echo blocked")
+            r.check("macos: an offline VM has no internet", ok and stdout(out).strip() == "blocked", out[-200:])
+    finally:
+        m.tool("delete_vm", name=extra)
+    extra = f"{vm}-sized"
+    try:
+        ok, out = m.tool("create_vm", os="macos", name=extra, memory_gb=6, cpus=3)
+        if r.check("macos: create_vm memory_gb=6 cpus=3 (cold boot)", ok, out[:200]):
+            ok, out = sh2(extra, "sysctl -n hw.ncpu hw.memsize")
+            r.check("macos: the guest sees 3 CPUs and 6 GB", ok and stdout(out).split() == ["3", str(6 << 30)], out[-200:])
+    finally:
+        m.tool("delete_vm", name=extra)
+
+
+def macos(m, vm, r):
+    ok, out = m.tool("run_command", name=vm, command="uname -sm; sw_vers -productVersion; sudo -n true && echo root-ok")
+    kernel = "Darwin x86_64" if platform.system() == "Linux" else "Darwin arm64"
+    r.check("run_command runs bash on macOS, with sudo", ok and kernel in out and "root-ok" in out, out[:200])
+    gateway_checks(m, vm, r)
+    res = m.call("take_screenshot", name=vm)
+    size = max((len(c.get("data", "")) * 3 // 4 for c in res.get("content", []) if c.get("type") == "image"), default=0)
+    # One colour all over packs into a few KB; a desktop takes far more.
+    r.check("macos: take_screenshot shows a picture, not one colour", not res.get("isError") and size > 30_000, f"{size} bytes, {brief(res)}")
+
+    ok, app = m.desktop(vm, "launch_app", bundle_id="com.google.Chrome", urls=["https://example.com"])
+    pid = app.get("pid") if isinstance(app, dict) else None
+    if r.check("launch_app starts Chrome", ok and pid, str(app)[:200]):
+        def page_window(title="Example Domain"):
+            _, w = m.desktop(vm, "list_windows", pid=pid)
+            wins = w.get("windows", []) if isinstance(w, dict) else []
+            return next((x for x in wins if title in x.get("title", "")), None)
+        win = poll(page_window)
+        if r.check("Chrome shows the page", win is not None):
+            compact_observation(m, vm, r, pid, win["window_id"])
+        ok, app = m.desktop(vm, "launch_app", bundle_id="com.google.Chrome", urls=["https://www.wikipedia.org"])
+        second = ok and poll(lambda: page_window("Wikipedia"))
+        r.check("a second launch_app opens its page in the running Chrome", bool(second), str(app)[:200])
+        # macOS 15 and newer keep apps from the local network, which the Mac is on, unless told.
+        class Page(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                body = b"<title>smoke-mac-page</title>served by the Mac"
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *_):
+                pass
+        with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Page) as mac:
+            threading.Thread(target=mac.serve_forever, daemon=True).start()
+            ok, app = m.desktop(vm, "launch_app", bundle_id="com.google.Chrome", urls=[f"http://10.0.2.2:{mac.server_port}/"])
+            seen = ok and poll(lambda: page_window("smoke-mac-page"))
+            r.check("Chrome reaches a server on the Mac at 10.0.2.2", bool(seen), str(app)[:200])
+            mac.shutdown()
+
+    ok, app = m.desktop(vm, "launch_app", bundle_id="com.apple.TextEdit", additional_arguments=["-NSShowAppCentricOpenPanelInsteadOfUntitledFile", "NO"])
+    pid = app.get("pid") if isinstance(app, dict) else None
+    if r.check("launch_app starts TextEdit", ok and pid, str(app)[:200]):
+        def window():
+            _, w = m.desktop(vm, "list_windows", pid=pid)
+            wins = w.get("windows", []) if isinstance(w, dict) else []
+            return next((x for x in wins if x.get("title")), None)
+        win = poll(window)
+        if r.check("TextEdit has a window", win is not None):
+            phrase = "agentpc smoke test"
+            _, s = m.desktop(vm, "get_window_state", pid=pid, window_id=win["window_id"])
+            page = next((e for e in (s.get("elements", []) if isinstance(s, dict) else []) if e.get("role") == "AXTextArea"), None)
+            if r.check("get_window_state reads TextEdit's page", page is not None, str(s)[:200]):
+                ok, typed = m.desktop(vm, "type_text", pid=pid, window_id=win["window_id"], text=phrase,
+                                      snapshot_id=s["snapshot_id"], element_index=page["element_index"])
+                r.check("type_text", ok, str(typed)[:200])
+                _, s = m.desktop(vm, "get_window_state", pid=pid, window_id=win["window_id"], include_screenshot=False)
+                r.check("the text landed in TextEdit", phrase in json.dumps(s))
+    macos_lifecycle(m, vm, r)
+
+
 def reap_stale_vms(binary):
     """Delete smoke VMs a killed earlier run left behind (its MCP server is gone, so their
     owner isn't running); a concurrent run's VMs are left alone."""
@@ -2060,10 +2304,10 @@ def reap_stale_vms(binary):
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--bin", default="agentpc", help="agentpc binary to test")
-    ap.add_argument("--os", default="ubuntu,windows", help="comma-separated: ubuntu,windows,x86apps,arch,arch-x86apps")
+    ap.add_argument("--os", default="ubuntu,windows", help="comma-separated: ubuntu,windows,macos,x86apps,arch,arch-x86apps")
     a = ap.parse_args()
     names = [o.strip() for o in a.os.split(",") if o.strip()]
-    known = {"ubuntu", "windows", "x86apps", "arch", "arch-x86apps"}
+    known = {"ubuntu", "windows", "macos", "x86apps", "arch", "arch-x86apps"}
     if not names or any(n not in known for n in names):
         ap.error(f"--os takes one or more of: {', '.join(sorted(known))}")
 
@@ -2094,6 +2338,7 @@ def main():
                 {
                     "ubuntu": ubuntu,
                     "windows": windows,
+                    "macos": macos,
                     "x86apps": x86apps,
                     "arch": arch,
                     "arch-x86apps": lambda m, vm, r: x86apps(m, vm, r, "arch"),

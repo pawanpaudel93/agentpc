@@ -4,7 +4,7 @@
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use hmac::{Hmac, KeyInit, Mac};
@@ -31,11 +31,35 @@ pub fn url(inst: &Instance) -> String {
         .vnc_password()
         .map(|p| format!("&password={p}"))
         .unwrap_or_default();
+    let bgr = if inst.os.in_vz() { "&bgr=1" } else { "" };
     format!(
-        "http://127.0.0.1:{PORT}/vnc.html#autoconnect=1&resize=scale&host=127.0.0.1&port={}&path={pass}",
+        "http://127.0.0.1:{PORT}/vnc.html#autoconnect=1&resize=scale&host=127.0.0.1&port={}&path={bgr}{pass}",
         inst.ws_port()
     )
 }
+
+/// noVNC's `core/display.js`, swapping red and blue where the page's URL says `bgr=1`. Apple's
+/// VNC server sends blue first whatever noVNC asks for, and noVNC takes it for what it asked.
+fn with_bgr(display_js: &str) -> String {
+    const BGR: &str = "/[#&]bgr=1(&|$)/.test(window.location.hash)";
+    display_js
+        .replacen(
+            BLIT,
+            &format!(
+                "if ({BGR}) {{\n                data = data.slice();\n                for (let i = 0; i < data.length; i += 4) {{\n                    [data[i], data[i + 2]] = [data[i + 2], data[i]];\n                }}\n            }}\n            {BLIT}"
+            ),
+            1,
+        )
+        .replacen(
+            FILL,
+            &format!("{FILL}\n        if ({BGR}) color = [color[2], color[1], color[0]];"),
+            1,
+        )
+}
+
+/// Where noVNC 1.6.0 draws pixels and picks a fill colour (a noVNC bump must keep both).
+const BLIT: &str = "let img = new ImageData(data, width, height);";
+const FILL: &str = "_setFillColor(color) {";
 
 /// Opening a browser is a per-call convenience, not a VM setting or a creation failure.
 pub fn open_created(result: Result<String>, requested: bool) -> Result<String> {
@@ -46,18 +70,41 @@ pub fn open_created(result: Result<String>, requested: bool) -> Result<String> {
             bail!("the local viewer is unavailable");
         }
         // noVNC's URL can contain a VNC credential; never echo it or opener diagnostics.
-        let status = Command::new("open")
+        let opener = if crate::host::MACOS {
+            "open"
+        } else {
+            "xdg-open"
+        };
+        let child = Command::new(opener)
             .arg(at)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .status()
+            .spawn()
             .context("launch default browser")?;
-        if !status.success() {
-            bail!("default browser launcher failed");
-        }
-        Ok(())
+        browser_opened(child, OPENER_TIMEOUT)
     })
+}
+
+/// How long the browser launcher may take to report a failure.
+const OPENER_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Whether the launcher worked. On some Linux desktops `xdg-open` becomes the browser itself and
+/// ends with it, so one still running after `limit` has opened the page.
+fn browser_opened(mut child: std::process::Child, limit: Duration) -> Result<()> {
+    let deadline = Instant::now() + limit;
+    while Instant::now() < deadline {
+        if let Some(status) = child.try_wait()? {
+            if !status.success() {
+                bail!("default browser launcher failed");
+            }
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // Reap it when it ends, for a long-lived parent (the MCP server).
+    std::thread::spawn(move || child.wait());
+    Ok(())
 }
 
 fn after_create(
@@ -72,7 +119,10 @@ fn after_create(
             .next()
             .context("created VM has no name")?;
         if open(name).is_err() {
-            info.push_str("\n  warning: VM is ready, but its viewer could not be opened in the Mac's default browser");
+            info.push_str(&format!(
+                "\n  warning: VM is ready, but its viewer could not be opened in the {}'s default browser",
+                crate::host::NAME
+            ));
         }
     }
     Ok(info)
@@ -366,7 +416,7 @@ pub fn ensure_running() -> Result<()> {
         ensure_novnc,
         || {
             use std::os::unix::process::CommandExt;
-            Command::new(std::env::current_exe()?)
+            Command::new(crate::host::current_exe()?)
                 .arg("__viewer")
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
@@ -387,13 +437,7 @@ pub fn stop_if_idle() {
 /// Confirm `pid` is our viewer subprocess (`agentpc __viewer`) before signalling it, so a
 /// recycled pid in a stale viewer.pid isn't killed by mistake.
 fn pid_is_our_viewer(pid: i32) -> bool {
-    let Ok(out) = Command::new("ps")
-        .args(["-ww", "-o", "command=", "-p", &pid.to_string()])
-        .output()
-    else {
-        return false;
-    };
-    String::from_utf8_lossy(&out.stdout).contains("__viewer")
+    crate::host::command_line(pid).is_ok_and(|cmd| cmd.contains("__viewer"))
 }
 
 /// Foreground server loop (`agentpc __viewer`).
@@ -446,7 +490,10 @@ fn serve_on(server: &tiny_http::Server, key: &str, root: &Path) {
                 Some("json") => "application/json",
                 _ => "application/octet-stream",
             };
-            let data = std::fs::read(&file).unwrap_or_default();
+            let mut data = std::fs::read(&file).unwrap_or_default();
+            if path == "core/display.js" {
+                data = with_bgr(&String::from_utf8_lossy(&data)).into_bytes();
+            }
             tiny_http::Response::from_data(data)
                 .with_header(tiny_http::Header::from_bytes("Content-Type", mime).unwrap())
                 .boxed()
@@ -462,6 +509,15 @@ fn serve_on(server: &tiny_http::Server, key: &str, root: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn both_places_novnc_draws_colours_swap_for_a_bgr_server() {
+        let out = with_bgr(&format!("{BLIT}\n{FILL}\n"));
+        assert_eq!(out.matches("bgr=1").count(), 2, "{out}");
+        let (swap, draw) = (out.find("data[i + 2]").unwrap(), out.find(BLIT).unwrap());
+        assert!(swap < draw, "{out}");
+    }
+
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, OnceLock};
 
