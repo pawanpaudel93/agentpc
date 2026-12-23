@@ -1882,7 +1882,8 @@ if [ "$n" -eq 0 ]; then
   exit 0
 fi
 $S kill -TERM $(targets) 2>/dev/null
-i=0; while [ -n "$(targets)" ] && [ $i -lt 25 ]; do sleep 0.2; i=$((i + 1)); done
+# About 5 s by the clock, not by rounds: on a slow or loaded VM a single scan takes seconds.
+t=$SECONDS; while [ -n "$(targets)" ] && [ $((SECONDS - t)) -le 5 ]; do sleep 0.2; done
 for r in 1 2 3; do
   left=$(targets); [ -z "$left" ] && break
   $S kill -KILL $left 2>/dev/null
