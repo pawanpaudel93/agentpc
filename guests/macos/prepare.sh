@@ -66,10 +66,17 @@ if [ ! -d "$chrome" ]; then
     ditto "$tmp/Google Chrome.app" "$chrome"
     rm -rf "$tmp"
 fi
+# With Spotlight off nothing else tells macOS of a copied app, and it can't be opened by its id.
+sudo -u agent -H /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister \
+    -f "$chrome"
 # No first-run pages, and no updater: VMs are throwaway.
 support="$home/Library/Application Support/Google/Chrome"
 sudo -u agent -H mkdir -p "$support"
 [ -e "$support/First Run" ] || sudo -u agent -H touch "$support/First Run"
+# Nor its What's New tab, which would cover the first page an agent opens: on macOS Chrome takes
+# PromotionalTabsEnabled only from a device manager.
+[ -e "$support/Local State" ] || echo '{"browser":{"last_whats_new_version":9999}}' |
+    sudo -u agent -H tee "$support/Local State" >/dev/null
 agent_defaults write com.google.Keystone.Agent checkInterval -int 0
 for key in DefaultBrowserSettingEnabled MetricsReportingEnabled PromotionalTabsEnabled \
     PasswordManagerEnabled; do
