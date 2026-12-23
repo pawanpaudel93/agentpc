@@ -9,7 +9,9 @@ can run `agentpc mcp-install` (or install first: see README.md).
 
 ## Using the VMs
 
-"The Mac" below is the computer agentpc runs on, which can also be a Linux one.
+"The Mac" below is the computer agentpc runs on, which can also be a Linux one. On an x86_64 Linux
+computer guests are x86_64 too: x64 Windows and x86 Linux programs run directly, so ignore what is
+said about `x86apps`, FEX and Prism, and Ubuntu and Arch images are built on first use, not downloaded.
 
 | Tool | Use |
 | --- | --- |
