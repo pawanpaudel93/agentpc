@@ -704,8 +704,9 @@ async fn fetch_blob(
     let mut to = Partial::open(&part, blob.size).await?;
     let mut kept = to.len > 0;
     let mut failures = 0;
+    // The most any try got to: a server without ranges starts each one over.
+    let mut best = to.len;
     loop {
-        let before = to.len;
         let error = match fetch_rest(registry, blob, &mut to, done, total).await {
             Ok(()) => {
                 to.file.flush().await?;
@@ -728,7 +729,8 @@ async fn fetch_blob(
             }
             Err(Stop::Lost(e)) => e,
         };
-        if to.len >= before + PROGRESS {
+        if to.len >= best + PROGRESS {
+            best = to.len;
             failures = 0;
         }
         failures += 1;
@@ -1114,6 +1116,12 @@ mod tests {
             (b"abc", vec![rest(2, b"cdef")], &["3-"], false),
             // Never the whole of it.
             (b"", vec![cut(b""); 5], &["", "", "", "", ""], false),
+            (
+                b"",
+                [vec![cut(b"ab")], vec![rest(2, b""); 4]].concat(),
+                &["", "2-", "2-", "2-", "2-"],
+                false,
+            ),
         ];
         let runtime = tokio::runtime::Runtime::new().unwrap();
         for (i, (left, replies, ranges, works)) in cases.into_iter().enumerate() {
@@ -1136,6 +1144,8 @@ mod tests {
                 assert_eq!(done.into_inner(), 6, "case {i}");
             }
         }
+        // The next pull goes on from what the last case got.
+        assert_eq!(std::fs::read(&part).unwrap(), b"ab");
         std::fs::remove_dir_all(root).unwrap();
     }
 
