@@ -758,6 +758,9 @@ fn pwsh_command() -> (Command, TempDir) {
     let cache = tempdir();
     let mut cmd = Command::new("pwsh");
     cmd.env("XDG_CACHE_HOME", &cache.0);
+    // pwsh on macOS reads its own arguments from the kernel to spot a login shell, and that
+    // read fails now and then under load (errno 5, then SIGABRT). This variable skips it.
+    cmd.env("__PWSH_LOGIN_CHECKED", "1");
     (cmd, cache)
 }
 
