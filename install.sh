@@ -190,7 +190,10 @@ install_qemu_linux() {
       x86_64) set -- qemu-system-x86 ovmf ;;
       *) set -- qemu-system-arm qemu-efi-aarch64 ;;
     esac
-    set -- apt-get install -y "$@" qemu-utils openssh-client xz-utils
+    # QEMU only recommends its windows and audio, which agentpc doesn't use (300 MB and more), but
+    # also its network card's boot ROM and disk formats, which it does.
+    set -- apt-get install -y --no-install-recommends "$@" ipxe-qemu qemu-block-extra qemu-utils \
+      openssh-client xz-utils
   elif has dnf; then
     case "$ARCH" in
       x86_64) set -- qemu-system-x86 edk2-ovmf ;;

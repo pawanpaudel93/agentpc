@@ -415,7 +415,7 @@ pub(crate) fn build_locked(image: &Image, iso: Option<PathBuf>) -> Result<()> {
     let mut info = guest_info(&guard.inst)?;
     check_desktop_server(image, &info.desktop_server)?;
     if let (Os::Windows, Some(p)) = (os, &iso_path) {
-        record_iso(&mut info, p)?;
+        record_iso(&mut info, p, &image.version)?;
     }
     if let Some((_, release)) = &restore {
         info.base = format!(
@@ -428,6 +428,11 @@ pub(crate) fn build_locked(image: &Image, iso: Option<PathBuf>) -> Result<()> {
     }
     info.built = crate::instance::local_date();
     info.base_setup = base_setup_id(image);
+    // `prepare_guest` ran on this very disk, so it needs no `bake_base`. Windows still gets one:
+    // its installer VM had another display device than its VMs.
+    if os == Os::Ubuntu {
+        info.base_guest_scripts = guest_scripts_id(image);
+    }
     promote_image(&guard.inst)?;
     // The image disk is written and the build VM removed; snapshot_locked guards its own VM.
     guard.keep();
@@ -1431,13 +1436,19 @@ echo "server=$(/Applications/CuaDriver.app/Contents/MacOS/cua-driver --version 2
 }
 
 /// Note which ISO a Windows image was built from: a readable description plus its checksum.
-pub fn record_iso(info: &mut ImageInfo, iso: &Path) -> Result<()> {
+pub fn record_iso(info: &mut ImageInfo, iso: &Path, version: &str) -> Result<()> {
     let name = iso
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    log!("checksumming {name}");
-    let sha = sha256_file(iso)?;
+    let sha = match windows_iso_entry(version).filter(|w| iso == downloaded_iso_path(w)) {
+        // `windows_iso` checked it against this just before the install.
+        Some(w) => w.sha256.to_string(),
+        None => {
+            log!("checksumming {name}");
+            sha256_file(iso)?
+        }
+    };
     info.base = match windows_isos(Arch::HOST).iter().find(|w| w.sha256 == sha) {
         Some(w) => format!("{} ISO, {}, en-us", w.what, windows_arch(Arch::HOST)),
         None => describe_iso(&name),
@@ -2223,6 +2234,11 @@ fn build_ubuntu(inst: &Instance) -> Result<()> {
     let arch = Arch::HOST.dpkg();
     let file = format!("ubuntu-{version}-server-cloudimg-{arch}.img");
     let base = cache_dir().join(&file);
+    // A release's plain and x86apps images start from the same file.
+    let lock = crate::instance::lock(
+        &cache_dir().join(format!(".{file}.lock")),
+        Some("waiting for another build's Ubuntu download"),
+    )?;
     if !base.is_file() {
         log!("downloading the Ubuntu {version} cloud image");
         let url = format!("https://cloud-images.ubuntu.com/releases/{version}/release/{file}");
@@ -2251,6 +2267,7 @@ fn build_ubuntu(inst: &Instance) -> Result<()> {
         }
         std::fs::rename(&part, &base)?;
     }
+    drop(lock);
     // Relative backing path so $AGENTPC_HOME can move; promote flattens it anyway.
     run(
         "qemu-img",
