@@ -213,7 +213,7 @@ mod tests {
     fn a_master_notices_a_dead_guest_long_before_a_user_command_would() {
         let link = PollSsh::new(Os::Ubuntu, |remote| {
             let mut args = vec!["-F".to_string(), "none".to_string()];
-            args.extend(crate::ops::SSH_OPTS.map(String::from));
+            args.extend(crate::ops::ssh_opts().into_iter().map(String::from));
             args.extend(["x@127.0.0.1".to_string(), remote.to_string()]);
             args
         });

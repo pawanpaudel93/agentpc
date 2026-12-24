@@ -56,6 +56,16 @@ pub const SSH_OPTS: [&str; 26] = [
     "KexAlgorithms=^curve25519-sha256",
 ];
 
+/// `SSH_OPTS`, plus AES-GCM ahead of ssh's default ChaCha20 where this computer's processor and
+/// ssh make it the faster one, for copies and tunnels above all (see `host::fast_aes_gcm`).
+pub fn ssh_opts() -> Vec<&'static str> {
+    let mut opts = SSH_OPTS.to_vec();
+    if crate::host::fast_aes_gcm() {
+        opts.extend(["-o", "Ciphers=^aes128-gcm@openssh.com"]);
+    }
+    opts
+}
+
 /// `ssh` argv (without the program) that runs `remote` in the instance.
 pub fn ssh_args(inst: &Instance, remote: &str) -> Vec<String> {
     let mut a = vec![
@@ -64,7 +74,7 @@ pub fn ssh_args(inst: &Instance, remote: &str) -> Vec<String> {
         "-p".into(),
         inst.ssh_port().to_string(),
     ];
-    a.extend(SSH_OPTS.iter().map(|s| s.to_string()));
+    a.extend(ssh_opts().iter().map(|s| s.to_string()));
     a.push("agent@127.0.0.1".into());
     a.push(remote.into());
     a
@@ -361,7 +371,7 @@ fn scp(inst: &Instance, from: &str, to: &str) -> Result<()> {
     let port = inst.ssh_port().to_string();
     let out = Command::new("scp")
         .args(["-r", "-i", &key, "-P", &port])
-        .args(SSH_OPTS)
+        .args(ssh_opts())
         .args([from, to])
         .output()
         .context("run scp")?;
@@ -438,7 +448,7 @@ pub fn forward(
         "-p".into(),
         inst.ssh_port().to_string(),
     ])
-    .args(SSH_OPTS)
+    .args(ssh_opts())
     .args([
         "-N",
         "-o",
@@ -480,7 +490,7 @@ pub fn forward(
             crate::instance::kill(pid, 9);
             bail!("forwarding port {host_port}: the tunnel did not come up");
         }
-        std::thread::sleep(Duration::from_millis(100));
+        std::thread::sleep(Duration::from_millis(20));
     }
     std::fs::write(&pid_file, format!("{pid}\n{guest_port}\n"))?;
     // Reap it when the VM stops and the tunnel dies, so a long-lived MCP server keeps no zombie.
@@ -891,10 +901,10 @@ fn poll_ready(
     }
 }
 
-/// The pause between readiness checks: a tenth of the time waited so far, so a VM is noticed
+/// The pause between readiness checks: a fortieth of the time waited so far, so a VM is noticed
 /// soon after it's ready without a long image build being asked several times a second.
 fn ready_pause(waited: Duration) -> Duration {
-    (waited / 10).clamp(Duration::from_millis(200), Duration::from_secs(2))
+    (waited / 40).clamp(Duration::from_millis(100), Duration::from_secs(2))
 }
 
 /// How long to wait for the guest's SSH greeting. Short at first, since a connection made before
@@ -2497,21 +2507,23 @@ pub fn stop_orphans() -> Vec<String> {
     let Ok(all) = Instance::list() else {
         return vec![];
     };
-    let mut stopped = vec![];
     let orphan = |i: &Instance| i.running() && owner_alive(i) == Some(false) && !owner_keeps(i);
-    for inst in all {
-        if !orphan(&inst) {
-            continue;
+    // At the same time: a guest may take a while to shut down.
+    let stopped: Vec<String> = for_each_vm(&all, |inst| {
+        if !orphan(inst) {
+            return None;
         }
         // Again under the VM's lock: a session may have adopted it in between.
-        let Ok(_lock) = inst.lock() else { continue };
-        if orphan(&inst) {
-            stop_forwards(&inst);
-            if qemu::stop(&inst).is_ok() {
-                stopped.push(inst.name.clone());
-            }
+        let _lock = inst.lock().ok()?;
+        if !orphan(inst) {
+            return None;
         }
-    }
+        stop_forwards(inst);
+        qemu::stop(inst).ok().map(|_| inst.name.clone())
+    })
+    .into_iter()
+    .flatten()
+    .collect();
     if !stopped.is_empty() {
         viewer::stop_if_idle();
     }
@@ -2685,11 +2697,28 @@ pub fn read_log(inst: &Instance, which: &str, tail: usize) -> Result<String> {
         _ => bail!("log must be 'qemu' or 'serial'"),
     };
     let path = inst.dir.join(file);
-    let text =
-        std::fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
-    let lines: Vec<&str> = text.lines().collect();
-    let start = lines.len().saturating_sub(tail);
-    Ok(lines[start..].join("\n"))
+    last_lines(&path, tail, 64 * 1024).with_context(|| format!("read {}", path.display()))
+}
+
+/// The last `tail` lines of a file, read from its end in growing windows, the first of `window`
+/// bytes: a serial log grows for as long as its VM runs.
+fn last_lines(path: &Path, tail: usize, mut window: u64) -> std::io::Result<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(path)?;
+    let size = file.metadata()?.len();
+    loop {
+        let from = size.saturating_sub(window);
+        file.seek(SeekFrom::Start(from))?;
+        let mut bytes = Vec::new();
+        file.by_ref().take(size - from).read_to_end(&mut bytes)?;
+        // One newline more than the lines asked for: the window may begin inside a line.
+        if from == 0 || bytes.iter().filter(|b| **b == b'\n').count() > tail {
+            let text = String::from_utf8_lossy(&bytes);
+            let lines: Vec<&str> = text.lines().collect();
+            return Ok(lines[lines.len().saturating_sub(tail)..].join("\n"));
+        }
+        window = window.saturating_mul(4);
+    }
 }
 
 #[cfg(test)]
@@ -2952,10 +2981,38 @@ mod tests {
     }
 
     #[test]
+    fn a_log_tail_is_the_same_however_little_is_read_at_first() {
+        let path = std::env::temp_dir().join(format!("agentpc-tail-{}", std::process::id()));
+        for text in [
+            "",
+            "\n",
+            "one",
+            "one\n",
+            "a\n\nb\r\n\u{e9}t\u{e9}\nlast",
+            "a\n\nb\nlong line\n\n",
+        ] {
+            std::fs::write(&path, text).unwrap();
+            let lines: Vec<&str> = text.lines().collect();
+            for tail in 0..8 {
+                let want = lines[lines.len().saturating_sub(tail)..].join("\n");
+                for window in 1..20 {
+                    let got = last_lines(&path, tail, window).unwrap();
+                    assert_eq!(got, want, "{text:?}, {tail} lines, {window} bytes");
+                }
+            }
+        }
+        // A guest's serial port can say anything.
+        std::fs::write(&path, b"ok\n\xff\n").unwrap();
+        assert_eq!(last_lines(&path, 1, 64).unwrap(), "\u{fffd}");
+        std::fs::remove_file(&path).unwrap();
+        assert!(last_lines(&path, 1, 64).is_err());
+    }
+
+    #[test]
     fn readiness_checks_slow_down_as_the_wait_grows() {
         let pause = |s| ready_pause(Duration::from_secs(s));
-        assert_eq!(pause(0), Duration::from_millis(200));
-        assert_eq!(pause(10), Duration::from_secs(1));
+        assert_eq!(pause(0), Duration::from_millis(100));
+        assert_eq!(pause(10), Duration::from_millis(250));
         assert_eq!(pause(2700), Duration::from_secs(2));
     }
 

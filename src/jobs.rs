@@ -39,7 +39,7 @@ pub const HEAD_BYTES: usize = 64;
 /// The longest cursor string accepted (a real one is about 250 characters).
 pub const CURSOR_MAX_CHARS: usize = 1024;
 
-/// Pause between status checks while waiting.
+/// The longest pause between status checks while waiting (see `pause`).
 pub const POLL_INTERVAL: Duration = Duration::from_secs(1);
 
 /// While waiting, a status check gets what is left of the wait plus this much for the
@@ -61,7 +61,7 @@ const UNKNOWN_NOTE: &str = "A record of this job is not valid (an exit record th
 /// Pacing of a status call: tests use short ones.
 #[derive(Clone, Copy, Debug)]
 pub struct Pacing {
-    /// Pause between status checks while waiting.
+    /// The longest pause between status checks while waiting.
     pub poll: Duration,
     /// While waiting, a check gets the time left in the wait plus this (never a fresh
     /// minimum): the explicit allowance for the transport.
@@ -1146,8 +1146,14 @@ where
             }
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
-        tokio::time::sleep(pacing.poll.min(remaining)).await;
+        tokio::time::sleep(pause(started.elapsed(), pacing.poll).min(remaining)).await;
     }
+}
+
+/// The pause before the next status check: a fifth of the time waited so far, from 200 ms up to
+/// `longest`, so the end of a short job is noticed soon and a long one isn't asked about more.
+fn pause(waited: Duration, longest: Duration) -> Duration {
+    (waited / 5).max(Duration::from_millis(200)).min(longest)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -3468,6 +3474,13 @@ mod tests {
             Box::pin(async move { r }) as Played
         };
         (seen, f)
+    }
+
+    #[test]
+    fn checks_slow_down_to_the_longest_pause() {
+        let after = |ms| pause(Duration::from_millis(ms), POLL_INTERVAL).as_millis();
+        assert_eq!([after(0), after(2000), after(5000)], [200, 400, 1000]);
+        assert_eq!(after(30_000), 1000);
     }
 
     #[tokio::test]

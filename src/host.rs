@@ -45,6 +45,13 @@ fn config_dir(macos: bool, home: &Path, xdg: Option<std::ffi::OsString>) -> Path
 /// The command line of process `pid`, empty if there is no such process. An error when that
 /// can't be told. Linux says it itself; `ps` isn't on every installation, nor always the same.
 pub fn command_line(pid: i32) -> std::io::Result<String> {
+    if !crate::instance::pid_exists(pid) {
+        return Ok(String::new());
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(args) = process_args(pid) {
+        return Ok(args);
+    }
     if MACOS {
         let out = std::process::Command::new("ps")
             .args(["-ww", "-o", "command=", "-p", &pid.to_string()])
@@ -56,6 +63,71 @@ pub fn command_line(pid: i32) -> std::io::Result<String> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
         Err(e) => Err(e),
     }
+}
+
+/// A process's arguments from the kernel, which saves starting a `ps` for them. None when it
+/// won't say (a zombie, another user's process): `ps` can tell those.
+#[cfg(target_os = "macos")]
+fn process_args(pid: i32) -> Option<String> {
+    use std::ffi::{c_int, c_void};
+    unsafe extern "C" {
+        fn sysctl(
+            name: *mut c_int,
+            name_len: u32,
+            old: *mut c_void,
+            old_len: *mut usize,
+            new: *mut c_void,
+            new_len: usize,
+        ) -> c_int;
+    }
+    const CTL_KERN: c_int = 1;
+    const KERN_PROCARGS2: c_int = 49;
+    // macOS's ARG_MAX, which arguments and environment together can't exceed.
+    let mut buf = vec![0u8; 1024 * 1024];
+    let mut len = buf.len();
+    let mut name = [CTL_KERN, KERN_PROCARGS2, pid];
+    // SAFETY: `name` and `buf` are live, and `len` is `buf`'s size, which the kernel lowers to
+    // the bytes it wrote.
+    let got = unsafe {
+        sysctl(
+            name.as_mut_ptr(),
+            name.len() as u32,
+            buf.as_mut_ptr().cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if got != 0 {
+        return None;
+    }
+    args_in(buf.get(..len)?)
+}
+
+/// The arguments in a KERN_PROCARGS2 reply, joined with spaces as `ps` does: their number, the
+/// program's path, NULs up to the first argument, the arguments, then the environment.
+#[cfg(any(target_os = "macos", test))]
+fn args_in(reply: &[u8]) -> Option<String> {
+    let (count, rest) = reply.split_first_chunk::<4>()?;
+    let count = usize::try_from(i32::from_ne_bytes(*count)).ok()?;
+    let rest = &rest[rest.iter().position(|b| *b == 0)?..];
+    let rest = &rest[rest.iter().position(|b| *b != 0)?..];
+    let args: Vec<_> = rest
+        .split(|b| *b == 0)
+        .take(count)
+        .map(String::from_utf8_lossy)
+        .collect();
+    (count > 0 && args.len() == count).then(|| args.join(" "))
+}
+
+/// Whether ssh encrypts faster with AES-GCM than with its default, ChaCha20: about 4 times on a
+/// processor with AES instructions, but far slower on one without. Only claimed for x86_64 Linux:
+/// macOS's own ssh is built on LibreSSL, which only lately uses those instructions on ARM64.
+pub fn fast_aes_gcm() -> bool {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    return is_x86_feature_detected!("aes") && is_x86_feature_detected!("pclmulqdq");
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    false
 }
 
 /// Wait up to `limit` for the `program` that was process `pid` to be gone on Linux. It frees a
@@ -92,6 +164,10 @@ pub fn process_start(pid: u32) -> Option<String> {
         let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
         let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
         return Some(format!("{} {}", boot.trim(), start_ticks(&stat)?));
+    }
+    // A dead owner is the usual answer for a stopped VM; it needs no `ps`.
+    if !crate::instance::pid_exists(pid as i32) {
+        return None;
     }
     let out = std::process::Command::new("ps")
         .args(["-o", "lstart=", "-p", &pid.to_string()])
@@ -523,6 +599,19 @@ mod tests {
         child.wait().unwrap();
         assert_eq!(command_line(pid as i32).unwrap(), "");
         assert_eq!(process_start(pid), None);
+    }
+
+    #[test]
+    fn arguments_are_read_from_the_kernels_reply() {
+        let reply = |count: i32, rest: &[u8]| args_in(&[&count.to_ne_bytes(), rest].concat());
+        let rest = b"/bin/qemu\0\0\0\0qemu\0-name\0\0a b\0HOME=/x\0";
+        assert_eq!(reply(4, rest).as_deref(), Some("qemu -name  a b"));
+        assert_eq!(reply(1, rest).as_deref(), Some("qemu"));
+        assert_eq!(reply(0, rest), None);
+        assert_eq!(reply(-1, rest), None);
+        assert_eq!(reply(9, b"/bin/qemu\0\0qemu\0"), None);
+        assert_eq!(reply(1, b"/bin/qemu"), None);
+        assert_eq!(args_in(b"\x01"), None);
     }
 
     #[test]
