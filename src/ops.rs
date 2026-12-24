@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 
-use crate::host::Arch;
+use crate::host::{Arch, copy_file};
 use crate::instance::{Image, Instance, Os, pid_alive, ssh_key};
 use crate::{log, qemu, viewer};
 
@@ -988,7 +988,7 @@ pub fn clone_disk(inst: &Instance) -> Result<()> {
         )?;
     }
     let _ = std::fs::remove_file(inst.vars());
-    std::fs::copy(vars, inst.vars())?;
+    copy_file(&vars, &inst.vars())?;
     set_writable(&inst.vars())?; // image files are read-only
     std::fs::write(
         inst.dir.join("base"),
@@ -1604,8 +1604,21 @@ fn boot_from(inst: &Instance, state: Option<&Path>) -> Result<String> {
     if let Err(e) = viewer::ensure_running() {
         log!("{}: viewer unavailable ({e:#})", inst.name);
     }
-    let took = wait_usable(inst, Duration::from_secs(inst.os.boot_timeout()), warm)?;
-    settle_guest(inst, untouched);
+    let limit = Duration::from_secs(inst.os.boot_timeout());
+    let (took, settled) = if warm && !running {
+        // A resumed guest usually answers at once: ask both at the same time.
+        std::thread::scope(|s| {
+            let settled = s.spawn(|| settle_guest(inst, untouched, Duration::from_secs(20)));
+            let took = wait_usable(inst, limit, warm);
+            (took, settled.join().is_ok_and(|r| r.is_ok()))
+        })
+    } else {
+        (wait_usable(inst, limit, warm), false)
+    };
+    let took = took?;
+    if !settled && let Err(e) = settle_guest(inst, untouched, SETTLE_LIMIT) {
+        log!("{}: {e}", inst.name);
+    }
     log!("{} ready in {:.1}s", inst.name, took.as_secs_f32());
     Ok(info(inst) + &note + &macos_notes(inst))
 }
@@ -1791,9 +1804,9 @@ fn clone_checkpoint_files(cp: &Path, inst: &Instance) -> Result<()> {
     }
     let _ = std::fs::remove_file(inst.resume_marker());
     let _ = std::fs::remove_file(inst.dir.join(ZONE_MARKER));
-    std::fs::copy(&disk, inst.disk()).context("copy the checkpoint's disk")?;
+    copy_file(&disk, &inst.disk()).context("copy the checkpoint's disk")?;
     set_writable(&inst.disk())?;
-    std::fs::copy(&vars, inst.vars()).context("copy the checkpoint's firmware vars")?;
+    copy_file(&vars, &inst.vars()).context("copy the checkpoint's firmware vars")?;
     set_writable(&inst.vars())?;
     if inst.os.in_vz() {
         copy_identity(&inst.image.identity(), inst)?;
@@ -1961,8 +1974,8 @@ pub fn checkpoint(inst: &Instance, label: &str) -> Result<String> {
         if inst.os.in_vz() && !inst.running() {
             crate::vz::wait_released(inst)?;
         }
-        std::fs::copy(inst.disk(), tmp.join(inst.os.disk_name()))?;
-        std::fs::copy(inst.vars(), tmp.join("vars.fd"))?;
+        copy_file(&inst.disk(), &tmp.join(inst.os.disk_name()))?;
+        copy_file(&inst.vars(), &tmp.join("vars.fd"))?;
         Ok(())
     };
     let saved = if inst.running() {
@@ -2035,8 +2048,8 @@ pub fn restore(inst: &Instance, label: &str) -> Result<String> {
     // interrupted restore can't leave a half-written disk. The VM runs on until the copies are
     // whole: one that fails must not cost the user what was running.
     let copied = (|| -> Result<()> {
-        std::fs::copy(dir.join(inst.os.disk_name()), &disk_tmp)?;
-        std::fs::copy(dir.join("vars.fd"), &vars_tmp)?;
+        copy_file(&dir.join(inst.os.disk_name()), &disk_tmp)?;
+        copy_file(&dir.join("vars.fd"), &vars_tmp)?;
         set_writable(&disk_tmp)?;
         set_writable(&vars_tmp)
     })();
@@ -2079,9 +2092,14 @@ const SETTLE_LIMIT: Duration = Duration::from_secs(60);
 ///   stops emulating x86 memory ordering only when that's safe. Every boot, since a snapshot
 ///   or checkpoint may come from a run in the other mode.
 ///
-/// Best-effort: a step that fails is logged (an unknown zone is ignored) and stops no other.
+/// Best-effort: a step that fails is logged (an unknown zone is ignored) and stops no other. An
+/// error when the guest didn't answer within `limit`; asking again is harmless.
 /// `untouched` (see `claim_first_boot`) says the guest's answers can be kept for other VMs.
-fn settle_guest(inst: &Instance, untouched: bool) {
+fn settle_guest(
+    inst: &Instance,
+    untouched: bool,
+    limit: Duration,
+) -> std::result::Result<(), String> {
     let marker = inst.dir.join(ZONE_MARKER);
     let zone = crate::instance::mac_timezone()
         .filter(|tz| plain_zone(tz))
@@ -2103,9 +2121,9 @@ fn settle_guest(inst: &Instance, untouched: bool) {
     };
     let mut ssh = Command::new("ssh");
     ssh.args(ssh_args(inst, &cmd)).stderr(Stdio::piped());
-    let reply = run_within(&mut ssh, SETTLE_LIMIT);
+    let reply = run_within(&mut ssh, limit);
     let why = reply.as_ref().map_or_else(
-        || format!("no answer (limit {} s)", SETTLE_LIMIT.as_secs()),
+        || format!("no answer (limit {} s)", limit.as_secs()),
         |out| plain_text(&out.stderr),
     );
     let Some(out) = reply.filter(|out| out.status.success()) else {
@@ -2113,8 +2131,7 @@ fn settle_guest(inst: &Instance, untouched: bool) {
             Some(_) => "the clock, time zone and FEX's memory model",
             None => "the clock and time zone",
         };
-        log!("{}: setting {what} failed: {why}", inst.name);
-        return;
+        return Err(format!("setting {what} failed: {why}"));
     };
     let said = String::from_utf8_lossy(&out.stdout);
     for (failed, what) in [
@@ -2133,6 +2150,7 @@ fn settle_guest(inst: &Instance, untouched: bool) {
         };
         record_zone(&said, &zone, &marker, &windows_zone_file(), name);
     }
+    Ok(())
 }
 
 /// The command that moves a guest's clock on by `by`, for one whose clock stands still while the

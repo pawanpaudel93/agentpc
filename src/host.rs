@@ -269,6 +269,21 @@ pub fn copies_are_free(dir: &Path) -> bool {
     cloned
 }
 
+/// `std::fs::copy`, but a file's holes stay holes on Linux too: written out as zeros, those of a
+/// VM's disk (what its guest freed) take time and space again in every copy.
+pub fn copy_file(from: &Path, to: &Path) -> std::io::Result<()> {
+    let copied = !MACOS
+        && std::process::Command::new("cp")
+            .args(["--reflink=auto", "--sparse=auto", "--"])
+            .args([from, to])
+            .output()
+            .is_ok_and(|o| o.status.success());
+    if copied {
+        return Ok(());
+    }
+    std::fs::copy(from, to).map(drop)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Arch {
     Arm64,
@@ -599,6 +614,27 @@ mod tests {
         child.wait().unwrap();
         assert_eq!(command_line(pid as i32).unwrap(), "");
         assert_eq!(process_start(pid), None);
+    }
+
+    #[test]
+    fn a_copy_keeps_the_content_the_mode_and_the_holes() {
+        use std::os::unix::fs::{FileExt, MetadataExt, PermissionsExt};
+        let dir = std::env::temp_dir().join(format!("agentpc-copy-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (from, to) = (dir.join("-from"), dir.join("to"));
+        let file = std::fs::File::create(&from).unwrap();
+        file.write_all_at(b"end", 8 << 20).unwrap();
+        file.set_permissions(std::fs::Permissions::from_mode(0o400))
+            .unwrap();
+        copy_file(&from, &to).unwrap();
+        assert!(std::fs::read(&from).unwrap() == std::fs::read(&to).unwrap());
+        let meta = std::fs::metadata(&to).unwrap();
+        assert_eq!(meta.mode() & 0o777, 0o400);
+        if !MACOS {
+            assert!(meta.blocks() * 512 < 1 << 20, "{} blocks", meta.blocks());
+        }
+        assert!(copy_file(&dir.join("missing"), &to).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

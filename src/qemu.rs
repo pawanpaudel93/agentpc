@@ -220,6 +220,20 @@ pub fn launch_macos(inst: &Instance, incoming: Option<&Path>, boot: crate::vz::B
     spawn(inst, cmd, Duration::from_secs(240))
 }
 
+/// The `-drive` option that has QEMU read and write `disk` through io_uring on Linux, without
+/// handing each request to another thread. Tried first: QEMU doesn't start with it where the
+/// kernel, its settings or QEMU's build leave it out.
+fn disk_aio(disk: &Path) -> &'static str {
+    let works = !crate::host::MACOS
+        && Command::new("qemu-img")
+            .args(["bench", "-c", "1", "-s", "512", "-i", "io_uring"])
+            .args(["-t", "writeback", "-f", "qcow2"])
+            .arg(disk)
+            .output()
+            .is_ok_and(|o| o.status.success());
+    if works { ",aio=io_uring" } else { "" }
+}
+
 /// Boot the Windows installer. WinPE has no virtio-gpu driver, so it gets ramfb.
 pub fn start_windows_installer(inst: &Instance, extra: &[String]) -> Result<()> {
     launch(inst, extra, None, true)
@@ -446,8 +460,9 @@ fn launch(
             );
             args.push("-drive".into());
             args.push(format!(
-                "file={},id=data,format=qcow2,if=none,discard=unmap,cache=writeback",
-                inst.disk().display()
+                "file={},id=data,format=qcow2,if=none,discard=unmap,cache=writeback{}",
+                inst.disk().display(),
+                disk_aio(&inst.disk())
             ));
             args.extend(
                 ["-device", "scsi-hd,drive=data,bus=scsi0.0,bootindex=3"].map(String::from),
@@ -467,8 +482,9 @@ fn launch(
             args.extend(["-device", DISPLAY_DEVICE].map(String::from));
             args.push("-drive".into());
             args.push(format!(
-                "file={},if=virtio,format=qcow2,discard=unmap,cache=writeback",
-                inst.disk().display()
+                "file={},if=virtio,format=qcow2,discard=unmap,cache=writeback{}",
+                inst.disk().display(),
+                disk_aio(&inst.disk())
             ));
         }
         Os::Macos => args.extend(crate::macos_x86::qemu_args(inst)?),
