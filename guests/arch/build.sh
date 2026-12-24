@@ -8,6 +8,8 @@ export DEBIAN_FRONTEND=noninteractive
 disk=${1:?usage: build.sh <disk>}
 
 echo "==> installing build tools and downloading Arch Linux ARM"
+# The Ubuntu image's package lists age; without an update apt asks for versions since replaced (404).
+apt-get -o DPkg::Lock::Timeout=300 update -q >/dev/null
 apt-get -o DPkg::Lock::Timeout=300 install -y -q arch-install-scripts libarchive-tools dosfstools \
     gdisk gnupg >/dev/null
 
