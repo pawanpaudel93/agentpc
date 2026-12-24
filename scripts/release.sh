@@ -9,6 +9,8 @@
 #   -y         don't ask before publishing
 #
 # RELEASE_ALLOW_DIRTY=1 lets --dry-run run on a dirty tree (for testing the script only).
+# RELEASE_SKIP_CI=1 publishes without a passing CI run, when CI can't run: then nothing has
+# run the Linux tests or booted a VM on Linux for this commit.
 set -eu
 
 REPO="pawanpaudel93/agentpc"
@@ -84,7 +86,9 @@ git fetch --quiet origin main
 [ "$(git rev-parse HEAD)" = "$(git rev-parse origin/main)" ] ||
   die "main is not in sync with origin/main; pull or push first."
 # CI also runs what this Mac can't (the dash job); publish only a commit it passed.
-if [ "$DRY_RUN" = 0 ]; then
+if [ "$DRY_RUN" = 0 ] && [ "${RELEASE_SKIP_CI:-0}" = 1 ]; then
+  say "Not waiting for CI because RELEASE_SKIP_CI=1: only this Mac's checks vouch for $(git rev-parse --short HEAD)"
+elif [ "$DRY_RUN" = 0 ]; then
   ci=$(gh run list --repo "$REPO" --workflow ci.yml --commit "$(git rev-parse HEAD)" \
     --json status,conclusion --jq '.[0] | "\(.status) \(.conclusion)"' 2>/dev/null || true)
   case "$ci" in
