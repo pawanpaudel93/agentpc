@@ -642,7 +642,7 @@ fn wait_exit(inst: &Instance, pid: i32, deadline: Instant) -> bool {
 
 /// A check, cheap enough to repeat every few ms, that the process `pid` still runs. A pid that
 /// is gone is noticed at once. One that exists is confirmed with `running`
-/// (`Instance::running`, which starts a `ps`) less and less often, twice a second at the least:
+/// (`Instance::running`, which also reads its command line) less and less often, twice a second at the least:
 /// an exited QEMU keeps its pid until its parent reaps it.
 pub fn watch(pid: i32, running: impl Fn() -> bool) -> impl Fn() -> bool {
     use std::cell::Cell;

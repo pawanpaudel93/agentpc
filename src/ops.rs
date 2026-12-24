@@ -2329,9 +2329,9 @@ fn vm_state(i: &Instance, running: bool) -> String {
     qemu::status(i).map_or_else(|| "running".to_string(), |s| s.as_str().to_string())
 }
 
-/// `f` for every VM, in order, on a thread each: a check waits on a `ps`, QEMU's monitor or
-/// both. At most 16 at once, since each takes a few open files, of which a Mac program gets 256 by default,
-/// and a `ps` that can't start makes a running VM look stopped.
+/// `f` for every VM, in order, on a thread each: a check may wait on a `ps` or QEMU's monitor,
+/// a stop on the guest. At most 16 at once, since each takes a few open files, of which a Mac program
+/// gets 256 by default, and a `ps` that can't start makes a VM's live owner look gone.
 fn for_each_vm<V: Sync, T: Send>(vms: &[V], f: impl Fn(&V) -> T + Sync) -> Vec<T> {
     let some = |vms: &[V]| -> Vec<T> {
         std::thread::scope(|s| {

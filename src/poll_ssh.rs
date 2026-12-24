@@ -1,7 +1,7 @@
 //! One reused SSH connection for agentpc's own read-only polls of a VM.
 //!
 //! `wait_for_service` and `get_job_status` with `wait_seconds` run a small script in the guest
-//! every half second or second. A connection each time costs a key exchange, a login and a new sshd on
+//! every 200 ms to a second. A connection each time costs a key exchange, a login and a new sshd on
 //! both sides, far more than the script. So a wait that polls a second time opens one master
 //! connection, and runs its polls over it once it's up (usually from the third on).
 //!
