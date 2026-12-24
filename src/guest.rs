@@ -1,5 +1,5 @@
 //! Guest-side scripts for checkpoint_vm's flush, for create_vm(from_checkpoint)'s job-record
-//! cleanup, for copying folders to and from macOS, for the viewer's paste, and for what every
+//! cleanup, for copying folders, for the viewer's paste, and for what every
 //! start sets in the guest (clock, time zone, FEX). No `crate::` dependencies, so tests/guest.rs runs them for real (bash, and pwsh when
 //! this machine has it). The Windows ones are raw PowerShell 5.1: `ops::windows_command` wraps
 //! them for the guest's SSH shell.
@@ -44,6 +44,18 @@ pub fn pack_folder(guest: &str) -> String {
 pub fn unpack_folder(guest: &str, name: &str) -> String {
     format!(
         r#"{}; n={}; if [ -d "$p" ] && [ -n "$n" ]; then p=$p/$n; fi; [ -d "$p" ] || mkdir "$p" || exit 1; {GUEST_TAR} -xf - -C "$p""#,
+        set_path(guest),
+        quote(name)
+    )
+}
+
+/// What `unpack_new_folder` says when the folder is there already.
+pub const FOLDER_EXISTS: &str = "AGENTPC_FOLDER_EXISTS";
+
+/// `unpack_folder`, but only as a new folder, and with the files' times as scp leaves them.
+pub fn unpack_new_folder(guest: &str, name: &str) -> String {
+    format!(
+        r#"{}; n={}; if [ -d "$p" ] && [ -n "$n" ]; then p=$p/$n; fi; if [ -e "$p" ] || [ -L "$p" ]; then echo {FOLDER_EXISTS} >&2; exit 1; fi; mkdir "$p" && {GUEST_TAR} -xmf - -C "$p""#,
         set_path(guest),
         quote(name)
     )

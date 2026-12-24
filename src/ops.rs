@@ -91,7 +91,7 @@ pub fn upload(inst: &Instance, host: &Path, guest: &str) -> Result<String> {
         let name = last_component(&host.to_string_lossy()).to_string();
         let unpack = guest_command(inst, &crate::guest::unpack_folder(guest, &name));
         pipe(pack, unpack)?;
-    } else {
+    } else if !upload_new_folder(inst, host, guest)? {
         scp(
             inst,
             &host.to_string_lossy(),
@@ -103,6 +103,36 @@ pub fn upload(inst: &Instance, host: &Path, guest: &str) -> Result<String> {
         host.display(),
         inst.name
     ))
+}
+
+/// Upload a folder to a Linux guest as one stream, where `scp -r` waits for the guest several
+/// times per file. Only as a new folder: scp has its own ways with what is there already. Like
+/// scp, it copies what links lead to. False if this copy is one for scp.
+fn upload_new_folder(inst: &Instance, host: &Path, guest: &str) -> Result<bool> {
+    if inst.os == Os::Windows || !host.is_dir() || !Path::new("/usr/bin/tar").exists() {
+        return Ok(false);
+    }
+    let name = last_component(&host.to_string_lossy()).to_string();
+    let unpack = guest_command(inst, &crate::guest::unpack_new_folder(guest, &name));
+    match pipe(pack_followed(host), unpack) {
+        Err(e) if e.to_string().contains(crate::guest::FOLDER_EXISTS) => Ok(false),
+        copied => copied.map(|()| true),
+    }
+}
+
+/// A tar of what is in the folder `host`, with what its links lead to in their place.
+fn pack_followed(host: &Path) -> Command {
+    let mut c = if crate::host::MACOS {
+        local_tar()
+    } else {
+        // GNU tar's exit code 1: a file changed while it was read, which scp doesn't mind.
+        let mut c = Command::new("sh");
+        c.args(["-c", r#"/usr/bin/tar "$@"; c=$?; [ $c = 1 ] || exit $c"#])
+            .args(["tar", "--hard-dereference"]);
+        c
+    };
+    c.arg("-chf").arg("-").arg("-C").arg(host).arg(".");
+    c
 }
 
 /// Copy a file or directory out of the VM.

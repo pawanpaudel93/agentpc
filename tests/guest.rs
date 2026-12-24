@@ -189,6 +189,32 @@ fn folders_go_to_and_from_macos_with_their_links() {
 }
 
 #[test]
+fn a_folder_is_only_unpacked_as_a_new_one() {
+    let home = tempdir();
+    let home = &home.0;
+    std::fs::create_dir_all(home.join("from/sub")).unwrap();
+    std::fs::write(home.join("from/sub/f"), "text").unwrap();
+    std::fs::create_dir(home.join("there")).unwrap();
+    std::os::unix::fs::symlink("nowhere", home.join("link")).unwrap();
+    let copy = |to: &str| {
+        let unpack = unpack_new_folder(to, "it's");
+        let script = format!("cd \"$HOME\"; ( {} ) | ( {unpack} )", pack_folder("from"));
+        let out = bash(home, &script);
+        let said = String::from_utf8_lossy(&out.stderr).contains(FOLDER_EXISTS);
+        (out.status.success(), said)
+    };
+    for (to, made) in [("new", "new"), ("~/there", "there/it's")] {
+        assert_eq!(copy(to), (true, false), "{to}");
+        let text = std::fs::read_to_string(home.join(made).join("sub/f"));
+        assert_eq!(text.unwrap(), "text", "{to}");
+    }
+    // Under that name in it by now; a link, even one that leads nowhere; and a missing parent.
+    assert_eq!(copy("there"), (false, true));
+    assert_eq!(copy("link"), (false, true));
+    assert_eq!(copy("no/such/place"), (false, false));
+}
+
+#[test]
 fn the_windows_flush_parses() {
     if !have_pwsh() {
         return;
