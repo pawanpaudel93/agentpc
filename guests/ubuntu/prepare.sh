@@ -110,7 +110,8 @@ sshd -t
 systemctl reload ssh 2>/dev/null || systemctl reload sshd
 
 # Ubuntu makes its welcome text anew with a dozen scripts at every SSH login, and each of agentpc's
-# commands is one.
+# commands is one. The timer runs one of them by itself.
+systemctl disable --now motd-news.timer >/dev/null 2>&1 || true
 chmod -x /etc/update-motd.d/* 2>/dev/null || true
 
 # Smaller images: drop downloaded packages and old logs, then hand free blocks back to the

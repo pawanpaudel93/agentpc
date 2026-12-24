@@ -109,7 +109,10 @@ pub fn upload(inst: &Instance, host: &Path, guest: &str) -> Result<String> {
 /// times per file. Only as a new folder: scp has its own ways with what is there already. Like
 /// scp, it copies what links lead to. False if this copy is one for scp.
 fn upload_new_folder(inst: &Instance, host: &Path, guest: &str) -> Result<bool> {
-    if inst.os == Os::Windows || !host.is_dir() || !Path::new("/usr/bin/tar").exists() {
+    // `~name`, another user's home folder, is scp's to find.
+    let other_home = guest.starts_with('~') && guest != "~" && !guest.starts_with("~/");
+    if inst.os == Os::Windows || other_home || !host.is_dir() || !Path::new("/usr/bin/tar").exists()
+    {
         return Ok(false);
     }
     let name = last_component(&host.to_string_lossy()).to_string();
@@ -125,10 +128,13 @@ fn pack_followed(host: &Path) -> Command {
     let mut c = if crate::host::MACOS {
         local_tar()
     } else {
-        // GNU tar's exit code 1: a file changed while it was read, which scp doesn't mind.
+        // GNU tar's exit code 1 is for a file that changed while it was read, which scp doesn't
+        // mind, but also for one it left out: a link that leads nowhere.
+        const PACK: &str = r#"exec 3>&1; said=$(LC_ALL=C /usr/bin/tar "$@" 2>&1 >&3); c=$?
+            printf '%s\n' "$said" >&2; [ $c = 1 ] || exit $c
+            case $said in *"File removed before"*) exit 1 ;; esac"#;
         let mut c = Command::new("sh");
-        c.args(["-c", r#"/usr/bin/tar "$@"; c=$?; [ $c = 1 ] || exit $c"#])
-            .args(["tar", "--hard-dereference"]);
+        c.args(["-c", PACK, "tar", "--hard-dereference"]);
         c
     };
     c.arg("-chf").arg("-").arg("-C").arg(host).arg(".");
@@ -1636,11 +1642,16 @@ fn boot_from(inst: &Instance, state: Option<&Path>) -> Result<String> {
     }
     let limit = Duration::from_secs(inst.os.boot_timeout());
     let (took, settled) = if warm && !running {
-        // A resumed guest usually answers at once: ask both at the same time.
+        // A resumed guest usually answers at once: ask both at the same time. One that took
+        // longer has a clock that is behind by as much, so it is set again.
         std::thread::scope(|s| {
-            let settled = s.spawn(|| settle_guest(inst, untouched, Duration::from_secs(20)));
+            let settled = s.spawn(|| {
+                let start = Instant::now();
+                settle_guest(inst, untouched, Duration::from_secs(20)).is_ok()
+                    && start.elapsed() < Duration::from_secs(2)
+            });
             let took = wait_usable(inst, limit, warm);
-            (took, settled.join().is_ok_and(|r| r.is_ok()))
+            (took, settled.join().unwrap_or(false))
         })
     } else {
         (wait_usable(inst, limit, warm), false)
@@ -2122,8 +2133,8 @@ const SETTLE_LIMIT: Duration = Duration::from_secs(60);
 ///   stops emulating x86 memory ordering only when that's safe. Every boot, since a snapshot
 ///   or checkpoint may come from a run in the other mode.
 ///
-/// Best-effort: a step that fails is logged (an unknown zone is ignored) and stops no other. An
-/// error when the guest didn't answer within `limit`; asking again is harmless.
+/// Best-effort: a step that fails stops no other. The error says which did (an unknown zone is
+/// ignored), or that the guest didn't answer within `limit`; asking again is harmless.
 /// `untouched` (see `claim_first_boot`) says the guest's answers can be kept for other VMs.
 fn settle_guest(
     inst: &Instance,
@@ -2164,14 +2175,14 @@ fn settle_guest(
         return Err(format!("setting {what} failed: {why}"));
     };
     let said = String::from_utf8_lossy(&out.stdout);
-    for (failed, what) in [
+    let failed: Vec<&str> = [
         (CLOCK_FAILED, "the clock"),
         (FEX_FAILED, "FEX's memory model"),
-    ] {
-        if said_lines(&said).any(|l| l == failed) {
-            log!("{}: setting {what} failed: {why}", inst.name);
-        }
-    }
+    ]
+    .into_iter()
+    .filter(|(failed, _)| said_lines(&said).any(|l| l == *failed))
+    .map(|(_, what)| what)
+    .collect();
     if let Some(zone) = zone {
         let name = match (inst.os, windows_zone) {
             (Os::Windows, Some(_)) => ZoneName::Remembered,
@@ -2179,6 +2190,9 @@ fn settle_guest(
             _ => ZoneName::Ignored,
         };
         record_zone(&said, &zone, &marker, &windows_zone_file(), name);
+    }
+    if !failed.is_empty() {
+        return Err(format!("setting {} failed: {why}", failed.join(" and ")));
     }
     Ok(())
 }
@@ -2791,6 +2805,31 @@ mod tests {
         assert_eq!(folder_target(&here, ""), here);
         let new = here.join("agentpc-no-such-folder");
         assert_eq!(folder_target(&new, "x"), new);
+    }
+
+    #[test]
+    fn a_folder_is_packed_with_what_its_links_lead_to() {
+        let dir = std::env::temp_dir().join(format!("agentpc-pack-{}", std::process::id()));
+        let (from, to) = (dir.join("from"), dir.join("to"));
+        std::fs::create_dir_all(&from).unwrap();
+        std::fs::create_dir_all(&to).unwrap();
+        std::fs::write(from.join("f"), "text").unwrap();
+        std::os::unix::fs::symlink("f", from.join("link")).unwrap();
+        let unpack = || {
+            let mut c = local_tar();
+            c.arg("-xf").arg("-").arg("-C").arg(&to);
+            c
+        };
+        pipe(pack_followed(&from), unpack()).unwrap();
+        assert!(!to.join("link").is_symlink());
+        assert_eq!(std::fs::read_to_string(to.join("link")).unwrap(), "text");
+        if !crate::host::MACOS {
+            // As scp does, it says so rather than leave one out.
+            std::os::unix::fs::symlink("nowhere", from.join("dangling")).unwrap();
+            let e = pipe(pack_followed(&from), unpack()).unwrap_err();
+            assert!(e.to_string().contains("dangling"), "{e}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

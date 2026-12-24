@@ -272,14 +272,21 @@ pub fn copies_are_free(dir: &Path) -> bool {
 /// `std::fs::copy`, but a file's holes stay holes on Linux too: written out as zeros, those of a
 /// VM's disk (what its guest freed) take time and space again in every copy.
 pub fn copy_file(from: &Path, to: &Path) -> std::io::Result<()> {
-    let copied = !MACOS
-        && std::process::Command::new("cp")
+    if !MACOS
+        && let Ok(cp) = std::process::Command::new("cp")
+            .env("LC_ALL", "C")
             .args(["--reflink=auto", "--sparse=auto", "--"])
             .args([from, to])
             .output()
-            .is_ok_and(|o| o.status.success());
-    if copied {
-        return Ok(());
+    {
+        if cp.status.success() {
+            return Ok(());
+        }
+        if String::from_utf8_lossy(&cp.stderr).contains("No space left") {
+            return Err(std::io::ErrorKind::StorageFull.into());
+        }
+        // A `cp` without these options. What another failure left may be read-only.
+        let _ = std::fs::remove_file(to);
     }
     std::fs::copy(from, to).map(drop)
 }
