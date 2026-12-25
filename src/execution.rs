@@ -1751,9 +1751,11 @@ pub fn linux_login_script_with(session_env: &str, scope: &str) -> String {
         r#"export {session_env}
 no() {{ echo "agentpc-login no $1"; exit; }}
 X=$XDG_RUNTIME_DIR; [ -w "$X" ] || no runtime-dir
+set -f
 while read -r k v; do case $k in passwd:|group:|initgroups:)
   for a in $v; do case $a in files|compat|systemd|extrausers|\[*|*\]) ;; *) no accounts ;; esac; done ;; esac
 done < /etc/nsswitch.conf
+set +f
 {scope}
 # How long ago this login began: the age of the sshd process that has served it from the start.
 st() {{ read -r a < /proc/$1/stat && a=${{a##*) }} && set -- $a && up=$2 && t=${{20}}; }}
@@ -2045,7 +2047,8 @@ if (Own) {{ 'AGENTPC_PROBE running' }} else {{ 'AGENTPC_PROBE gone' }}"#,
 }
 
 /// Shell functions `st <pid>` (a process's start time, field 22 of /proc/<pid>/stat) and
-/// `own`: whether `$p` (read from `<id>.pid` by the caller) is still the recorded process.
+/// `own`: whether `$p` (read from `<id>.pid` by the caller) is still the recorded process. They
+/// start no process: a scan of a job runs `st` for each of its own.
 /// With a `<id>.proof` the boot id and start time must match, so a reused pid (or one from
 /// before a reboot) never counts; a background job from an agentpc without proofs falls back
 /// to its command line naming `<id>.sh`.
@@ -2057,12 +2060,13 @@ pub fn linux_own(id: u64) -> String {
 /// list_jobs does): the same function, byte for byte, for a number.
 pub fn linux_own_by(id: &str) -> String {
     format!(
-        r#"st() {{ sed 's/.*) //' /proc/$1/stat 2>/dev/null | awk '{{ print $20 }}'; }}
+        r#"st() {{ local s; read -r s < /proc/$1/stat && s=${{s##*) }} && set -- $s && echo ${{20}}; }} 2>/dev/null
 own() {{
+  local b s now
   [ -n "$p" ] || return 1
   if [ -f $d/{id}.proof ]; then
-    read -r b s < $d/{id}.proof
-    [ -n "$s" ] && [ "$b" = "$(cat /proc/sys/kernel/random/boot_id)" ] && [ "$(st "$p")" = "$s" ]
+    read -r b s < $d/{id}.proof; read -r now < /proc/sys/kernel/random/boot_id
+    [ -n "$s" ] && [ "$b" = "$now" ] && [ "$(st "$p")" = "$s" ]
   else grep -qs {id}.sh /proc/$p/cmdline; fi
 }}"#
     )
@@ -2230,7 +2234,7 @@ if [ "$n" -eq 0 ]; then
 fi
 $S kill -TERM $(targets) 2>/dev/null
 # About 5 s by the clock, not by rounds: on a slow or loaded VM a single scan takes seconds.
-t=$SECONDS; while ! gone && [ $((SECONDS - t)) -le 5 ]; do sleep 0.2; done
+t=$SECONDS; n0=0.02; while ! gone && [ $((SECONDS - t)) -le 5 ]; do sleep $n0; n0=0.2; done
 for r in 1 2 3; do
   gone && break
   $S kill -KILL $(targets) 2>/dev/null

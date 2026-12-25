@@ -2831,7 +2831,7 @@ fn list_scripts_read_only_the_few_facts_and_contain_no_way_to_write() {
     for (script, readers) in [
         (
             linux_list_script(&q),
-            &["$(<$d/$id.pid)", "$(<$d/$id.exit)"][..],
+            &["< $d/$id.pid", "< $d/$id.exit"][..],
         ),
         (
             windows_list_script(&q),
@@ -2878,23 +2878,16 @@ fn list_scripts_read_only_the_few_facts_and_contain_no_way_to_write() {
             ".log\")",
             ".sh\")",
             ".ps1\")",
-            "<$d/$id.log",
-            "<$d/$id.sh",
+            "< $d/$id.log",
+            "< $d/$id.sh",
             "$d/$id.log |",
             "cat $d/$id.log",
         ] {
             assert!(!script.contains(log), "{log}");
         }
     }
-    // The only `cat` is the process proof's boot id (shared with get_job_status).
-    let linux = linux_list_script(&q);
-    for (at, _) in linux.match_indices("cat ") {
-        assert!(
-            linux[at..].starts_with("cat /proc/sys/kernel/random/boot_id"),
-            "{}",
-            &linux[at..at + 40]
-        );
-    }
+    // Nor is there another program that could read them.
+    assert!(!linux_list_script(&q).contains("cat "));
 }
 
 // =============================================================================================

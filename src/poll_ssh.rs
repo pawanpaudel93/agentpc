@@ -1,12 +1,13 @@
-//! One reused SSH connection for agentpc's own read-only polls of a VM.
+//! One reused SSH connection for agentpc's own read-only polls of a macOS or Windows VM.
 //!
 //! `wait_for_service` and `get_job_status` with `wait_seconds` run a small script in the guest
 //! every 200 ms to a second. A connection each time costs a key exchange, a login and a new sshd on
 //! both sides, far more than the script. So a wait that polls a second time opens one master
 //! connection, and runs its polls over it once it's up (usually from the third on).
 //!
-//! It is only for these polls. User commands keep a connection each: a new login is what makes a
-//! group or environment change by one command visible to the next (`usermod -aG docker agent`).
+//! It is only for these polls. User commands in these VMs keep a connection each: a new login is
+//! what makes a group or environment change by one command visible to the next. Linux VMs have a
+//! check for that and share connections for everything (`shared_ssh`).
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;

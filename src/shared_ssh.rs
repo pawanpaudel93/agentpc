@@ -66,6 +66,9 @@ struct Vm {
     never: bool,
 }
 
+/// `ssh`'s arguments for a remote command line.
+type Args<'a> = Box<dyn Fn(&str) -> Vec<String> + Send + Sync + 'a>;
+
 /// How a command reaches a VM: the `ssh` arguments that run something in it by themselves, and
 /// the script a shared login runs there.
 pub struct Route<'a> {
@@ -73,7 +76,7 @@ pub struct Route<'a> {
     /// What tells this run of this VM's disk from another: a reset, restored or restarted VM
     /// has none of the old connections.
     pub run: String,
-    pub args: Box<dyn Fn(&str) -> Vec<String> + Send + Sync + 'a>,
+    pub args: Args<'a>,
     pub login_script: String,
 }
 
@@ -340,7 +343,10 @@ impl Links {
             }
             None => false,
         };
-        while up {
+        loop {
+            if !up {
+                break;
+            }
             let limit = if self.has_newer(&at.0, &master) {
                 IDLE_EXTRA
             } else {
