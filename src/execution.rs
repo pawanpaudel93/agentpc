@@ -2072,8 +2072,8 @@ pub fn linux_move(id: u64) -> String {
     let own = linux_own(id);
     format!(
         r#"d=~/agentpc-bg
-mkdir -p $d && echo {MOVED} > $d/{id}.moved && {{ ln $d/{id}.moved $d/{id}.cancel 2>/dev/null || [ -e $d/{id}.cancel ]; }} || {{ echo 'AGENTPC_PROBE error'; exit 0; }}
-rm -f $d/{id}.moved
+mkdir -p $d && echo {MOVED} > $d/{id}.moved.$$ && {{ ln $d/{id}.moved.$$ $d/{id}.cancel 2>/dev/null || [ -e $d/{id}.cancel ]; }} || {{ echo 'AGENTPC_PROBE error'; exit 0; }}
+rm -f $d/{id}.moved.$$
 if [ -f $d/{id}.exit ]; then echo "AGENTPC_PROBE exited $(cat $d/{id}.exit)"; exit 0; fi
 p=$(cat $d/{id}.pid 2>/dev/null); case $p in ''|*[!0-9]*)
   w=; read -r w < $d/{id}.cancel

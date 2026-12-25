@@ -571,6 +571,8 @@ impl Links {
                 )
                 .await;
                 if facts.code == Some(SESSION_REFUSED) {
+                    // The check may have left its tombstone under the old one.
+                    id = new_id();
                     if self.refused(&route, &master, &mut asked).await {
                         continue;
                     }
