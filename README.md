@@ -563,7 +563,7 @@ The guest login is `agent` / `agent` for the desktop and `sudo`; SSH takes only 
   and clones its disk (a copy-on-write clone on APFS, Btrfs and XFS, so it costs nothing until the
   VM writes more). On ext4, which can't share blocks between files, the disk file is frozen as a
   layer instead (`layer-<id>.qcow2` in the VM's directory) and the VM goes on in an empty overlay on
-  it; QEMU merges layers in the background, while the VM runs, once there are 8 or no checkpoint
+  it; QEMU merges layers in the background, while the VM runs, once there are 8 (16 right after a restore) or no checkpoint
   needs them. A checkpoint made during such a merge waits for it (up to 2 minutes, with the VM
   running), and the first write to each 64 KB after a checkpoint is slower. Restoring resumes from
   checkpoints like a new VM does. Each checkpoint of a running VM
