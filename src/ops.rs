@@ -2276,6 +2276,7 @@ pub fn checkpoint(inst: &Instance, label: &str) -> Result<String> {
         Ok(paused) => paused,
         Err(e) => {
             let _ = std::fs::remove_dir_all(&tmp);
+            layers::sweep(inst);
             return Err(if inst.os == Os::Macos {
                 e.context("no checkpoint was made (one of the stopped VM needs no saved memory)")
             } else {
@@ -2283,11 +2284,8 @@ pub fn checkpoint(inst: &Instance, label: &str) -> Result<String> {
             });
         }
     };
-    let _ = std::fs::rename(&dir, &old);
-    if let Err(e) = std::fs::rename(&tmp, &dir) {
-        let _ = std::fs::rename(&old, &dir);
-        return Err(e).with_context(|| format!("save {}", dir.display()));
-    }
+    replace_dir(&dir, &tmp, &old).with_context(|| format!("save {}", dir.display()))?;
+    let _ = std::fs::remove_dir_all(&tmp);
     let _ = std::fs::remove_dir_all(&old);
     // The guest's clock stood still during the pause, which lasts as long as saving the memory
     // takes, and a copy of the disk if that is needed. It is moved on by that much rather than
@@ -2379,6 +2377,30 @@ pub fn restore(inst: &Instance, label: &str) -> Result<String> {
     boot_from(inst, state.as_deref())
 }
 
+/// Make the directory `new` the one at `path`, in one step where the system can: then what was
+/// there gets the name `new`, else `old`.
+fn replace_dir(path: &Path, new: &Path, old: &Path) -> std::io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let name = |p: &Path| std::ffi::CString::new(p.as_os_str().as_bytes());
+        let (from, to) = (name(new)?, name(path)?);
+        let (from, to) = (from.as_ptr(), to.as_ptr());
+        let at = libc::AT_FDCWD;
+        // SAFETY: renameat2(2) on two strings that end in a zero and outlive the call.
+        let swapped =
+            unsafe { libc::syscall(libc::SYS_renameat2, at, from, at, to, libc::RENAME_EXCHANGE) };
+        if swapped == 0 {
+            return Ok(());
+        }
+    }
+    // The first of its name, or a file system that can't swap.
+    let _ = std::fs::rename(path, old);
+    std::fs::rename(new, path).inspect_err(|_| {
+        let _ = std::fs::rename(old, path);
+    })
+}
+
 /// Delete a checkpoint. A VM running on its memory (see `mapped`) keeps that, and the disk space it
 /// takes, until it stops.
 pub fn delete_checkpoint(inst: &Instance, label: &str) -> Result<String> {
@@ -2387,7 +2409,11 @@ pub fn delete_checkpoint(inst: &Instance, label: &str) -> Result<String> {
     if !dir.is_dir() {
         bail!("{} has no checkpoint '{label}'", inst.name);
     }
-    std::fs::remove_dir_all(&dir)?;
+    // Under the name of an unfinished one first, so that one cut off leaves no half of it.
+    let gone = dir.with_file_name(format!(".partial-{label}"));
+    let _ = std::fs::remove_dir_all(&gone);
+    std::fs::rename(&dir, &gone)?;
+    std::fs::remove_dir_all(&gone)?;
     layers::tidy(inst, layers::MERGE_AT);
     Ok(format!("deleted checkpoint {label} of {}", inst.name))
 }
@@ -4414,6 +4440,37 @@ mod tests {
             "checkpoint"
         );
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Cut off at any moment, there is a whole checkpoint of that name.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_checkpoint_is_replaced_in_one_step() {
+        let dir = std::env::temp_dir().join(format!("agentpc-swap-{}", std::process::id()));
+        let [at, new, old] = ["a", ".partial-a", ".partial-.a"].map(|n| dir.join(n));
+        std::fs::create_dir_all(&at).unwrap();
+        std::thread::scope(|s| {
+            let replacing = s.spawn(|| {
+                for i in 0..2000 {
+                    std::fs::create_dir(&new).unwrap();
+                    std::fs::write(new.join("n"), i.to_string()).unwrap();
+                    replace_dir(&at, &new, &old).unwrap();
+                    let now = std::fs::read_to_string(at.join("n")).unwrap();
+                    assert_eq!(now, i.to_string());
+                    let _ = std::fs::remove_dir_all(&new);
+                    let _ = std::fs::remove_dir_all(&old);
+                }
+            });
+            while !replacing.is_finished() {
+                assert!(at.exists());
+            }
+        });
+        // The first of its name.
+        std::fs::remove_dir_all(&at).unwrap();
+        std::fs::create_dir(&new).unwrap();
+        replace_dir(&at, &new, &old).unwrap();
+        assert!(at.is_dir() && !new.exists());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
