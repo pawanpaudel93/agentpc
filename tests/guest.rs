@@ -248,6 +248,26 @@ fn a_folder_is_merged_as_scp_would() {
     assert!(bash(home, &script).status.success());
     assert_eq!(read("there/it's/sub/f"), "new");
     assert_eq!(mode("there/it's/sub/f"), 0o600);
+    // One that can't be written, a program that runs, keeps none of the others back.
+    std::fs::copy("/bin/sleep", old.join("run")).unwrap();
+    std::fs::write(old.join("sub/f"), "old").unwrap();
+    // Enough of them that some come after it.
+    for i in 0..20 {
+        std::fs::write(home.join(format!("from/{i}")), "new").unwrap();
+        std::fs::write(old.join(i.to_string()), "old").unwrap();
+    }
+    let mut program = std::process::Command::new(old.join("run"))
+        .arg("60")
+        .spawn()
+        .unwrap();
+    assert_eq!(copy("there"), (false, false));
+    program.kill().unwrap();
+    program.wait().unwrap();
+    assert_eq!(read("there/it's/sub/f"), "new");
+    for i in 0..20 {
+        assert_eq!(read(&format!("there/it's/{i}")), "new");
+    }
+    assert_ne!(old.join("run").metadata().unwrap().len(), 2);
     // Left to scp: a link to a folder in a folder's place, a link that leads nowhere, a file.
     std::fs::create_dir(home.join("elsewhere")).unwrap();
     std::fs::remove_dir_all(old.join("sub")).unwrap();

@@ -84,9 +84,10 @@ cp -r "$t/." "$p""#,
 
 /// Perl: write each file it is told of over the one of that name in $P, and delete it here.
 /// `cp` empties the old one first, which makes ext4 write each new one to disk when it's closed
-/// (about ten times slower). It does the ones left, or all without a perl.
+/// (about ten times slower). It does the ones left, or all without a
+/// perl, and says why where one can't be opened (a program that runs), as `scp` does.
 const OVERWRITE: &str = r#"use Fcntl; chomp; $to = "$ENV{P}/$_";
-sysopen(my $in, $_, O_RDONLY) && sysopen(my $out, $to, O_WRONLY) or die "$to: $!\n";
+sysopen(my $in, $_, O_RDONLY) && sysopen(my $out, $to, O_WRONLY) or next;
 while ($n = sysread($in, $b, 1 << 18) // die "$_: $!\n") {
   for ($o = 0; $o < $n; $o += $w) { $w = syswrite($out, $b, $n - $o, $o) // die "$to: $!\n" }
 }

@@ -9,7 +9,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use futures::StreamExt;
 use futures::stream::FuturesUnordered;
 use reqwest::StatusCode;
@@ -40,6 +40,8 @@ struct Source {
     /// The longest wait for an answer to begin, and for more of it.
     first: Duration,
     stall: Duration,
+    /// How long all connections together may bring nothing before the download gives up.
+    patience: Duration,
 }
 
 /// Download `url` to `part` over several connections, continuing what an earlier call left in
@@ -73,6 +75,7 @@ pub fn in_pieces(url: &str, part: &Path, sha256: Option<&str>) -> Result<bool> {
             rest: Duration::from_secs(30),
             first: Duration::from_secs(60),
             stall: Duration::from_secs(20),
+            patience: Duration::from_secs(300),
         };
         fetch(&source, &to).await?;
         std::fs::rename(&to, part)?;
@@ -176,6 +179,7 @@ async fn fetch(source: &Source, to: &Path) -> Result<()> {
             .map(|i| (i, i as u64 * source.piece))
             .collect(),
         open: 0,
+        why: String::new(),
     });
     let save = |i: usize| {
         tokio::task::block_in_place(|| -> Result<()> {
@@ -191,10 +195,17 @@ async fn fetch(source: &Source, to: &Path) -> Result<()> {
         .map(|_| worker(source, &left, &file, &got, &save))
         .collect();
     // Without waiting for those that rest once all is there.
-    while got.load(Ordering::Relaxed) < source.size
-        && let Some(ended) = workers.next().await
-    {
-        ended?;
+    let all = async {
+        while got.load(Ordering::Relaxed) < source.size
+            && let Some(ended) = workers.next().await
+        {
+            ended?;
+        }
+        anyhow::Ok(())
+    };
+    tokio::select! {
+        ended = all => ended?,
+        e = silence(source, &left, &got) => return Err(e),
     }
     drop(workers);
     std::fs::remove_file(&list_path)?;
@@ -207,6 +218,40 @@ struct Left {
     pieces: Vec<(usize, u64)>,
     /// Connections at work on the others.
     open: usize,
+    /// What went wrong last.
+    why: String,
+}
+
+/// Returns once nothing has come for `patience`: connections that take turns to fail could
+/// otherwise go on for ever. Says so well before.
+async fn silence(source: &Source, left: &Mutex<Left>, got: &AtomicU64) -> anyhow::Error {
+    let mut seen = got.load(Ordering::Relaxed);
+    let mut quiet = 0;
+    loop {
+        tokio::time::sleep(source.patience / 10).await;
+        let now = got.load(Ordering::Relaxed);
+        if now != seen {
+            (seen, quiet) = (now, 0);
+            continue;
+        }
+        quiet += 1;
+        let why = left.lock().unwrap().why.clone();
+        let so_far = format!(
+            "nothing has come for {} s{}",
+            (source.patience * quiet / 10).as_secs(),
+            if why.is_empty() {
+                why
+            } else {
+                format!(" ({why})")
+            }
+        );
+        if quiet == 10 {
+            return anyhow!("{so_far}");
+        }
+        if quiet % 3 == 1 {
+            log!("  {so_far}; still trying");
+        }
+    }
 }
 
 fn len(source: &Source, i: usize) -> u64 {
@@ -266,6 +311,7 @@ async fn piece(
             failures = 0;
         }
         failures += 1;
+        left.lock().unwrap().why = e.to_string();
         let busy = e.downcast_ref::<Busy>();
         let wait = busy.and_then(|b| b.retry_after).unwrap_or_default();
         if busy.is_some() || failures == ATTEMPTS {
@@ -320,7 +366,7 @@ async fn rest(source: &Source, at: &mut u64, end: u64, file: &File, got: &Atomic
     if !source.etag.is_empty() {
         ask = ask.header("If-Range", &source.etag);
     }
-    let stalled = "nothing came for a while";
+    let stalled = "the server went silent";
     let r = tokio::time::timeout(source.first, ask.send())
         .await
         .context(stalled)??;
@@ -432,6 +478,10 @@ mod tests {
     }
 
     fn get(url: &str, to: &Path) -> Result<bool> {
+        get_resting(url, to, Duration::from_millis(20))
+    }
+
+    fn get_resting(url: &str, to: &Path, rest: Duration) -> Result<bool> {
         tokio::runtime::Runtime::new()?.block_on(async {
             let http = reqwest::Client::builder().no_proxy().build()?;
             let Some((size, etag)) = probe(&http, url).await? else {
@@ -445,9 +495,10 @@ mod tests {
                 etag,
                 piece: 1000,
                 pause: Duration::ZERO,
-                rest: Duration::from_millis(20),
+                rest,
                 first: Duration::from_secs(5),
                 stall: Duration::from_secs(5),
+                patience: Duration::from_secs(5),
             };
             fetch(&source, to).await.map(|()| true)
         })
@@ -599,6 +650,18 @@ mod tests {
         let (url, _) = serve(content(), |n| (n > 0).then(|| "503 Busy".into()));
         let e = get(&url, &dir.join("none")).unwrap_err().to_string();
         assert!(e.contains("503"), "{e}");
+        // Also when it turns all away at once, and each new try finds the others at work again.
+        let (url, _) = serve(content(), |n| {
+            (n > 0).then(|| "503 Busy\r\nRetry-After: 1".into())
+        });
+        let began = std::time::Instant::now();
+        let e = get_resting(&url, &dir.join("none"), Duration::from_secs(1)).unwrap_err();
+        assert!(e.to_string().contains("503"), "{e}");
+        assert!(
+            began.elapsed() < Duration::from_secs(9),
+            "{:?}",
+            began.elapsed()
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
