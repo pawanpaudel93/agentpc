@@ -32,7 +32,7 @@ use crate::execution::{CAPTURE_KEEP, clip};
 use crate::host::Arch;
 use crate::instance::{Image, Instance, Os};
 use crate::poll_ssh::PollSsh;
-use crate::{jobs, ops, qemu, readiness};
+use crate::{jobs, ops, readiness};
 
 /// What `INSTRUCTIONS` says about programs for other processors, from its first words to its last.
 /// It holds on ARM64 only.
@@ -1085,7 +1085,7 @@ impl Gateway {
             let inst = load(&a.name)?;
             let save_to = a.save_to.as_deref().map(std::path::absolute).transpose()?;
             blocking(move || {
-                let png = qemu::screenshot(&inst, &inst.dir.join("screen.png"))?;
+                let png = crate::screen::screenshot(&inst)?;
                 if let Some(dst) = save_to {
                     // A new file only (create_new also refuses a symlink there): this tool is
                     // read-only, and save_to must not be a way to overwrite files on this computer.

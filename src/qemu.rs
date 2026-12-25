@@ -911,34 +911,6 @@ pub fn resume_if_paused(inst: &Instance) {
     }
 }
 
-/// Screenshot straight to PNG (QEMU encodes it; no conversion step).
-pub fn screenshot(inst: &Instance, out: &Path) -> Result<Vec<u8>> {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-    if !inst.running() {
-        bail!("{} is not running", inst.name);
-    }
-    // Unique temp so parallel screenshots of one VM don't read each other's half-written PNG.
-    let tmp = out.with_file_name(format!(
-        ".screenshot-{}-{}.png",
-        std::process::id(),
-        SEQ.fetch_add(1, Ordering::Relaxed)
-    ));
-    let r = Qmp::connect(inst).and_then(|mut q| {
-        q.execute(
-            "screendump",
-            Some(json!({"filename": tmp.to_string_lossy(), "format": "png"})),
-        )
-    });
-    if let Err(e) = r {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
-    }
-    let data = std::fs::read(&tmp).context("read screenshot");
-    let _ = std::fs::rename(&tmp, out);
-    data
-}
-
 pub struct Qmp {
     reader: BufReader<UnixStream>,
     writer: UnixStream,

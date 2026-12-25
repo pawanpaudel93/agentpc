@@ -17,6 +17,7 @@ mod qcow2;
 mod qemu;
 mod readiness;
 mod registry;
+mod screen;
 mod setup;
 mod update;
 mod viewer;
@@ -466,7 +467,8 @@ fn run(cli: Cli) -> Result<()> {
             let inst = Instance::load(&name)?;
             let path = path.unwrap_or_else(|| inst.dir.join("screen.png"));
             let path = std::path::absolute(path)?;
-            qemu::screenshot(&inst, &path)?;
+            let png = screen::screenshot(&inst)?;
+            std::fs::write(&path, png).with_context(|| format!("write {}", path.display()))?;
             println!("{}", path.display());
             Ok(())
         }

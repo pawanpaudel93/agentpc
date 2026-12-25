@@ -1083,9 +1083,9 @@ fn disk_bytes(stats: &serde_json::Value, id: &str) -> Option<u64> {
 /// Keep a picture of the VM's screen for the user; where it is, in brackets.
 fn shot(inst: &Instance) -> String {
     let file = cache_dir().join("macos-build.png");
-    match qemu::screenshot(inst, &file) {
-        Ok(_) => format!(" (its last screen is in {})", file.display()),
-        Err(_) => String::new(),
+    match crate::screen::screenshot(inst).map(|png| std::fs::write(&file, png)) {
+        Ok(Ok(())) => format!(" (its last screen is in {})", file.display()),
+        _ => String::new(),
     }
 }
 
