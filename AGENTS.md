@@ -105,11 +105,15 @@ the command's own exit code is known to be 0.
 Foreground exit codes are what SSH sees, the low 8 bits (on Windows `exit -1` and `exit 511` read 255).
 Background jobs keep the code their wrapper recorded.
 
+On Linux, commands share an SSH login while a new one would give them the same: a changed group,
+`/etc/environment`, limit or PAM or sshd setting counts for the very next command. Only a PAM or sshd
+setup file edited in place with its old date kept goes unnoticed, until the next login.
+
 **Timeouts.** At `timeout`, agentpc tries to stop the command and what it started, and keeps the
 partial stdout and stderr:
 
 - `termination_confirmed: true` means agentpc verified that none of the processes it identified is
-  left. On Linux those are the command's transient systemd user scope when the guest's user manager is
+  left. On Linux those are the command's own systemd cgroup (a transient user scope, or a group in that of the login it shares) when the guest's user manager is
   available, the processes marked with its execution id and their descendants (all that is checked when
   there is no user manager, where a process that clears its environment and detaches can be missed), and
   its verified root. On Windows it is the verified process tree, best effort: a process whose launcher had
@@ -404,7 +408,8 @@ that act, it is marked destructive, and driver updates inside a VM stay blocked.
   `guest` (guest scripts for the checkpoint flush, job-record cleanup and each start's settings),
   `shared_ssh` (the SSH connections a Linux VM's commands share: each command first checks in the
   VM that a new login would be the same, so a group added by one is still visible to the next, and
-  moves to another connection only if it provably never started),
+  moves to another connection only if it provably never started; it asks ssh's control socket for
+  sessions itself, which takes half the time of an `ssh` process each),
   `poll_ssh` (the same for a wait's repeated polls of a macOS or Windows VM, where user commands
   always get a connection each),
   `dial` (on Linux, connects `ssh` and `scp` to a VM ~40 ms sooner, as their proxy command),

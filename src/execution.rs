@@ -901,6 +901,8 @@ pub enum Probe {
     Gone,
     /// It never started, and now never will.
     NotStarted,
+    /// It never started, because stop_job or a cancellation had seen to that first (`linux_move`).
+    Cancelled,
     /// The VM couldn't be checked; why.
     Failed(String),
 }
@@ -923,6 +925,7 @@ impl Probe {
             (Some("running"), _) => Probe::Running,
             (Some("gone"), _) => Probe::Gone,
             (Some("not_started"), _) => Probe::NotStarted,
+            (Some("cancelled"), _) => Probe::Cancelled,
             _ => Probe::Failed(format!("unexpected check result {line:?}")),
         }
     }
@@ -1013,6 +1016,10 @@ const SSH_FAILED: i32 = 255;
 fn ssh_code(recorded: i64) -> i32 {
     (recorded & 0xff) as i32
 }
+
+/// What a shared connection's session ends with when the guest refused to open it: the command
+/// never got there. Of this side only.
+pub const SESSION_REFUSED: i32 = -96;
 
 /// Whether `code` is one the wrappers exit with before starting the payload.
 fn is_wrapper_code(code: i32) -> bool {
@@ -1121,7 +1128,8 @@ where
     let mut read_err = tokio::spawn(drain_into(stderr, err.clone()));
     let seen = |s: &Mutex<Stream>| s.lock().unwrap().start == Some(Start::Seen);
     // What a check found that ended the wait for a shared connection's answer: the command
-    // never started and never will, or the VM can't be reached at all.
+    // never started and never will. One that got no answer ends nothing: the guest may only be
+    // slow, and what sends no answer at all is ended by ssh's keepalive or the timeout.
     let mut given_up = None;
     let mut quiet = std::pin::pin!(async {
         match shared {
@@ -1158,7 +1166,7 @@ where
                     biased;
                     ended = &mut end => ended,
                     found = check => match found {
-                        Some(p @ (Probe::NotStarted | Probe::Failed(_))) if !(seen(&out) || seen(&err)) => {
+                        Some(p @ (Probe::NotStarted | Probe::Cancelled)) if !(seen(&out) || seen(&err)) => {
                             given_up = Some(p);
                             (None, None)
                         }
@@ -1230,7 +1238,9 @@ where
     // code, a signal, no marker with another code) is checked against the VM's record.
     let settled = match (start, code) {
         (Start::Seen, Some(c)) => c != SSH_FAILED,
-        (Start::Absent, Some(c)) => is_wrapper_code(c) || (shared.is_some() && c == WRAPPER_STALE),
+        (Start::Absent, Some(c)) => {
+            is_wrapper_code(c) || (shared.is_some() && (c == WRAPPER_STALE || c == SESSION_REFUSED))
+        }
         _ => false,
     };
     let needs_probe = stop.is_none() && !settled && given_up.is_none();
@@ -1258,7 +1268,10 @@ where
     // recorded root is gone: what it started (its scope, marked processes) may live on, and
     // the stop finds those by identity, never by a bare pid.
     let late = cancelled_during_check.or_else(|| needs_probe.then(|| signal.fired()).flatten());
-    let unsettled = !matches!(probed, Some(Probe::Exited(_)) | Some(Probe::NotStarted));
+    let unsettled = !matches!(
+        probed,
+        Some(Probe::Exited(_) | Probe::NotStarted | Probe::Cancelled)
+    );
     if let (Some(source), true) = (late, unsettled)
         && let Some(stop_once) = cancel.take()
     {
@@ -1268,6 +1281,13 @@ where
         cancelled = Some(c);
         request_cancelled = Some(source);
     }
+    // Someone stopped it before it started: as if its wrapper had come to say so.
+    let (code, start, probed) = match probed {
+        Some(Probe::Cancelled) if start != Start::Seen => {
+            (Some(WRAPPER_CANCELLED), Start::Absent, None)
+        }
+        other => (code, start, other),
+    };
     Facts {
         code,
         timed_out,
@@ -1493,7 +1513,7 @@ pub fn conclude(f: Facts, id: u64, name: &str, timeout: u64) -> Reply {
                          running in the VM (execution id {id}). {handles}"
                     );
                 }
-                Probe::Gone | Probe::NotStarted => {
+                Probe::Gone | Probe::NotStarted | Probe::Cancelled => {
                     o.state = S::ConnectionLost;
                     o.effect_unknown = true;
                     o.job_id = Some(id);
@@ -1726,6 +1746,7 @@ fn made_from() -> String {
 /// The bash a shared login runs for as long as it lasts, until its standard input ends. It prints
 /// one line for `Login::parse`: `agentpc-login ok <settled> <record> <cgroup>`, or
 /// `agentpc-login no <why>` when this guest's logins can't be shared safely:
+/// - its shell isn't bash, which the scripts over it are written for;
 /// - accounts come from more than the guest's own files, so a change can't be seen;
 /// - there is no user manager to give the login a scope. It takes in sshd's own process too (it
 ///   runs as the agent), and is delegated, so that a command's cgroup is one `mkdir` away
@@ -1734,9 +1755,10 @@ pub fn linux_login_script(session_env: &str) -> String {
     linux_login_script_with(session_env, LOGIN_SCOPE)
 }
 
-/// Puts this login in a scope and its cgroup's folder in `$c`.
+/// Puts this login in a scope and its cgroup's folder in `$c`. The scope has no limit of its own on
+/// processes, or one job could use up what every command shares; the user's still counts.
 const LOGIN_SCOPE: &str = r#"s=agentpc-ssh-$$-$RANDOM.scope
-scope() { busctl --user --timeout=5 call org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager StartTransientUnit 'ssa(sv)a(sa(sv))' $s fail $(($# / 3 + 3)) PIDs au 2 $PPID $$ Delegate b true CollectMode s inactive-or-failed "$@" 0 >/dev/null 2>&1; }
+scope() { busctl --user --timeout=5 call org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager StartTransientUnit 'ssa(sv)a(sa(sv))' $s fail $(($# / 3 + 4)) PIDs au 2 $PPID $$ Delegate b true TasksMax t 18446744073709551615 CollectMode s inactive-or-failed "$@" 0 >/dev/null 2>&1; }
 scope OOMPolicy s continue || scope || no scope
 for i in {1..300}; do
   while IFS= read -r l; do case $l in 0::*) c=${l#0::} ;; esac; done < /proc/$PPID/cgroup
@@ -1750,6 +1772,7 @@ pub fn linux_login_script_with(session_env: &str, scope: &str) -> String {
     format!(
         r#"export {session_env}
 no() {{ echo "agentpc-login no $1"; exit; }}
+[ -n "$BASH_VERSION" ] || no bash
 X=$XDG_RUNTIME_DIR; [ -w "$X" ] || no runtime-dir
 set -f
 while read -r k v; do case $k in passwd:|group:|initgroups:)
@@ -1835,7 +1858,7 @@ st() {{ read -r s < /proc/$1/stat && s=${{s##*) }} && set -- $s && s=${{20}}; }}
 if [ $((RANDOM % 32)) = 0 ]; then ( exec >/dev/null 2>&1 </dev/null; {LINUX_GC}; find {cgroup} -maxdepth 1 -name 'agentpc-job-*.scope' -mmin +1 -exec rmdir {{}} + ) & fi
 ( p=$BASHPID; echo $p > $j/cgroup.procs || exit {WRAPPER_STALE}
 : > $d/{id}.fg && st $p && echo $p > $d/{id}.pid && echo "$b $s" > $d/{id}.proof || exit {WRAPPER_SETUP_FAILED}
-[ -e $d/{id}.cancel ] && exit {WRAPPER_CANCELLED}
+{cancelled}
 printf "agentpc-started:{id}
 " >&2
 AGENTPC_JOB={id} bash -c "$cmd"; c=$?
@@ -1844,6 +1867,7 @@ exit $c )"#,
             enter = self.enter(id, check, session_env),
             payload = shell_value("cmd", command),
             cgroup = self.cgroup,
+            cancelled = cancelled(id),
         )
     }
 
@@ -1856,7 +1880,7 @@ exit $c )"#,
 {payload} && printf %s "$cmd" > $d/{id}.sh || exit 1
 echo $$ > $j/cgroup.procs || exit {WRAPPER_STALE}
 st $$ && echo $$ > $d/{id}.pid && echo "$b $s" > $d/{id}.proof || exit 1
-[ -e $d/{id}.cancel ] && exit {WRAPPER_CANCELLED}
+{cancelled}
 printf "agentpc-started:{id}
 " >&2
 AGENTPC_JOB={id} setsid nohup bash -c 'bash "$0"; echo $? > "$1"' $d/{id}.sh $d/{id}.exit > $d/{id}.log 2>&1 < /dev/null &
@@ -1864,9 +1888,24 @@ p=$!; st $p; echo $p > $d/{id}.pid; echo "$b $s" > $d/{id}.proof
 echo $p; echo $d/{id}.log"#,
             enter = self.enter(id, check, session_env),
             payload = shell_value("cmd", command),
+            cancelled = cancelled(id),
         )
     }
 }
+
+/// Ends a shared login's wrapper if its command must not start. One that `linux_move` has sent
+/// elsewhere leaves no more of a record than one that never got this far.
+fn cancelled(id: u64) -> String {
+    format!(
+        r#"if [ -e $d/{id}.cancel ]; then w=; read -r w < $d/{id}.cancel
+[ "$w" = {MOVED} ] || exit {WRAPPER_CANCELLED}
+rm -f $d/{id}.sh $d/{id}.fg $d/{id}.pid $d/{id}.proof; exit {WRAPPER_STALE}; fi"#
+    )
+}
+
+/// What `<id>.cancel` holds when agentpc itself kept the command from starting, to send it over
+/// another connection. (stop_job's and a cancellation's is empty, and replaces it.)
+const MOVED: &str = "moved";
 
 /// Bash that sets `name` to `text`, whatever it holds, without its words showing in the command
 /// line of the shell that runs it: a payload's `pkill -f` would otherwise find that shell too.
@@ -2015,6 +2054,29 @@ const WINDOWS_GC: &str = r#"$__agentpc_old = (Get-Date).AddDays(-1); Get-ChildIt
 /// that hasn't recorded itself yet never starts, then reports one `AGENTPC_PROBE` line.
 pub fn linux_probe(id: u64) -> String {
     probe_with(id, &linux_own(id))
+}
+
+/// `linux_probe` for a command over a shared connection that hasn't been heard of: if it never
+/// started, it can go over another one, unless it was stopped (`cancelled`). The tombstone appears
+/// whole or not at all, and never in place of one that is there.
+pub fn linux_move(id: u64) -> String {
+    let own = linux_own(id);
+    format!(
+        r#"d=~/agentpc-bg
+mkdir -p $d && echo {MOVED} > $d/{id}.moved && {{ ln $d/{id}.moved $d/{id}.cancel 2>/dev/null || [ -e $d/{id}.cancel ]; }} || {{ echo 'AGENTPC_PROBE error'; exit 0; }}
+rm -f $d/{id}.moved
+if [ -f $d/{id}.exit ]; then echo "AGENTPC_PROBE exited $(cat $d/{id}.exit)"; exit 0; fi
+p=$(cat $d/{id}.pid 2>/dev/null); case $p in ''|*[!0-9]*)
+  w=; read -r w < $d/{id}.cancel
+  if [ "$w" = {MOVED} ]; then echo 'AGENTPC_PROBE not_started'; else echo 'AGENTPC_PROBE cancelled'; fi; exit 0 ;; esac
+{own}
+if own; then echo 'AGENTPC_PROBE running'; else echo 'AGENTPC_PROBE gone'; fi"#
+    )
+}
+
+/// `script` for a login shell that may not be bash.
+pub fn in_bash(script: &str) -> String {
+    format!("exec bash -c '{}'", script.replace('\'', r"'\''"))
 }
 
 /// macOS's counterpart of linux_probe.
@@ -3082,6 +3144,64 @@ mod tests {
         assert_eq!(windows_stop_script(42, false), windows_stop_for(42, None));
         assert!(
             linux_stop_for(42, Some(StopCause::Timeout)).contains("echo timeout > $d/42.stopped")
+        );
+    }
+
+    #[test]
+    fn scripts_for_bash_find_it_whatever_the_login_shell_is() {
+        let dash = |script: &str| {
+            let out = std::process::Command::new("dash")
+                .args(["-c", script])
+                .output()
+                .ok()?;
+            Some(String::from_utf8(out.stdout).unwrap())
+        };
+        let Some(said) = dash(&in_bash(
+            "a=(it\\'s 'a \"b\"'); echo \"${#a[@]} ${a[0]} ${a[1]} ${BASH_VERSION:+bash}\"",
+        )) else {
+            eprintln!("no dash here; skipped");
+            return;
+        };
+        assert_eq!(said, "2 it's a \"b\" bash\n");
+        // One that isn't bash is no login to share.
+        let said = dash(&linux_login_script("X=1")).unwrap();
+        assert_eq!(Login::parse(&said), Some(Err("bash".into())), "{said}");
+    }
+
+    #[test]
+    fn a_shared_logins_scope_is_asked_for_as_systemd_wants_it() {
+        // busctl's own way of saying how many properties follow has to be right.
+        let script = format!(
+            "busctl() {{ printf '%s\\n' \"$@\" >&3; }}; exec 3>&1; no() {{ :; }}\n{}",
+            LOGIN_SCOPE.lines().take(2).collect::<Vec<_>>().join("\n")
+                + "\nscope OOMPolicy s continue"
+        );
+        let out = std::process::Command::new("bash")
+            .args(["-c", &script])
+            .output()
+            .unwrap();
+        let said = String::from_utf8(out.stdout).unwrap();
+        let words: Vec<&str> = said.lines().collect();
+        let at = words.iter().position(|w| *w == "fail").unwrap();
+        let mut rest = &words[at + 2..];
+        let mut names = Vec::new();
+        for _ in 0..words[at + 1].parse::<usize>().unwrap() {
+            names.push(rest[0]);
+            let values = if rest[1] == "au" {
+                1 + rest[2].parse::<usize>().unwrap()
+            } else {
+                1
+            };
+            rest = &rest[2 + values..];
+        }
+        assert_eq!(rest, ["0"], "no auxiliary units, and nothing after");
+        assert_eq!(
+            names,
+            ["PIDs", "Delegate", "TasksMax", "CollectMode", "OOMPolicy"]
+        );
+        assert!(
+            said.contains(&format!("TasksMax\nt\n{}\n", u64::MAX)),
+            "no limit: {said}"
         );
     }
 }

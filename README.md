@@ -273,7 +273,7 @@ blocks see no extra output. Read the typed fields and `isError`; the full contra
   command whose own exit code is known to be 0.
 - **Timeouts:** at `timeout`, agentpc attempts to stop the command and what it started and keeps the
   partial stdout and stderr. `termination_confirmed: true` means it verified that none of the processes
-  it identified is left: on Linux the command's transient systemd user scope when the guest's user
+  it identified is left: on Linux the command's own systemd cgroup (a transient user scope, or a group in that of the login it shares) when the guest's user
   manager is available, the processes marked with its execution id and their descendants (all that is
   checked without a user manager), and its verified root; on Windows its verified process tree, and on
   macOS the marked processes, their descendants and the verified root, both best effort. It is not a sandbox guarantee. System services, other systemd units and Windows services,

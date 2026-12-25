@@ -2089,7 +2089,11 @@ async fn ssh_script(inst: &Instance, remote: &str, timeout: u64) -> Result<Raw> 
         });
     }
     let left = limit.saturating_sub(began.elapsed());
-    ssh_raw(inst, remote, left.as_secs_f64().ceil() as u64).await
+    let left = left.as_secs_f64().ceil() as u64;
+    if matches!(inst.os, Os::Ubuntu | Os::Arch) {
+        return ssh_raw(inst, &execution::in_bash(remote), left).await;
+    }
+    ssh_raw(inst, remote, left).await
 }
 
 /// `ssh_raw` for a script a wait runs again and again (see `poll_ssh`).
@@ -2206,7 +2210,7 @@ async fn run_tracked(
             let limits = execution::Limits::DEFAULT;
             let limit = Duration::from_secs(timeout);
             let stop = |id, cause| cancel_execution(&inst, id, cause, &generation, limits.cancel);
-            let check = |id| probe_execution(&inst, id, &generation, limits.probe);
+            let check = |id, moves| probe_execution(&inst, id, &generation, limits.probe, moves);
             let job = shared_ssh::Job {
                 since,
                 timeout: limit,
@@ -2216,7 +2220,7 @@ async fn run_tracked(
                     login.foreground(id, &command, check, ops::LINUX_SESSION_ENV)
                 },
                 stop,
-                check,
+                check: |id| check(id, true),
             };
             let facts = match LINKS.run(|| shared_route(&inst), id, job_id, job).await {
                 Ok(done) => Ok(done),
@@ -2241,7 +2245,7 @@ async fn run_tracked(
                         limits,
                         &signal,
                         |cause| stop(id, cause),
-                        || check(id),
+                        || check(id, false),
                     )
                     .await
                     .map(|facts| (id, facts))
@@ -2341,14 +2345,21 @@ async fn cancel_execution(
 }
 
 /// After a failed connection: what the VM's records say (and make sure an execution that
-/// never recorded itself never starts).
-async fn probe_execution(inst: &Instance, id: u64, generation: &str, deadline: Duration) -> Probe {
+/// never recorded itself never starts). With `moves`, it is to go over another connection then.
+async fn probe_execution(
+    inst: &Instance,
+    id: u64,
+    generation: &str,
+    deadline: Duration,
+    moves: bool,
+) -> Probe {
     if jobs::vm_generation(&inst.dir, inst.slot) != generation {
         return Probe::Failed(
             "the VM was reset, restored or replaced since the command started".into(),
         );
     }
     let remote = match inst.os {
+        Os::Ubuntu | Os::Arch if moves => execution::linux_move(id),
         Os::Ubuntu | Os::Arch => execution::linux_probe(id),
         Os::Macos => execution::macos_probe(id),
         Os::Windows => ops::windows_command(&execution::windows_probe(id)),
@@ -2413,7 +2424,7 @@ async fn launch_shared(
             login.background(id, command, check, ops::LINUX_SESSION_ENV)
         },
         stop: |_, _| std::future::ready(Cancel::Unconfirmed("the launch took over 60s".into())),
-        check: |id| probe_execution(inst, id, &generation, limits.probe),
+        check: |id| probe_execution(inst, id, &generation, limits.probe, true),
     };
     let (id, facts) = LINKS.run(|| shared_route(inst), id, job_id, job).await?;
     let raw = Raw {

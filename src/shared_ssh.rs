@@ -31,8 +31,8 @@ use tokio::net::unix::pipe;
 use tokio::sync::{Notify, watch};
 
 use crate::execution::{
-    Cancel, CancelSignal, Facts, Limits, Login, Probe, Process, Running, Start, StopCause,
-    start_marker, supervise_run,
+    Cancel, CancelSignal, Facts, Limits, Login, Probe, Process, Running, SESSION_REFUSED, Start,
+    StopCause, start_marker, supervise_run,
 };
 use crate::poll_ssh::{prepend, ssh_takes};
 
@@ -47,6 +47,12 @@ const IDLE_EXTRA: Duration = Duration::from_secs(30);
 /// How long a new connection may take until its login has said it is ready. ssh gives up on one
 /// that doesn't answer after ConnectTimeout by itself.
 const LOGIN_LIMIT: Duration = Duration::from_secs(30);
+
+/// The most a login may print before that.
+const LOGIN_TEXT: u64 = 64 * 1024;
+
+/// How long commands do without another connection after one that failed or couldn't be shared.
+const PAUSE: Duration = Duration::from_secs(30);
 
 /// How long a command on a connection gives no sign before the VM is asked over another one: at
 /// least this, and several times what the login took, which a slow VM shows in.
@@ -64,8 +70,10 @@ struct Vm {
     masters: Vec<Arc<Master>>,
     /// Told whenever a command gives its place up.
     freed: Arc<Notify>,
-    /// Its logins can't be shared (it said so): not asked again.
+    /// Its logins can't be shared, and that won't change: not asked again.
     never: bool,
+    /// No new connection until then.
+    pause: Option<Instant>,
 }
 
 /// `ssh`'s arguments for a remote command line.
@@ -103,6 +111,8 @@ struct Master {
 
 struct Use {
     sessions: usize,
+    /// The most sessions at once.
+    room: usize,
     idle_since: Instant,
     /// Takes no more commands, and closes when those it has are over.
     retired: bool,
@@ -126,7 +136,7 @@ impl Master {
     /// A place on it, if it has one left.
     fn place(self: &Arc<Self>, since: Option<Instant>) -> Option<Lease> {
         let mut u = self.in_use.lock().unwrap();
-        if u.retired || u.sessions >= SESSIONS {
+        if u.retired || u.sessions >= u.room {
             return None;
         }
         u.sessions += 1;
@@ -182,6 +192,9 @@ impl Lease {
         let shared = Some(self.quiet());
         let (stdout, out) = io::pipe()?;
         let (stderr, err) = io::pipe()?;
+        // Before anything is sent: an error means that nothing was.
+        let stdout = pipe::Receiver::from_owned_fd(stdout.into())?;
+        let stderr = pipe::Receiver::from_owned_fd(stderr.into())?;
         let null = std::fs::File::open("/dev/null")?;
         let sock = UnixStream::connect(&self.master.socket).await?;
         let mut session = Session {
@@ -197,8 +210,8 @@ impl Lease {
             .await?;
         Ok(Running {
             process: session,
-            stdout: pipe::Receiver::from_owned_fd(stdout.into())?,
-            stderr: pipe::Receiver::from_owned_fd(stderr.into())?,
+            stdout,
+            stderr,
             shared,
         })
     }
@@ -219,11 +232,13 @@ impl Links {
             masters: Vec::new(),
             freed: Arc::default(),
             never: false,
+            pause: None,
         });
         if vm.run != route.run {
             vm.masters.drain(..).for_each(|m| m.retire());
             vm.run = route.run.clone();
             vm.never = false;
+            vm.pause = None;
         }
         if vm.never {
             return None;
@@ -234,6 +249,9 @@ impl Links {
         let found = up.into_iter().chain(opening).find_map(|m| m.place(since));
         if found.is_some() {
             return found;
+        }
+        if vm.pause.is_some_and(|until| Instant::now() < until) {
+            return None;
         }
         let master = self.open(route, &vm.freed)?;
         vm.masters.push(master.clone());
@@ -269,13 +287,35 @@ impl Links {
         Some((lease, login))
     }
 
-    /// Remember that the VM at `dir` said its logins can't be shared.
-    fn never(&self, dir: &Path, run: &str) {
-        if let Some(vm) = self.0.lock().unwrap().get_mut(dir)
-            && vm.run == run
-        {
-            vm.never = true;
+    /// A new connection to the VM at `dir` is of no use for now or, because its accounts come
+    /// from elsewhere, for as long as it runs. True if this is news.
+    fn give_up(&self, dir: &Path, run: &str, never: bool) -> bool {
+        let mut vms = self.0.lock().unwrap();
+        let Some(vm) = vms.get_mut(dir).filter(|vm| vm.run == run) else {
+            return false;
+        };
+        vm.never |= never;
+        vm.pause.replace(Instant::now() + PAUSE).is_none()
+    }
+
+    /// The guest refused the `times`-th session in a row that a command asked `master` for. It
+    /// counts one that has just ended for a moment longer, so it is asked again soon; if that
+    /// doesn't help, it takes fewer than agentpc thought. False if the command should give up.
+    async fn refused(&self, route: &Route<'_>, master: &Master, times: u32) -> bool {
+        if times <= 5 {
+            tokio::time::sleep(Duration::from_millis(2 << times)).await;
+            return true;
         }
+        let room = {
+            let mut u = master.in_use.lock().unwrap();
+            u.room = u.sessions;
+            u.room
+        };
+        if room == 0 {
+            master.retire();
+            self.give_up(route.dir, &route.run, false);
+        }
+        times < 10
     }
 
     /// Close those of the VM's connections that began before `then`, each once its commands are
@@ -327,6 +367,7 @@ impl Links {
             state: watch::Sender::new(State::Opening),
             in_use: Mutex::new(Use {
                 sessions: 0,
+                room: SESSIONS,
                 idle_since: began,
                 retired: false,
                 took: Duration::ZERO,
@@ -349,7 +390,8 @@ impl Links {
         let _socket = Socket(master.socket.clone());
         // Out of `child`, whose `wait` would close it.
         let input = child.stdin.take();
-        let mut said = tokio::io::BufReader::new(child.stdout.take().expect("piped"));
+        let said = child.stdout.take().expect("piped").take(LOGIN_TEXT);
+        let mut said = tokio::io::BufReader::new(said);
         let login = tokio::time::timeout(LOGIN_LIMIT, async {
             let mut line = String::new();
             // A login script of the guest's may print something first.
@@ -375,14 +417,18 @@ impl Links {
                 true
             }
             Some(Err(why)) => {
-                crate::log!(
-                    "commands in {} each get a connection of their own ({why})",
-                    at.0.file_name().unwrap_or_default().display()
-                );
-                self.never(&at.0, &at.1);
+                if self.give_up(&at.0, &at.1, why == "accounts") {
+                    crate::log!(
+                        "commands in {} each get a connection of their own ({why})",
+                        at.0.file_name().unwrap_or_default().display()
+                    );
+                }
                 false
             }
-            None => false,
+            None => {
+                self.give_up(&at.0, &at.1, false);
+                false
+            }
         };
         loop {
             if !up {
@@ -477,8 +523,12 @@ impl Links {
     {
         use tokio::time::Instant as Clock;
         let mut since = job.since;
-        let deadline = Clock::from_std(since) + job.timeout;
+        // A timeout too long for the clock is none.
+        let deadline = Clock::from_std(since)
+            .checked_add(job.timeout)
+            .unwrap_or_else(|| Clock::now() + Duration::from_secs(1 << 30));
         let mut tries = 0;
+        let mut refused = 0;
         while tries < 2 {
             let Some(route) = route() else { return Err(id) };
             // Until the command is sent, its end needs nothing done in the VM.
@@ -498,8 +548,8 @@ impl Links {
                 // for it. It takes no more, so the next one is newer.
                 continue;
             }
-            tries += 1;
             let remote = (job.script)(id, &login, lease.must_check());
+            let master = lease.master.clone();
             // An error here means that the request for the session never got through.
             if let Ok(run) = lease.run(&remote).await {
                 let facts = supervise_run(
@@ -512,11 +562,19 @@ impl Links {
                     || (job.check)(id),
                 )
                 .await;
+                if facts.code == Some(SESSION_REFUSED) {
+                    refused += 1;
+                    if self.refused(&route, &master, refused).await {
+                        continue;
+                    }
+                    return Err(id);
+                }
                 if !facts.needs_another_connection() {
                     return Ok((id, facts));
                 }
                 id = new_id();
             }
+            tries += 1;
             // Whatever ailed this connection, the ones before it have it too.
             since = Instant::now();
             self.retire(route.dir, since);
@@ -533,8 +591,29 @@ impl Links {
         limit: Duration,
     ) -> Option<Facts> {
         let began = Instant::now();
-        let connected = tokio::time::timeout(limit, self.connected(route, None));
-        let (lease, _) = connected.await.ok()??;
+        for refused in 1.. {
+            let left = limit.saturating_sub(began.elapsed());
+            let connected = tokio::time::timeout(left, self.connected(route, None));
+            let (lease, _) = connected.await.ok()??;
+            let master = lease.master.clone();
+            let facts = self.run_script_over(route, lease, script, left).await?;
+            if facts.code != Some(SESSION_REFUSED) {
+                return Some(facts);
+            }
+            if !self.refused(route, &master, refused).await {
+                break;
+            }
+        }
+        None
+    }
+
+    async fn run_script_over(
+        &self,
+        route: &Route<'_>,
+        lease: Lease,
+        script: &str,
+        limit: Duration,
+    ) -> Option<Facts> {
         // The marker, as before a user's command, shows whether the connection is alive.
         let marker = String::from_utf8(start_marker(0)).expect("ASCII");
         let facts = supervise_run(
@@ -543,7 +622,7 @@ impl Links {
                 .await
                 .ok()?,
             0,
-            limit.saturating_sub(began.elapsed()),
+            limit,
             Limits {
                 session_grace: Duration::ZERO,
                 ..Limits::DEFAULT
@@ -681,11 +760,15 @@ impl Session {
 impl Process for Session {
     async fn wait(&mut self) -> Option<i32> {
         self.listen(false).await;
+        if self.refused {
+            self.lease = None;
+            return Some(SESSION_REFUSED);
+        }
         let code = self.code.map(|c| c as i32);
         if let Some(lease) = self.lease.take()
             && code.is_none()
         {
-            // The connection broke (or takes no more sessions): not for others either.
+            // The connection broke: not for others either.
             lease.master.retire();
         }
         // What ssh exits with when a session ends without a code.
@@ -762,7 +845,7 @@ fn send_file(sock: &UnixStream, file: i32) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::execution::{linux_login_script_with, linux_probe, linux_stop_for};
+    use crate::execution::{linux_login_script_with, linux_move, linux_stop_for};
 
     /// This computer as the guest: a real sshd for each connection, over a pipe instead of a
     /// port, with throwaway keys, and files of its own in place of the guest's.
@@ -773,6 +856,12 @@ mod tests {
         /// Options for its sshd.
         sshd: &'static str,
         scope: String,
+        /// What the next command's shell does before anything else.
+        late: Mutex<String>,
+        /// What the check of a command does before it says what it found, or BLIND to find nothing.
+        check: Mutex<&'static str>,
+        /// The ids of the commands sent.
+        ids: Mutex<Vec<u64>>,
     }
 
     impl Drop for Guest {
@@ -823,6 +912,9 @@ mod tests {
                 user: format!("{}@guest", String::from_utf8_lossy(&me.stdout).trim()),
                 sshd,
                 dir,
+                late: Mutex::default(),
+                check: Mutex::new(""),
+                ids: Mutex::default(),
             };
             let hello = tokio::process::Command::new("ssh")
                 .args(g.args("true"))
@@ -905,7 +997,10 @@ mod tests {
                 limits: Limits::DEFAULT,
                 signal,
                 script: |id, login: &Login, check| {
-                    self.here(login.foreground(id, command, check, &self.env()))
+                    self.ids.lock().unwrap().push(id);
+                    let late = std::mem::take(&mut *self.late.lock().unwrap());
+                    let script = login.foreground(id, command, check, &self.env());
+                    self.here(format!("{late}\n{script}"))
                 },
                 stop: |id, cause| async move {
                     let out = self.bash(&linux_stop_for(id, Some(cause))).await;
@@ -917,9 +1012,12 @@ mod tests {
                     )
                 },
                 check: |id| async move {
-                    Probe::parse(&String::from_utf8_lossy(
-                        &self.bash(&linux_probe(id)).await.stdout,
-                    ))
+                    let first = *self.check.lock().unwrap();
+                    if first == "BLIND" {
+                        return Probe::Failed(first.into());
+                    }
+                    let said = self.bash(&format!("({})\n{first}", linux_move(id))).await;
+                    Probe::parse(&String::from_utf8_lossy(&said.stdout))
                 },
             };
             self.links.run(route, new_id(), new_id, job).await
@@ -1199,28 +1297,133 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_guest_whose_logins_cannot_be_shared_is_asked_once() {
-        for (sshd, scope) in [("", "no scope"), ("-o MaxSessions=1", "")] {
-            let Some(mut g) = Guest::new(sshd).await else {
-                return;
-            };
-            if !scope.is_empty() {
-                g.scope = scope.into();
-            }
-            let ran = g.dir.join("ran");
-            let done = g
-                .run_with(
-                    &format!("echo x >> {}", ran.display()),
-                    60,
-                    &CancelSignal::new(),
-                )
-                .await;
-            assert!(done.is_err(), "{done:?}");
+    async fn a_guest_whose_logins_cannot_be_shared_is_asked_again_only_if_that_may_change() {
+        let Some(mut g) = Guest::new("").await else {
+            return;
+        };
+        let ran = g.dir.join("ran");
+        let count = format!("echo x >> {}", ran.display());
+        for (why, for_good) in [("scope", false), ("accounts", true)] {
+            let works = std::mem::replace(&mut g.scope, format!("no {why}"));
+            assert!(g.run_with(&count, 60, &CancelSignal::new()).await.is_err());
             assert!(!ran.exists(), "nothing of it ran");
-            if !scope.is_empty() {
-                assert!(g.links.lease(&g.route().unwrap(), None).is_none());
-            }
+            // Not even tried again for now, whatever is right by then.
+            g.scope = works;
+            let begun = Instant::now();
+            assert!(g.run_with(&count, 60, &CancelSignal::new()).await.is_err());
+            assert!(begun.elapsed() < Duration::from_millis(100));
+            let past = Instant::now();
+            g.links.0.lock().unwrap().get_mut(&g.dir).unwrap().pause = Some(past);
+            let again = g.run_with("true", 60, &CancelSignal::new()).await;
+            assert_eq!(again.is_err(), for_good, "{why}");
+            g.links.retire(&g.dir, Instant::now());
         }
+    }
+
+    #[tokio::test]
+    async fn a_login_that_never_stops_printing_is_dropped() {
+        let Some(g) = Guest::new("").await else {
+            return;
+        };
+        let route = || {
+            Some(Route {
+                login_script: "exec tr '\\0' a < /dev/zero".into(),
+                ..g.route()?
+            })
+        };
+        let begun = Instant::now();
+        let none = g.run_routed(route, "true", 60, &CancelSignal::new()).await;
+        assert!(none.is_err());
+        assert!(begun.elapsed() < LOGIN_LIMIT / 2, "{:?}", begun.elapsed());
+    }
+
+    #[tokio::test]
+    async fn sessions_the_guest_refuses_cost_no_connection_and_no_second_try_once_known() {
+        // The login and one command fewer than are sent at once.
+        let Some(g) = Guest::new("-o MaxSessions=8").await else {
+            return;
+        };
+        let all = futures::future::join_all((0..SESSIONS).map(|_| async {
+            for _ in 0..25 {
+                g.say("true").await;
+            }
+        }));
+        all.await;
+        let masters = g.links.0.lock().unwrap()[&g.dir].masters.len();
+        assert_eq!(masters, 1, "the one connection was enough");
+
+        // The login takes the only session there is.
+        let Some(g) = Guest::new("-o MaxSessions=1").await else {
+            return;
+        };
+        let ran = g.dir.join("ran");
+        let count = format!("echo x >> {}", ran.display());
+        assert!(g.run_with(&count, 60, &CancelSignal::new()).await.is_err());
+        let begun = Instant::now();
+        assert!(g.run_with(&count, 60, &CancelSignal::new()).await.is_err());
+        assert!(begun.elapsed() < Duration::from_millis(100));
+        assert!(!ran.exists(), "nothing of it ran");
+    }
+
+    #[tokio::test]
+    async fn a_late_command_that_agentpc_moved_is_not_taken_for_a_cancelled_one() {
+        let Some(g) = Guest::new("").await else {
+            return;
+        };
+        g.say("true").await;
+        let ran = g.dir.join("ran");
+        let count = format!("echo x >> {}; echo ok", ran.display());
+        // Its shell gets going after the check has kept it from starting, and before the check
+        // is back to say so.
+        *g.late.lock().unwrap() = format!("sleep {}", QUIET.as_secs_f64() + 1.0);
+        *g.check.lock().unwrap() = "sleep 2.5";
+        assert_eq!(g.say(&count).await, "ok");
+        assert_eq!(std::fs::read_to_string(&ran).unwrap(), "x\n", "once");
+        let id = g.ids.lock().unwrap()[1];
+        let left = |e: &str| g.dir.join(format!("agentpc-bg/{id}.{e}")).exists();
+        assert!(left("cancel") && !left("fg") && !left("pid") && !left("proof"));
+    }
+
+    #[tokio::test]
+    async fn stopping_a_command_that_has_not_started_yet_wins_over_moving_it() {
+        let Some(g) = Guest::new("").await else {
+            return;
+        };
+        g.say("true").await;
+        let ran = g.dir.join("ran");
+        let count = format!("echo x >> {}", ran.display());
+        *g.late.lock().unwrap() = format!("sleep {}", QUIET.as_secs_f64() + 1.5);
+        let (f, ()) = tokio::join!(g.run(&count), async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let id = *g.ids.lock().unwrap().last().unwrap();
+            let said = g.bash(&linux_stop_for(id, None)).await;
+            assert_eq!(said.status.code(), Some(3), "nothing recorded yet");
+        });
+        assert_eq!((f.start, f.code), (Start::Absent, Some(98)));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(!ran.exists(), "neither here nor over another connection");
+    }
+
+    #[tokio::test]
+    async fn a_slow_guest_that_cannot_be_checked_still_finishes_the_command() {
+        let Some(g) = Guest::new("").await else {
+            return;
+        };
+        g.say("true").await;
+        *g.late.lock().unwrap() = format!("sleep {}", QUIET.as_secs_f64() + 2.0);
+        *g.check.lock().unwrap() = "BLIND";
+        let f = g.run("echo done").await;
+        assert_eq!((f.start, f.code), (Start::Seen, Some(0)));
+        assert_eq!(f.stdout.text(), "done");
+    }
+
+    #[tokio::test]
+    async fn a_timeout_longer_than_the_clock_can_say_is_none() {
+        let Some(g) = Guest::new("").await else {
+            return;
+        };
+        let done = g.run_with("true", u64::MAX, &CancelSignal::new()).await;
+        assert_eq!(done.unwrap().1.code, Some(0));
     }
 
     #[tokio::test]
