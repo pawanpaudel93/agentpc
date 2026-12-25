@@ -562,7 +562,8 @@ The guest login is `agent` / `agent` for the desktop and `sudo`; SSH takes only 
   and clones its disk (a copy-on-write clone on APFS, Btrfs and XFS, so it costs nothing until the
   VM writes more; on ext4 a full copy, during which the VM is paused). Restoring resumes from them like a new VM does. Each checkpoint of a running VM
   takes disk space about equal to the memory in use (3–4 GB for Windows); `agentpc checkpoint
-  <name> <label> --delete` removes one, and deleting the VM removes all of them.
+  <name> <label> --delete` removes one, and deleting the VM removes all of them. The memory of one
+  that the running VM was restored from takes its space until that VM stops.
 - **VMs from a checkpoint.** `create --from <vm>/<label>` (MCP `from_checkpoint`) clones the
   checkpoint's disk and firmware vars (APFS clones) into a new VM, under the source VM's lock
   and the image lock, and boots it cold; the new disk is backed by the image only. Before it

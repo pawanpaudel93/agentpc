@@ -66,6 +66,11 @@ pub fn files(state: &Path) -> [PathBuf; 3] {
     [".mapped", ".ram", ".device"].map(|s| beside(state, s))
 }
 
+/// Those files while they are being made, which an interrupted `derive` leaves.
+pub fn unfinished(state: &Path) -> [PathBuf; 3] {
+    files(state).map(|f| beside(&f, ".tmp"))
+}
+
 /// A pair that belongs to its state.
 #[derive(Debug)]
 pub struct Pair {
@@ -100,7 +105,7 @@ pub fn pair(state: &Path, memory_gb: u32) -> Option<Pair> {
 }
 
 /// Drop a pair. VMs that run on it keep the memory they mapped.
-pub fn remove(state: &Path) {
+fn remove(state: &Path) {
     for f in files(state) {
         let _ = std::fs::remove_file(f);
     }
@@ -142,7 +147,7 @@ struct Source {
 }
 
 /// The lock for the pairs of `name`, an image or a VM.
-fn lock_of(name: &str) -> PathBuf {
+pub fn lock_of(name: &str) -> PathBuf {
     crate::instance::home()
         .join("locks")
         .join(format!("_ram-{name}.lock"))
@@ -227,7 +232,8 @@ fn wanted(inst: &Instance, state: &Path) -> bool {
     enabled(inst.os)
         && pair(state, inst.size().0).is_none()
         && !failed_lately(state)
-        && has_room(state)
+        // One of an older state goes first, which may make room.
+        && (has_room(state) || files(state)[1].exists())
 }
 
 /// Whether the disk has room for the pair, which holds what `state` does.
@@ -262,28 +268,43 @@ pub fn refuse(state: &Path, why: &anyhow::Error) {
 /// `locked`: the caller holds the lock of the state's owner.
 fn derive(source: &Source, locked: bool) -> Result<()> {
     let [mapped, ram, device] = files(&source.state);
-    let [new_mapped, new_ram, new_device] = [&mapped, &ram, &device].map(|f| beside(f, ".tmp"));
+    let [new_mapped, new_ram, new_device] = unfinished(&source.state);
+    // Gone with its VM, its image or all of agentpc: locking would make a directory again.
+    let there = || -> Result<()> {
+        ensure!(source.state.is_file(), "the saved memory is gone");
+        Ok(())
+    };
+    there()?;
     let Some(_one) = crate::instance::try_lock(&source.lock) else {
         bail!("it is being prepared already");
     };
     if pair(&source.state, source.memory_gb).is_some() {
         return Ok(());
     }
-    let own = || match locked {
-        true => Ok(None),
-        false => crate::instance::lock(&source.owner, None).map(Some),
+    let own = || {
+        there()?;
+        match locked {
+            true => Ok(None),
+            false => crate::instance::lock(&source.owner, None).map(Some),
+        }
     };
     // Files appear and go only under the owner's lock: one made while the VM is being deleted
     // would keep its directory there.
     let owner = own()?;
     let before = stamp(&source.state)?;
+    // Whatever is there is of another state, or unfinished.
+    remove(&source.state);
+    for f in unfinished(&source.state) {
+        let _ = std::fs::remove_file(f);
+    }
     ensure!(has_room(&source.state), "not enough disk space");
     let state = File::open(&source.state)?;
     let (to, rest) = (create(&new_ram)?, create(&new_device)?);
     drop(owner);
     let made = split(&state, source.memory_gb, &to, &rest);
-    let _owner = own()?;
+    let owner = own();
     let publish = || -> Result<()> {
+        owner.as_ref().map_err(|e| anyhow::anyhow!("{e:#}"))?;
         // Replaced or deleted meanwhile: what was made is of the old one.
         ensure!(
             stamp(&source.state).ok().as_ref() == Some(&before),
@@ -293,7 +314,6 @@ fn derive(source: &Source, locked: bool) -> Result<()> {
             refuse(&source.state, e);
             return Ok(());
         }
-        remove(&source.state);
         std::fs::rename(&new_ram, &ram)?;
         std::fs::rename(&new_device, &device)?;
         std::fs::write(&new_mapped, note(&source.state, &ram, &device)?)?;
@@ -309,8 +329,6 @@ fn derive(source: &Source, locked: bool) -> Result<()> {
 
 /// A new file that is only read once it is written.
 fn create(path: &Path) -> Result<File> {
-    // Of an interrupted one.
-    let _ = std::fs::remove_file(path);
     let mut new = File::options();
     new.write(true).create_new(true).mode(0o400);
     new.open(path)
@@ -1005,12 +1023,27 @@ mod tests {
     }
 
     #[test]
+    fn nothing_is_made_again_for_a_state_that_is_gone() {
+        let (dir, source) = source("gone");
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(derive(&source, false).is_err());
+        assert!(!dir.exists(), "not even for a lock");
+    }
+
+    #[test]
     fn an_unknown_stream_is_noted_and_left_alone() {
         let (dir, source) = source("unknown");
+        for f in unfinished(&source.state)
+            .iter()
+            .chain(&files(&source.state))
+        {
+            std::fs::write(f, "of another state").unwrap();
+        }
         std::fs::write(&source.state, "QEVM of another kind").unwrap();
         assert!(derive(&source, false).is_err());
         assert!(failed_lately(&source.state));
         assert!(pair(&source.state, 2).is_none());
+        assert!(files(&source.state)[1..].iter().all(|f| !f.exists()));
         let names = std::fs::read_dir(&dir).unwrap().flatten();
         let tmp = |n: std::ffi::OsString| n.to_string_lossy().ends_with(".tmp");
         assert!(!names.map(|e| e.file_name()).any(tmp));

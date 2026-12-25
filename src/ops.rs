@@ -2175,6 +2175,8 @@ pub fn restore(inst: &Instance, label: &str) -> Result<String> {
     boot_from(inst, state.as_deref())
 }
 
+/// Delete a checkpoint. A VM running on its memory (see `mapped`) keeps that, and the disk space it
+/// takes, until it stops.
 pub fn delete_checkpoint(inst: &Instance, label: &str) -> Result<String> {
     let _lock = inst.lock()?;
     let dir = checkpoint_dir(inst, label)?;

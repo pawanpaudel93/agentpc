@@ -744,7 +744,7 @@ fn stale_tso_lib(name: &str, current: &str) -> bool {
 #[derive(Default)]
 struct Held {
     images: std::collections::HashMap<String, std::fs::File>,
-    other: Vec<std::fs::File>,
+    other: std::collections::HashMap<PathBuf, std::fs::File>,
 }
 
 impl Held {
@@ -765,9 +765,12 @@ impl Held {
 
     /// Whether someone else holds the lock at `path` (else it is now ours).
     fn busy(&mut self, path: &Path) -> bool {
+        if self.other.contains_key(path) {
+            return false;
+        }
         match crate::instance::try_lock(path) {
             Some(f) => {
-                self.other.push(f);
+                self.other.insert(path.into(), f);
                 false
             }
             None => true,
@@ -910,7 +913,10 @@ pub fn clean(dry_run: bool) -> Result<String> {
         let name = e.file_name().to_string_lossy().into_owned();
         if name.ends_with(".tmp") || name.ends_with(".tmp.machine") {
             let live = match tmp_image(&name) {
-                Some(i) => held.image_busy(&i),
+                // Making a snapshot's memory pair holds only a lock of its own meanwhile.
+                Some(i) => {
+                    held.image_busy(&i) || held.busy(&crate::mapped::lock_of(&i.to_string()))
+                }
                 None => building,
             };
             if live {

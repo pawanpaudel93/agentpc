@@ -1487,7 +1487,8 @@ impl Gateway {
     #[tool(
         title = "Delete checkpoint",
         description = "Delete a checkpoint by label, freeing its disk and memory snapshot. The VM is not\n\
-                          affected.",
+                          affected; if it runs from this checkpoint's memory, that space\n\
+                          comes back when it stops.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,

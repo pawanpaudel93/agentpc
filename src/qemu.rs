@@ -292,20 +292,22 @@ pub fn start_resumed(inst: &Instance, state: &Path) -> Result<()> {
     let pair = crate::mapped::enabled(inst.os)
         .then(|| crate::mapped::pair(state, inst.size().0))
         .flatten();
-    let mapped = pair.map(|pair| load(inst, state, Some(&pair)));
+    // A start can fail for reasons of its own (a port taken, say), which say nothing of the pair.
+    let mut started = false;
+    let mapped = pair.map(|pair| load(inst, state, Some(&pair), &mut started));
     let mut q = match mapped {
         Some(Ok(q)) => q,
-        None => load(inst, state, None)?,
+        None => load(inst, state, None, &mut false)?,
         Some(Err(e)) => {
             // QEMU ends when it can't load something, just after its last word.
             let soon = Instant::now() + Duration::from_secs(1);
-            let ended = wait_until(&|| inst.running(), soon);
+            let ended = started && wait_until(&|| inst.running(), soon);
             log!(
                 "{}: mapping its saved memory failed ({e:#}); reading it instead",
                 inst.name
             );
             quit(inst);
-            let q = load(inst, state, None)?;
+            let q = load(inst, state, None, &mut false)?;
             // It wasn't QEMU, then, nor the VM: the pair is no good.
             if ended {
                 crate::mapped::refuse(state, &e);
@@ -318,8 +320,14 @@ pub fn start_resumed(inst: &Instance, state: &Path) -> Result<()> {
 }
 
 /// Start `inst`, paused, with what `state` holds, or the pair derived from it.
-fn load(inst: &Instance, state: &Path, pair: Option<&crate::mapped::Pair>) -> Result<Qmp> {
+fn load(
+    inst: &Instance,
+    state: &Path,
+    pair: Option<&crate::mapped::Pair>,
+    started: &mut bool,
+) -> Result<Qmp> {
     launch(inst, &[], Some(Incoming { state, pair }), false)?;
+    *started = true;
     let mut q = Qmp::connect(inst)?;
     wait_for_migration(
         inst,
