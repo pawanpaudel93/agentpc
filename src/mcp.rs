@@ -2364,8 +2364,13 @@ async fn probe_execution(
         Os::Macos => execution::macos_probe(id),
         Os::Windows => ops::windows_command(&execution::windows_probe(id)),
     };
+    let began = std::time::Instant::now();
     match ssh_raw(inst, &remote, deadline.as_secs()).await {
         Err(e) => Probe::Failed(format!("{e:#}")),
+        // ssh gives up on a connection after ConnectTimeout, 5 s. (A refused one ends at once.)
+        Ok(raw) if raw.code == Some(255) && began.elapsed() >= Duration::from_secs(4) => {
+            Probe::Unreachable("ssh exited with code 255".into())
+        }
         Ok(raw) if raw.timed_out => {
             Probe::Failed(format!("no answer within {}s", deadline.as_secs()))
         }

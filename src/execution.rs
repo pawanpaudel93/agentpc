@@ -905,6 +905,8 @@ pub enum Probe {
     Cancelled,
     /// The VM couldn't be checked; why.
     Failed(String),
+    /// Nor even connected to in ssh's own time for that.
+    Unreachable(String),
 }
 
 impl Probe {
@@ -1128,8 +1130,8 @@ where
     let mut read_err = tokio::spawn(drain_into(stderr, err.clone()));
     let seen = |s: &Mutex<Stream>| s.lock().unwrap().start == Some(Start::Seen);
     // What a check found that ended the wait for a shared connection's answer: the command
-    // never started and never will. One that got no answer ends nothing: the guest may only be
-    // slow, and what sends no answer at all is ended by ssh's keepalive or the timeout.
+    // never started and never will, or nothing gets through to the VM, twice in a row. One that
+    // only got no answer ends nothing: the guest may be slow, and the command on its way.
     let mut given_up = None;
     let mut quiet = std::pin::pin!(async {
         match shared {
@@ -1153,20 +1155,27 @@ where
             ended = &mut end => ended,
             () = &mut quiet => {
                 let check = async {
-                    if seen(&out) || seen(&err) {
-                        return None;
-                    }
-                    Some(
-                        tokio::time::timeout(limits.probe, probe())
+                    let mut found = None;
+                    for _ in 0..2 {
+                        if seen(&out) || seen(&err) {
+                            return None;
+                        }
+                        let p = tokio::time::timeout(limits.probe, probe())
                             .await
-                            .unwrap_or_else(|_| no_check(limits)),
-                    )
+                            .unwrap_or_else(|_| no_check(limits));
+                        let again = matches!(p, Probe::Unreachable(_));
+                        found = Some(p);
+                        if !again {
+                            break;
+                        }
+                    }
+                    found
                 };
                 tokio::select! {
                     biased;
                     ended = &mut end => ended,
                     found = check => match found {
-                        Some(p @ (Probe::NotStarted | Probe::Cancelled)) if !(seen(&out) || seen(&err)) => {
+                        Some(p @ (Probe::NotStarted | Probe::Cancelled | Probe::Unreachable(_))) if !(seen(&out) || seen(&err)) => {
                             given_up = Some(p);
                             (None, None)
                         }
@@ -1536,7 +1545,7 @@ pub fn conclude(f: Facts, id: u64, name: &str, timeout: u64) -> Reply {
                          (execution id {id}). Check the VM's state before running it again."
                     );
                 }
-                Probe::Failed(why) => {
+                Probe::Failed(why) | Probe::Unreachable(why) => {
                     o.state = S::ConnectionLost;
                     o.effect_unknown = true;
                     o.job_id = Some(id);

@@ -65,6 +65,9 @@ pub static LINKS: LazyLock<Links> = LazyLock::new(Links::default);
 #[derive(Clone, Default)]
 pub struct Links(Arc<Mutex<HashMap<PathBuf, Vm>>>);
 
+/// How often a refused session was asked for again, and since when.
+type Asked = Option<(u32, Instant)>;
+
 /// One VM's connections.
 struct Vm {
     run: String,
@@ -299,12 +302,16 @@ impl Links {
         vm.pause.replace(Instant::now() + PAUSE).is_none()
     }
 
-    /// The guest refused the `times`-th session in a row that a command asked `master` for. It
-    /// counts one that has just ended for a moment longer, so it is asked again soon; if that
-    /// doesn't help, it takes fewer than agentpc thought. False if the command should give up.
-    async fn refused(&self, route: &Route<'_>, master: &Master, times: u32) -> bool {
-        if times <= 5 {
-            tokio::time::sleep(Duration::from_millis(2 << times)).await;
+    /// The guest refused `master` a session for a command, which it has asked for `asked` times
+    /// since. The guest counts a session that has ended for a moment longer, so it is asked again
+    /// for as long as a new login would take. If that doesn't help, `master` takes fewer
+    /// than agentpc thought. False if the command should give up on shared connections.
+    async fn refused(&self, route: &Route<'_>, master: &Master, asked: &mut Asked) -> bool {
+        let (times, since) = asked.get_or_insert((0, Instant::now()));
+        let took = master.in_use.lock().unwrap().took;
+        if since.elapsed() < took.max(Duration::from_millis(100)) {
+            tokio::time::sleep(Duration::from_millis(4 << (*times).min(4))).await;
+            *times += 1;
             return true;
         }
         let room = {
@@ -316,7 +323,7 @@ impl Links {
             master.retire();
             self.give_up(route.dir, &route.run, false);
         }
-        times < 10
+        since.elapsed() < took * 4
     }
 
     /// Close those of the VM's connections that began before `then`, each once its commands are
@@ -529,7 +536,7 @@ impl Links {
             .checked_add(job.timeout)
             .unwrap_or_else(|| Clock::now() + Duration::from_secs(1 << 30));
         let mut tries = 0;
-        let mut refused = 0;
+        let mut asked = None;
         while tries < 2 {
             let Some(route) = route() else { return Err(id) };
             // Until the command is sent, its end needs nothing done in the VM.
@@ -564,11 +571,13 @@ impl Links {
                 )
                 .await;
                 if facts.code == Some(SESSION_REFUSED) {
-                    refused += 1;
-                    if self.refused(&route, &master, refused).await {
+                    if self.refused(&route, &master, &mut asked).await {
                         continue;
                     }
                     return Err(id);
+                }
+                if matches!(facts.probe, Some(Probe::Unreachable(_))) {
+                    self.retire(route.dir, Instant::now());
                 }
                 if !facts.needs_another_connection() {
                     return Ok((id, facts));
@@ -592,7 +601,8 @@ impl Links {
         limit: Duration,
     ) -> Option<Facts> {
         let began = Instant::now();
-        for refused in 1.. {
+        let mut asked = None;
+        loop {
             let left = limit.saturating_sub(began.elapsed());
             let connected = tokio::time::timeout(left, self.connected(route, None));
             let (lease, _) = connected.await.ok()??;
@@ -601,11 +611,10 @@ impl Links {
             if facts.code != Some(SESSION_REFUSED) {
                 return Some(facts);
             }
-            if !self.refused(route, &master, refused).await {
-                break;
+            if !self.refused(route, &master, &mut asked).await {
+                return None;
             }
         }
-        None
     }
 
     async fn run_script_over(
@@ -839,7 +848,8 @@ mod tests {
         scope: String,
         /// What the next command's shell does before anything else.
         late: Mutex<String>,
-        /// What the check of a command does before it says what it found, or BLIND to find nothing.
+        /// What the check of a command does before it says what it found, or BLIND to find nothing
+        /// and DEAD to get nowhere.
         check: Mutex<&'static str>,
         /// The ids of the commands sent.
         ids: Mutex<Vec<u64>>,
@@ -995,8 +1005,10 @@ mod tests {
                 },
                 check: |id| async move {
                     let first = *self.check.lock().unwrap();
-                    if first == "BLIND" {
-                        return Probe::Failed(first.into());
+                    match first {
+                        "BLIND" => return Probe::Failed(first.into()),
+                        "DEAD" => return Probe::Unreachable(first.into()),
+                        _ => {}
                     }
                     let said = self.bash(&format!("({})\n{first}", linux_move(id))).await;
                     Probe::parse(&String::from_utf8_lossy(&said.stdout))
@@ -1325,6 +1337,13 @@ mod tests {
         let Some(g) = Guest::new("-o MaxSessions=8").await else {
             return;
         };
+        g.say("true").await;
+        // As if a login took long, which is how long a refusal may last.
+        g.links.0.lock().unwrap()[&g.dir].masters[0]
+            .in_use
+            .lock()
+            .unwrap()
+            .took = Duration::from_secs(5);
         let all = futures::future::join_all((0..SESSIONS).map(|_| async {
             for _ in 0..25 {
                 g.say("true").await;
@@ -1397,6 +1416,22 @@ mod tests {
         let f = g.run("echo done").await;
         assert_eq!((f.start, f.code), (Start::Seen, Some(0)));
         assert_eq!(f.stdout.text(), "done");
+    }
+
+    #[tokio::test]
+    async fn a_command_to_a_vm_that_cannot_be_reached_is_given_up_long_before_its_timeout() {
+        let Some(g) = Guest::new("").await else {
+            return;
+        };
+        let sshd = g.sshd_pid().await;
+        *g.late.lock().unwrap() = "sleep 20".into();
+        *g.check.lock().unwrap() = "DEAD";
+        let begun = Instant::now();
+        let f = g.run("echo late").await;
+        assert!(matches!(f.probe, Some(Probe::Unreachable(_))), "{f:?}");
+        assert!(!f.timed_out && begun.elapsed() < QUIET * 3);
+        *g.check.lock().unwrap() = "";
+        assert_ne!(g.sshd_pid().await, sshd, "nor used by the next one");
     }
 
     #[tokio::test]
