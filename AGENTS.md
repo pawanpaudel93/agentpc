@@ -409,7 +409,7 @@ that act, it is marked destructive, and driver updates inside a VM stay blocked.
   `shared_ssh` (the SSH connections a Linux VM's commands share: each command first checks in the
   VM that a new login would be the same, so a group added by one is still visible to the next, and
   moves to another connection only if it provably never started; it asks ssh's control socket for
-  sessions itself, which takes half the time of an `ssh` process each),
+  sessions itself, which saves starting an `ssh` process for each),
   `poll_ssh` (the same for a wait's repeated polls of a macOS or Windows VM, where user commands
   always get a connection each),
   `dial` (on Linux, connects `ssh` and `scp` to a VM ~40 ms sooner, as their proxy command),
