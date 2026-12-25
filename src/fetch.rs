@@ -535,11 +535,12 @@ mod tests {
     fn a_later_call_gets_only_what_is_missing() {
         let dir = folder("resume");
         let to = dir.join("f");
-        let (url, _) = serve(content(), |n| (n > 5).then(|| "404 Gone".into()));
+        // After the first question and one piece for each connection, so at least one is noted.
+        let (url, _) = serve(content(), |n| (n > CONNECTIONS).then(|| "404 Gone".into()));
         assert!(get(&url, &to).is_err());
         let kept = std::fs::read_to_string(list_of(&to)).unwrap();
         let kept = kept.lines().count() - 1;
-        assert!((1..=5).contains(&kept), "{kept}");
+        assert!((1..=CONNECTIONS).contains(&kept), "{kept}");
         // Cut short while the 12th piece was noted: it doesn't count as the second.
         let mut list = File::options().append(true).open(list_of(&to)).unwrap();
         list.write_all(b"1").unwrap();
