@@ -120,12 +120,19 @@ fn download(url: &str) -> Result<PathBuf> {
     }
     let part = dest.with_extension("ipsw.part");
     std::fs::create_dir_all(cache_dir())?;
-    let have = std::fs::metadata(&part).map_or(0, |m| m.len() >> 30);
+    let have = crate::image::allocated(&part)
+        + crate::image::allocated(&dest.with_extension("ipsw.pieces"));
     crate::ops::ensure_free_space(
-        BUILD_GB + RESTORE_IMAGE_GB.saturating_sub(have),
+        BUILD_GB + RESTORE_IMAGE_GB.saturating_sub(have >> 30),
         &format!("download {name} and build from it"),
     )?;
     log!("downloading {name} from Apple (~18 GB, resumable)");
+    if crate::fetch::in_pieces(url, &part, None).with_context(|| {
+        format!("downloading {name} failed; run it again to resume, or pass --iso <file>.ipsw")
+    })? {
+        std::fs::rename(&part, &dest)?;
+        return Ok(dest);
+    }
     let st = Command::new("curl")
         .args(["-fL", "--retry", "3", "-C", "-", "--connect-timeout", "30"])
         .args(["--speed-limit", "1024", "--speed-time", "120", "-#", "-o"])

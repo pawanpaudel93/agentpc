@@ -3,6 +3,7 @@
 #[cfg(target_os = "linux")]
 mod dial;
 mod execution;
+mod fetch;
 mod guest;
 mod host;
 mod image;

@@ -844,7 +844,7 @@ pub fn clean(dry_run: bool) -> Result<String> {
             "leftover from an interrupted pull or push"
         } else if copy.is_some() {
             "leftover from an interrupted download from a VM"
-        } else if [".iso", ".img", ".ipsw", ".ipsw.part"]
+        } else if [".iso", ".img", ".ipsw", ".ipsw.part", ".pieces"]
             .iter()
             .any(|e| name.ends_with(e))
         {

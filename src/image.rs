@@ -2052,6 +2052,17 @@ fn download_windows_iso(w: &WinIso) -> Result<PathBuf> {
             w.what,
             w.size as f64 / 1e9
         );
+        match crate::fetch::in_pieces(url, &part, Some(w.sha256)) {
+            Ok(true) => {
+                done = true;
+                break;
+            }
+            Ok(false) => {}
+            Err(e) => {
+                log!("download from {host} failed: {e:#}");
+                continue;
+            }
+        }
         let mut code = curl(url)?;
         // 33: the mirror ignores range requests, so the partial file can't be resumed.
         if code == Some(33) {
@@ -2066,7 +2077,7 @@ fn download_windows_iso(w: &WinIso) -> Result<PathBuf> {
     }
     if !done {
         bail!(
-            "downloading the Windows ISO failed; pass --iso <Windows {} ISO> instead",
+            "downloading the Windows ISO failed; rerun to resume, or pass --iso <Windows {} ISO> instead",
             windows_arch(Arch::HOST)
         );
     }
@@ -2461,22 +2472,24 @@ fn build_ubuntu(inst: &Instance) -> Result<()> {
         log!("downloading the Ubuntu {version} cloud image");
         let url = format!("https://cloud-images.ubuntu.com/releases/{version}/release/{file}");
         let part = base.with_extension("img.part");
-        if run(
-            "curl",
-            &[
-                "-fsSL",
-                "--connect-timeout",
-                "30",
-                "--speed-limit",
-                "1024",
-                "--speed-time",
-                "120",
-                "-o",
-                &part.to_string_lossy(),
-                &url,
-            ],
-        )
-        .is_err()
+        let _ = std::fs::remove_file(&part);
+        if !crate::fetch::in_pieces(&url, &part, None)?
+            && run(
+                "curl",
+                &[
+                    "-fsSL",
+                    "--connect-timeout",
+                    "30",
+                    "--speed-limit",
+                    "1024",
+                    "--speed-time",
+                    "120",
+                    "-o",
+                    &part.to_string_lossy(),
+                    &url,
+                ],
+            )
+            .is_err()
         {
             bail!(
                 "no Ubuntu {version} cloud image for {arch}; releases are listed at \
@@ -2523,7 +2536,7 @@ fn build_ubuntu(inst: &Instance) -> Result<()> {
 }
 
 /// Bytes a file occupies on disk (a qcow2 is sparse; its length overstates it).
-fn allocated(p: &Path) -> u64 {
+pub(crate) fn allocated(p: &Path) -> u64 {
     use std::os::unix::fs::MetadataExt;
     std::fs::metadata(p).map(|m| m.blocks() * 512).unwrap_or(0)
 }
