@@ -586,7 +586,10 @@ pub const DISK_ID: &str = "disk-id";
 /// no longer matches. A checkpoint can move the VM to another file too, which keeps the first
 /// one's identity (`DISK_ID`). Not secret.
 pub fn vm_generation(dir: &Path, slot: u16) -> String {
-    let disk = std::fs::read_to_string(dir.join(DISK_ID)).unwrap_or_else(|_| disk_id(dir));
+    // A disk that is no link is one an agentpc without layers put there: `DISK_ID` is of the last.
+    let disk = std::fs::read_link(dir.join("disk.qcow2"))
+        .and_then(|_| std::fs::read_to_string(dir.join(DISK_ID)))
+        .unwrap_or_else(|_| disk_id(dir));
     format!("{slot}:{}:{disk}", birth(dir))
 }
 
