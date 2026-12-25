@@ -28,8 +28,9 @@ const VARS_TYPE: &str = "application/vnd.agentpc.efi-vars";
 const PART_SIZE: &str = "64m";
 const PUSH_ATTEMPTS: u32 = 5;
 const PARALLEL_DOWNLOADS: usize = 10;
-/// Tries in a row without `PROGRESS` more of a part before a download gives up.
-const DOWNLOAD_ATTEMPTS: u32 = 5;
+/// Tries in a row without `PROGRESS` more of a part before a download gives up: over three
+/// minutes of silence (see `Registry::stall`), or one of refusals.
+const DOWNLOAD_ATTEMPTS: u32 = 7;
 const PROGRESS: u64 = 1 << 20;
 /// How much of a download is gathered before it is written to disk.
 const WRITE_BLOCK: usize = 1 << 20;
@@ -337,6 +338,7 @@ async fn download(image: &Image) -> Result<()> {
         repo: r.repo,
         token: tokio::sync::Mutex::new(token),
         pause: std::time::Duration::from_secs(1),
+        stall: std::time::Duration::from_secs(20),
     };
 
     log!("fetching {at}");
@@ -528,6 +530,9 @@ struct Registry {
     token: tokio::sync::Mutex<Option<String>>,
     /// The wait before the first retry; each further one doubles it.
     pause: std::time::Duration,
+    /// How long a part's connection may bring nothing before another is made. Continuing it costs
+    /// little, and one such connection would hold up the whole download.
+    stall: std::time::Duration,
 }
 
 impl Registry {
@@ -815,7 +820,11 @@ async fn fetch_rest(
     if to.len > 0 {
         req = req.header("Range", format!("bytes={}-", to.len));
     }
-    let resp = req.send().await.map_err(|e| Stop::Lost(e.into()))?;
+    let stalled = |_| Stop::Lost(anyhow::anyhow!("nothing came for a while"));
+    let resp = tokio::time::timeout(registry.stall, req.send())
+        .await
+        .map_err(stalled)?
+        .map_err(|e| Stop::Lost(e.into()))?;
     let status = resp.status();
     if status == StatusCode::UNAUTHORIZED {
         registry.renew_token().await.map_err(Stop::Lost)?;
@@ -851,7 +860,10 @@ async fn fetch_rest(
         }
     }
     let mut stream = resp.bytes_stream();
-    while let Some(chunk) = stream.next().await {
+    while let Some(chunk) = tokio::time::timeout(registry.stall, stream.next())
+        .await
+        .map_err(stalled)?
+    {
         let chunk = chunk.map_err(|e| Stop::Lost(e.into()))?;
         // Never more than the manifest declared: a server streaming without end would
         // otherwise fill the disk before the checksum could catch it.
@@ -1016,6 +1028,7 @@ mod tests {
             repo: "o/image".into(),
             token: tokio::sync::Mutex::new(None),
             pause: std::time::Duration::ZERO,
+            stall: std::time::Duration::from_secs(60),
         };
         let server = std::thread::spawn(move || {
             let mut asked = vec![];
@@ -1138,6 +1151,53 @@ mod tests {
         }
         // The next pull goes on from what the last case got.
         assert_eq!(std::fs::read(&part).unwrap(), b"ab");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_connection_that_stalls_is_made_again() {
+        use std::io::{BufRead, Write};
+        let root = std::env::temp_dir().join(format!("agentpc-stall-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let (mut registry, idle) = fake_registry(vec![]);
+        idle.join().unwrap();
+        registry.base = format!("http://{}/v2/o/image", listener.local_addr().unwrap());
+        registry.stall = std::time::Duration::from_millis(200);
+        let server = std::thread::spawn(move || {
+            // Before the first byte, for a while; in the middle; and then the rest.
+            let mut held = vec![];
+            let outage = [""; 5];
+            for reply in outage.into_iter().chain([
+                "HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nabc",
+                "HTTP/1.1 206 Partial Content\r\nContent-Length: 3\r\nContent-Range: bytes 3-5/6\r\n\r\ndef",
+            ]) {
+                let (mut stream, _) = listener.accept().unwrap();
+                let lines = std::io::BufReader::new(&stream).lines();
+                lines
+                    .map(|l| l.unwrap())
+                    .take_while(|l| !l.is_empty())
+                    .count();
+                stream.write_all(reply.as_bytes()).unwrap();
+                held.push(stream);
+            }
+        });
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let done = AtomicU64::new(0);
+        runtime
+            .block_on(fetch_blob(
+                &registry,
+                &test_blob(b"abcdef"),
+                &root,
+                &done,
+                6,
+            ))
+            .unwrap();
+        server.join().unwrap();
+        assert_eq!(
+            std::fs::read(root.join("disk.qcow2.part-aaa")).unwrap(),
+            b"abcdef"
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 
