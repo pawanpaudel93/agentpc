@@ -117,7 +117,8 @@ doesn't depend on the distribution.
   which a Raspberry Pi or an Ampere Altra isn't.
 - **Disk.** Checkpoints, restores and VMs made from a checkpoint don't copy the VM's disk: on Btrfs and
   XFS files share their blocks, and on ext4 a checkpoint freezes the disk's file and the VM goes on in a
-  new one on top of it. File systems without either (and without hard links, such as exFAT) copy it whole.
+  new one on top of it. There, many checkpoints or much replaced data are merged in the background later,
+  which does copy ([how](#how-it-works)). File systems without either (and without hard links, such as exFAT) copy it whole.
 - Windows images are built from the ISO for the computer's processor type: `agentpc image build
   windows` downloads Microsoft's x64 or ARM64 one. On x86_64 only 25H2 has a download; other
   releases need `--iso <path>`. Unpacking the drivers needs `xz`.
@@ -563,9 +564,13 @@ The guest login is `agent` / `agent` for the desktop and `sudo`; SSH takes only 
   and clones its disk (a copy-on-write clone on APFS, Btrfs and XFS, so it costs nothing until the
   VM writes more). On ext4, which can't share blocks between files, the disk file is frozen as a
   layer instead (`layer-<id>.qcow2` in the VM's directory) and the VM goes on in an empty overlay on
-  it; QEMU merges layers in the background, while the VM runs, once there are 8 (16 right after a restore) or no checkpoint
-  needs them. A checkpoint made during such a merge waits for it (up to 2 minutes, with the VM
-  running), and the first write to each 64 KB after a checkpoint is slower. Restoring resumes from
+  it. The first write to each 64 KB after a checkpoint is slower. QEMU merges layers into the disk in
+  the background, while the VM runs: those nothing needs any more once they aren't much bigger than what was
+  written since, and all but the big ones at the bottom once there are 8 (16 right after a restore).
+  Layers other VMs share (`create --from`) wait for the latter. One VM merges at a time, and only
+  if the disk has room for what is copied and 2 GB more. A checkpoint made during a merge waits for it, with the VM
+  running; after 2 minutes, or if there are 32 layers and never was room for a merge, it is refused, and the VM
+  runs on. Restoring resumes from
   checkpoints like a new VM does. Each checkpoint of a running VM
   takes disk space about equal to the memory in use (3–4 GB for Windows); `agentpc checkpoint
   <name> <label> --delete` removes one, and deleting the VM removes all of them. The memory of one

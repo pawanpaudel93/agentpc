@@ -9,8 +9,8 @@
 //! (`layer-<id>.qcow2` or `../../images/<image>`). The rules that keep them right:
 //! - A file keeps its name for life, and QEMU opens it by that name, as it can open it again.
 //! - Only the layer `disk.qcow2` leads to is ever written to.
-//! - `disk.qcow2` moves to a new overlay before QEMU does. Whatever is interrupted in between,
-//!   an empty overlay on the file QEMU still writes to shows the same data.
+//! - `disk.qcow2` moves to a new overlay just before QEMU does. If only that is interrupted, an
+//!   empty overlay on the file QEMU still writes to shows the same data, and `settled` puts it right.
 //! - Nothing counts references: a layer is deleted once neither the disk nor a checkpoint leads
 //!   to it (`tidy`). Layers another VM uses are hard links there, with a name of their own.
 
@@ -32,25 +32,32 @@ use crate::qemu::Qmp;
 
 const PREFIX: &str = "layer-";
 
-/// More layers than this under the disk are merged into it in the background: each costs QEMU
-/// a file, a cache and a lookup on reads, and keeps what later ones have overwritten.
+/// So many layers under the disk are merged into it in the background: each costs QEMU a file, a
+/// cache and a lookup on reads, and keeps what later ones have overwritten.
 pub const MERGE_AT: usize = 8;
 
 /// The same for a VM that was just started. A restore brings back the layers its checkpoint has,
-/// and one that is restored for each task shouldn't have them all copied each time.
+/// and one that is restored for each task shouldn't have them copied each time.
 pub const MERGE_STARTED_AT: usize = 16;
 
-/// A checkpoint of a disk with this many layers waits for that merge first.
+/// That merge leaves at most this many: the lowest, if they are big (see `to_merge`).
+const LEAVE: usize = 4;
+
+/// A checkpoint of a disk with this many layers has to wait for that merge. It only gets there if
+/// there was no room for one.
 const MOST: usize = 32;
 
-/// Layers no checkpoint needs are merged into the disk from this size on.
+/// How long a checkpoint waits for a merge.
+const WAIT: Duration = Duration::from_secs(120);
+
+/// Layers nothing else needs are merged into the disk from this size on.
 const WORTH_MERGING: u64 = 64 << 20;
 
 /// The hidden command `sweep_once_merged` runs.
 pub const SWEEP_COMMAND: &str = "__sweep-merged";
 
-/// The QEMU block job that merges layers.
-const JOB: &str = "agentpc-merge";
+/// The QEMU block job that merges layers is called this and the number of layers.
+const JOB: &str = "agentpc-merge-";
 
 fn is_layer(name: &str) -> bool {
     name.starts_with(PREFIX) && name.ends_with(".qcow2") && !name.contains('/')
@@ -81,13 +88,37 @@ pub fn wanted(inst: &Instance) -> bool {
     suited(inst) && !crate::host::copies_are_free(&home) && crate::host::has_hard_links(&home)
 }
 
-/// The layer the link `p` leads to, by name.
+/// The layer the link `p` leads to, by name; None if it is no link to one. An error if that can't
+/// be told, which must not be taken for "none" where layers are deleted.
+fn link_of(p: &Path) -> Result<Option<String>> {
+    match std::fs::read_link(p) {
+        Ok(to) => Ok(to
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|n| is_layer(n))
+            .map(String::from)),
+        // No link.
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("read {}", p.display())),
+    }
+}
+
 fn linked(p: &Path) -> Option<String> {
-    let to = std::fs::read_link(p).ok()?;
-    to.file_name()?
-        .to_str()
-        .filter(|n| is_layer(n))
-        .map(String::from)
+    link_of(p).ok().flatten()
+}
+
+/// What QEMU calls a layer. It can't be told by the file: QEMU describes one with its whole
+/// chain, and cuts that short at 4095 characters.
+fn node(layer: &str) -> &str {
+    layer.trim_end_matches(".qcow2")
+}
+
+/// The option of QEMU's `-drive` that names the disk `path`, if it is a layer.
+pub fn node_option(path: &Path) -> String {
+    match path.file_name().and_then(|n| n.to_str()) {
+        Some(n) if is_layer(n) => format!(",node-name={}", node(n)),
+        _ => String::new(),
+    }
 }
 
 /// The path QEMU opens the disk by.
@@ -103,6 +134,8 @@ pub fn adopt(inst: &Instance) {
         return;
     }
     let adopted = new_name().and_then(|name| {
+        // An agentpc without layers replaced the disk that this one was.
+        let _ = std::fs::remove_file(inst.dir.join(DISK_ID));
         std::fs::hard_link(&disk, inst.dir.join(&name))?;
         point_disk_at(inst, &name)
     });
@@ -170,27 +203,39 @@ pub fn lowest(inst: &Instance) -> Result<PathBuf> {
         .map_or_else(|| disk_path(inst), |l| inst.dir.join(l)))
 }
 
-/// Every layer a checkpoint needs.
+/// Every layer a checkpoint needs. Unlike a list of checkpoints for the user, an error if one can't
+/// be read.
 fn in_checkpoints(inst: &Instance) -> Result<HashSet<String>> {
+    use std::io::ErrorKind::{NotADirectory, NotFound};
     let mut needed = HashSet::new();
-    for label in crate::ops::checkpoints(inst) {
-        let disk = inst
-            .dir
-            .join("checkpoints")
-            .join(label)
-            .join(inst.os.disk_name());
-        needed.extend(linked(&disk));
+    let dir = inst.dir.join("checkpoints");
+    let entries = match std::fs::read_dir(&dir) {
+        Err(e) if e.kind() == NotFound => return Ok(needed),
+        entries => entries.with_context(|| format!("read {}", dir.display()))?,
+    };
+    for e in entries {
+        let e = e.with_context(|| format!("read {}", dir.display()))?;
+        // An unfinished one.
+        if e.file_name().as_encoded_bytes().starts_with(b".") {
+            continue;
+        }
+        let disk = e.path().join(inst.os.disk_name());
+        match std::fs::symlink_metadata(&disk) {
+            // No checkpoint: there is no disk to restore.
+            Err(e) if matches!(e.kind(), NotFound | NotADirectory) => continue,
+            found => found.with_context(|| format!("read {}", disk.display()))?,
+        };
+        needed.extend(link_of(&disk)?);
         needed.extend(below(&inst.dir, &disk)?.0);
     }
     Ok(needed)
 }
 
-/// The layers nothing leads to, which can go. An error (a file that can't be read) means that isn't
-/// known.
-/// Call it with the VM's lock held.
+/// The layers nothing leads to, which can go. An error (a file that can't be read) means that
+/// isn't known. Call it with the VM's lock held.
 pub fn unused(inst: &Instance) -> Result<Vec<PathBuf>> {
     let mut needed = in_checkpoints(inst)?;
-    needed.extend(linked(&inst.disk()));
+    needed.extend(link_of(&inst.disk())?);
     needed.extend(below(&inst.dir, &inst.disk())?.0);
     let mut unused = vec![];
     for e in std::fs::read_dir(&inst.dir)? {
@@ -237,67 +282,96 @@ pub fn tidy(inst: &Instance, many: usize) {
     }
 }
 
-/// How many of the layers `below` the disk (topmost first) to merge into it: those down to the
-/// first one a checkpoint needs, as what is under that is needed too; or all, once there are `many`.
-fn to_merge(below: &[(String, u64)], needed: &HashSet<String>, many: usize) -> usize {
-    if below.len() >= many {
-        return below.len();
-    }
-    let own = below
-        .iter()
-        .take_while(|(name, _)| !needed.contains(name))
-        .count();
-    let bytes: u64 = below[..own].iter().map(|(_, bytes)| bytes).sum();
-    if bytes >= WORTH_MERGING { own } else { 0 }
+/// A layer under the disk, as `to_merge` sees it.
+struct Below {
+    name: String,
+    bytes: u64,
+    /// It stays when it is merged into the disk: a checkpoint or another VM needs it too.
+    kept: bool,
 }
 
-/// Start QEMU's job that copies layers into the disk while the guest runs, if it is due and there
-/// is room. A process of its own ends it and deletes the layers. True if a job runs.
-fn merge_if_due(inst: &Instance, q: &mut Qmp, many: usize) -> Result<bool> {
-    let (layers, image) = below(&inst.dir, &inst.disk())?;
-    if layers.is_empty() {
-        return Ok(false);
+/// How many of the layers `below` the disk (topmost first) to merge into it, which holds `disk`
+/// bytes: down to the lowest that is worth it, among those nothing else needs; or, once there are
+/// `many`, among all, and then all but the lowest few in any case.
+fn to_merge(disk: u64, below: &[Below], many: usize) -> usize {
+    if below.len() >= many {
+        return worth_merging(disk, below).max(below.len().saturating_sub(LEAVE));
     }
+    let own = below.iter().take_while(|l| !l.kept).count();
+    let n = worth_merging(disk, &below[..own]);
+    let bytes: u64 = below[..n].iter().map(|l| l.bytes).sum();
+    if bytes >= WORTH_MERGING { n } else { 0 }
+}
+
+/// Down to which layer it is worth merging: the lowest with at least half as much above it. So a
+/// big one is copied seldom, however many checkpoints are made, and one left holds at least twice
+/// what can have replaced its data.
+fn worth_merging(disk: u64, below: &[Below]) -> usize {
+    let mut above = disk;
+    let mut n = 0;
+    for (i, layer) in below.iter().enumerate() {
+        if layer.bytes / 2 <= above {
+            n = i + 1;
+        }
+        above += layer.bytes;
+    }
+    n
+}
+
+/// How many layers `to_merge` says, how big they are, and what they are on.
+fn due(inst: &Instance, disk: &Path, many: usize) -> Result<Option<(usize, u64, String)>> {
+    let (layers, image) = below(&inst.dir, disk)?;
+    let needed = in_checkpoints(inst)?;
+    let mut sized = vec![];
+    for name in layers {
+        let meta = std::fs::metadata(inst.dir.join(&name))?;
+        sized.push(Below {
+            bytes: meta.blocks() * 512,
+            kept: needed.contains(&name) || meta.nlink() > 1,
+            name,
+        });
+    }
+    let n = to_merge(std::fs::metadata(disk)?.blocks() * 512, &sized, many);
+    let bytes = sized[..n].iter().map(|l| l.bytes).sum();
+    let on = sized.get(n).map(|l| l.name.clone()).or(image);
+    Ok(on.filter(|_| n > 0).map(|on| (n, bytes, on)))
+}
+
+/// Start QEMU's job that copies layers into the disk while the guest runs, if it is due, there is
+/// room, and no other VM of this home has one: each needs the room. A process of its own ends it
+/// and deletes the layers. True if a job runs.
+fn merge_if_due(inst: &Instance, q: &mut Qmp, many: usize) -> Result<bool> {
     if merge(q)? != Merge::None {
         return end_copied(inst, q);
     }
-    let Some(active) = active(inst, q)? else {
+    let Some(active) = settled(inst, q)? else {
         return Ok(false);
     };
-    if Some(&active.layer) != linked(&inst.disk()).as_ref() {
-        return Ok(false);
-    }
-    let sized: Vec<(String, u64)> = layers
-        .into_iter()
-        .map(|l| {
-            let bytes = std::fs::metadata(inst.dir.join(&l)).map_or(0, |m| m.blocks() * 512);
-            (l, bytes)
-        })
-        .collect();
-    let n = to_merge(&sized, &in_checkpoints(inst)?, many);
-    let bytes: u64 = sized[..n].iter().map(|(_, bytes)| bytes).sum();
-    let room = crate::instance::free_disk_bytes(&inst.dir).is_none_or(|f| f > bytes + (2 << 30));
-    if n == 0 || !room {
-        return Ok(false);
-    }
-    let Some(backing) = sized.get(n).map(|(l, _)| l.clone()).or(image) else {
+    let Some((n, bytes, backing)) = due(inst, &inst.dir.join(&active.layer), many)? else {
         return Ok(false);
     };
-    let Some(node) = node_of(q, &inst.dir.join(&backing))? else {
+    let lock = inst.dir.join("../../locks/_merge.lock");
+    let Some(turn) = crate::instance::try_lock(&lock) else {
+        return Ok(false);
+    };
+    if crate::instance::free_disk_bytes(&inst.dir).is_some_and(|f| f < bytes + (2 << 30)) {
+        return Ok(false);
+    }
+    let Some(base) = node_of(q, &inst.dir.join(&backing))? else {
         return Ok(false);
     };
     q.execute(
         "block-stream",
         Some(json!({
-            "job-id": JOB,
+            "job-id": format!("{JOB}{n}"),
             "device": active.device,
-            "base-node": node,
+            "base-node": base,
             "backing-file": backing,
             // See `end_copied`.
             "auto-finalize": false,
         })),
     )?;
-    if let Err(e) = sweep_once_merged(inst) {
+    if let Err(e) = sweep_once_merged(inst, turn) {
         log!(
             "{}: the next start or checkpoint will delete merged layers ({e:#})",
             inst.name
@@ -307,11 +381,15 @@ fn merge_if_due(inst: &Instance, q: &mut Qmp, many: usize) -> Result<bool> {
 }
 
 /// Have a process of its own delete what the merge that now runs leaves: the user is not to wait
-/// for it, and may be about to quit this one.
-fn sweep_once_merged(inst: &Instance) -> Result<()> {
+/// for it, and may be about to quit this one. It has the lock `turn` as its input, and so holds it.
+fn sweep_once_merged(inst: &Instance, turn: std::fs::File) -> Result<()> {
+    if cfg!(test) {
+        // This program would run all tests.
+        return Ok(());
+    }
     let mut child = Command::new(crate::host::current_exe()?)
         .args([SWEEP_COMMAND, &inst.name])
-        .stdin(Stdio::null())
+        .stdin(turn)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .process_group(0)
@@ -325,13 +403,13 @@ fn sweep_once_merged(inst: &Instance) -> Result<()> {
 pub fn sweep_merged(name: &str) -> Result<()> {
     let inst = Instance::load(name)?;
     let deadline = Instant::now() + Duration::from_secs(3600);
-    // Connecting anew each time, as QEMU serves one connection at a time. No answer means that the
-    // VM is down.
-    let running = || {
+    // Connecting anew each time, as QEMU serves one connection at a time.
+    let runs = || {
         let mut q = Qmp::connect(&inst)?;
         end_copied(&inst, &mut q)
     };
-    while running().unwrap_or(false) {
+    // One that can't be asked may be busy with a checkpoint, which waits for the merge too.
+    while runs().unwrap_or_else(|_| inst.running()) {
         if Instant::now() > deadline {
             return Ok(());
         }
@@ -345,17 +423,26 @@ pub fn sweep_merged(name: &str) -> Result<()> {
 #[derive(Debug, PartialEq, Eq)]
 enum Merge {
     None,
-    Runs,
-    /// Everything is copied, and QEMU waits to be told to let go of the layers.
-    Copied,
+    /// By so many percent.
+    Runs(u64),
+    /// Everything in so many layers is copied, and QEMU waits to be told to let go of them.
+    Copied(usize),
 }
 
 impl Merge {
     fn from_reply(jobs: &Value) -> Self {
-        match jobs.as_array().and_then(|j| j.first()) {
-            None => Merge::None,
-            Some(job) if job["status"] == "pending" => Merge::Copied,
-            Some(_) => Merge::Runs,
+        let Some(job) = jobs.as_array().and_then(|j| j.first()) else {
+            return Merge::None;
+        };
+        let layers = job["device"]
+            .as_str()
+            .and_then(|d| d.strip_prefix(JOB)?.parse().ok());
+        match layers {
+            Some(n) if job["status"] == "pending" => Merge::Copied(n),
+            _ => {
+                let of = |k: &str| job[k].as_u64().unwrap_or(0);
+                Merge::Runs(of("offset") * 100 / of("len").max(1))
+            }
         }
     }
 }
@@ -364,44 +451,69 @@ fn merge(q: &mut Qmp) -> Result<Merge> {
     Ok(Merge::from_reply(&q.execute("query-block-jobs", None)?))
 }
 
-/// End a merge that has copied everything: QEMU then records the disk's new backing file. The
-/// copies are written out first, as QEMU keeps the tables that find them in its memory until
-/// something asks for a flush. True if a merge still runs.
+/// End a merge that has copied everything: QEMU then records the disk's new backing file. True if
+/// a merge still runs.
 fn end_copied(inst: &Instance, q: &mut Qmp) -> Result<bool> {
-    if merge(q)? == Merge::Copied {
-        let active = active(inst, q)?.context("no disk to flush")?;
-        let said = q.hmp(&format!("qemu-io {} flush", active.device))?;
-        if !said.trim().is_empty() {
-            bail!("flush the disk: {said}");
+    if let Merge::Copied(layers) = merge(q)? {
+        if let Err(e) = write_out(inst, q, layers) {
+            // The layers stay, and so does what the disk needs of them.
+            let job = json!({ "device": format!("{JOB}{layers}") });
+            let _ = q.execute("block-job-cancel", Some(job));
+            return Err(e.context("merging the layers of the disk"));
         }
-        q.execute("job-finalize", Some(json!({ "id": JOB })))?;
+        let job = json!({ "id": format!("{JOB}{layers}") });
+        q.execute("job-finalize", Some(job))?;
     }
     Ok(merge(q)? != Merge::None)
 }
 
-/// Let a merge end, as QEMU can't freeze a disk or save memory during one. It isn't stopped but in
-/// need: what it has copied would take up space in the frozen layer, for nothing.
-fn finish_merging(inst: &Instance, q: &mut Qmp) -> Result<()> {
-    if wait_merged(inst, q, Duration::from_secs(120)).is_ok() {
-        return Ok(());
-    }
-    // It may end by itself just now.
-    let _ = q.execute("block-job-cancel", Some(json!({ "device": JOB })));
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while merge(q)? != Merge::None {
-        if Instant::now() > deadline {
-            bail!("QEMU did not stop merging the disk's layers");
-        }
-        std::thread::sleep(Duration::from_millis(20));
+/// Have everything that was copied from the topmost `layers` in the disk's file, durably. QEMU keeps
+/// the tables that find it in its memory until something asks for a flush, and doesn't tell if that
+/// fails: so look.
+fn write_out(inst: &Instance, q: &mut Qmp, layers: usize) -> Result<()> {
+    let active = active(q)?.context("no disk to flush")?;
+    let path = inst.dir.join(&active.layer);
+    // Open all along: whatever can't be written from now on is an error of the last sync.
+    let file = std::fs::File::open(&path)?;
+    // Most of it goes here, where QEMU doesn't have to wait.
+    file.sync_all()?;
+    q.hmp(&format!("qemu-io {} flush", active.device))?;
+    file.sync_all()?;
+    if !holds_all_of(&path, layers)? {
+        bail!("{} could not be written", path.display());
     }
     Ok(())
 }
 
-fn wait_merged(inst: &Instance, q: &mut Qmp, limit: Duration) -> Result<()> {
-    let deadline = Instant::now() + limit;
+/// Whether nothing of the `disk` is read from the topmost `layers` under it.
+fn holds_all_of(disk: &Path, layers: usize) -> Result<bool> {
+    let out = Command::new("qemu-img")
+        .args(["map", "-U", "--output=json", "-f", "qcow2"])
+        .arg(disk)
+        .output()
+        .context("run qemu-img")?;
+    if !out.status.success() {
+        bail!("qemu-img map: {}", String::from_utf8_lossy(&out.stderr));
+    }
+    let map: Vec<Value> = serde_json::from_slice(&out.stdout).context("qemu-img map")?;
+    let from = |e: &Value| e["depth"].as_u64().unwrap_or(1);
+    Ok(!map.iter().any(|e| (1..=layers as u64).contains(&from(e))))
+}
+
+/// Wait for a merge, as QEMU can't freeze a disk or save memory during one. It is never stopped: the
+/// next one would copy it all again, and again too slowly.
+fn wait_merged(inst: &Instance, q: &mut Qmp, deadline: Instant) -> Result<()> {
     while end_copied(inst, q)? {
         if Instant::now() > deadline {
-            bail!("QEMU did not finish merging the disk's layers");
+            let done = match merge(q)? {
+                Merge::Runs(percent) => percent,
+                _ => 100,
+            };
+            bail!(
+                "the files of {}'s disk are being merged ({done}% done), and it can't have a \
+                 checkpoint before that ends. The VM runs on; try again in a few minutes",
+                inst.name
+            );
         }
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -414,45 +526,43 @@ struct Active {
     layer: String,
 }
 
-/// None for a VM whose QEMU has the disk open by another name, as an agentpc without layers starts
-/// it.
-fn active(inst: &Instance, q: &mut Qmp) -> Result<Option<Active>> {
+/// None for a VM whose QEMU has the disk open under another name, as an agentpc without layers
+/// starts it.
+fn active(q: &mut Qmp) -> Result<Option<Active>> {
     let drives = q.execute("query-block", None)?;
     Ok(drives.as_array().into_iter().flatten().find_map(|d| {
-        let path = file_of(d["inserted"]["file"].as_str()?)?;
-        let layer = path.file_name()?.to_str().filter(|n| is_layer(n))?;
-        (path.parent()? == inst.dir).then(|| {
-            Some(Active {
-                device: d["device"].as_str().filter(|d| !d.is_empty())?.into(),
-                layer: layer.into(),
-            })
-        })?
+        let layer = format!("{}.qcow2", d["inserted"]["node-name"].as_str()?);
+        is_layer(&layer).then_some(Active {
+            device: d["device"].as_str().filter(|d| !d.is_empty())?.into(),
+            layer,
+        })
     }))
 }
 
-/// The file of a node's `file`, which QEMU says as JSON where the path alone wouldn't open it
-/// the same way.
-fn file_of(said: &str) -> Option<PathBuf> {
-    match said.strip_prefix("json:") {
-        None => Some(said.into()),
-        Some(options) => {
-            let options: Value = serde_json::from_str(options).ok()?;
-            let file = &options["file"];
-            Some(file["filename"].as_str()?.into())
-        }
+/// `active`, and `disk.qcow2` leads there again if a checkpoint was cut off at its switch. Only with
+/// the VM's lock held: a restore moves that link too.
+fn settled(inst: &Instance, q: &mut Qmp) -> Result<Option<Active>> {
+    let found = active(q)?;
+    if let Some(active) = &found
+        && link_of(&inst.disk())?.is_some_and(|l| l != active.layer)
+    {
+        point_disk_at(inst, &active.layer)?;
     }
+    Ok(found)
 }
 
-/// The name of the qcow2 node that is the file `path`.
+/// The name of the qcow2 node that is the file `path`: one QEMU found under the disk when it started,
+/// which it names itself, or a layer since.
 fn node_of(q: &mut Qmp, path: &Path) -> Result<Option<String>> {
+    let layer = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
     let path = std::fs::canonicalize(path)?;
     let nodes = q.execute("query-named-block-nodes", Some(json!({ "flat": true })))?;
     Ok(nodes.as_array().into_iter().flatten().find_map(|n| {
+        let name = n["node-name"].as_str()?;
         let same = n["drv"] == "qcow2"
-            && file_of(n["file"].as_str()?)
-                .and_then(|f| std::fs::canonicalize(f).ok())
-                .is_some_and(|f| f == path);
-        same.then(|| n["node-name"].as_str().map(String::from))?
+            && (is_layer(layer) && name == node(layer)
+                || std::fs::canonicalize(n["file"].as_str()?).is_ok_and(|f| f == path));
+        same.then(|| name.into())
     }))
 }
 
@@ -474,25 +584,34 @@ pub struct Freeze {
     device: Option<String>,
 }
 
-/// Prepare to freeze the disk, for a VM that is down (`q` is None; then this is all there is to do) or
-/// running. None if the disk can only be copied.
+/// Prepare to freeze the disk. For a VM that is down (`q` is None) this is all there is to do; one
+/// that runs has to `switch`. None if the disk can only be copied.
 pub fn freeze(inst: &Instance, q: Option<&mut Qmp>) -> Result<Option<Freeze>> {
     let (layer, device) = match q {
         Some(q) => {
-            finish_merging(inst, q)?;
-            let Some(found) = active(inst, q)? else {
+            let deadline = Instant::now() + WAIT;
+            wait_merged(inst, q, deadline)?;
+            let Some(found) = settled(inst, q)? else {
                 return Ok(None);
             };
-            if below(&inst.dir, &inst.disk())?.0.len() >= MOST && merge_if_due(inst, q, MERGE_AT)? {
-                log!("{}: merging the layers of its disk first", inst.name);
-                wait_merged(inst, q, Duration::from_secs(1800))?;
+            if below(&inst.dir, &inst.disk())?.0.len() >= MOST {
+                log!("{}: merging the files of its disk first", inst.name);
+                if !merge_if_due(inst, q, MERGE_AT)? {
+                    bail!(
+                        "{}'s disk is made of {MOST} files, which have to be merged before another \
+                         checkpoint, but there is no room for that now, or another VM's are being \
+                         merged. Free disk space (deleting checkpoints helps) or try again later",
+                        inst.name
+                    );
+                }
+                wait_merged(inst, q, deadline)?;
             }
             (found.layer, Some(found.device))
         }
         None => {
             adopt(inst);
             if below(&inst.dir, &inst.disk())?.0.len() >= MOST {
-                log!("{}: merging the layers of its disk first", inst.name);
+                log!("{}: merging the files of its disk first", inst.name);
                 merge_stopped(inst)?;
             }
             match linked(&inst.disk()) {
@@ -503,7 +622,9 @@ pub fn freeze(inst: &Instance, q: Option<&mut Qmp>) -> Result<Option<Freeze>> {
     };
     keep_disk_id(inst)?;
     let next = overlay_on(inst, &layer)?;
-    point_disk_at(inst, &next)?;
+    if device.is_none() {
+        point_disk_at(inst, &next)?;
+    }
     Ok(Some(Freeze {
         layer,
         next,
@@ -511,10 +632,13 @@ pub fn freeze(inst: &Instance, q: Option<&mut Qmp>) -> Result<Option<Freeze>> {
     }))
 }
 
-/// Copy the layers of a VM that is down into one new file. (`qemu-img convert -B` would not: it
+/// Merge layers of a VM that is down into one new file. (`qemu-img convert -B` would not: it
 /// takes the disk's own file for all there is.)
 fn merge_stopped(inst: &Instance) -> Result<()> {
-    let (Some(top), Some(image)) = (linked(&inst.disk()), below(&inst.dir, &inst.disk())?.1) else {
+    let Some(top) = linked(&inst.disk()) else {
+        return Ok(());
+    };
+    let Some((_, _, on)) = due(inst, &inst.disk(), MERGE_AT)? else {
         return Ok(());
     };
     // Into an empty overlay, so that the disk is as it was if this is interrupted.
@@ -527,7 +651,7 @@ fn merge_stopped(inst: &Instance) -> Result<()> {
             "-f",
             "qcow2",
             "-b",
-            &image,
+            &on,
             "-F",
             "qcow2",
             &path.to_string_lossy(),
@@ -544,16 +668,28 @@ impl Freeze {
         let Some(device) = &self.device else {
             return Ok(());
         };
-        q.execute(
+        // First, and at the last moment: an agentpc without layers takes a running VM's disk for
+        // what `disk.qcow2` leads to.
+        point_disk_at(inst, &self.next)?;
+        let switched = q.execute(
             "blockdev-snapshot-sync",
             Some(json!({
                 "device": device,
                 "snapshot-file": inst.dir.join(&self.next).to_string_lossy(),
+                "snapshot-node-name": node(&self.next),
                 "format": "qcow2",
                 "mode": "existing",
             })),
-        )?;
-        Ok(())
+        );
+        match switched {
+            Ok(_) => Ok(()),
+            // `settled` puts `disk.qcow2` back if QEMU didn't switch after all. If even that isn't
+            // known, it is right as it is for a start.
+            Err(e) => match settled(inst, q) {
+                Ok(Some(a)) if a.layer == self.next => Ok(()),
+                _ => Err(e),
+            },
+        }
     }
 
     /// The frozen file.
@@ -863,7 +999,7 @@ mod tests {
         assert_eq!(below(&a.dir, &a.disk()).unwrap().0.len(), MOST);
         write(&a, 9, 99);
         checkpoint(&a, "again");
-        assert_eq!(layers(&a), 2, "the merged one and the disk");
+        assert!(layers(&a) <= LEAVE + 2, "{} layers", layers(&a));
         holds(&a, &[38, 39, 40, 41, 1, 1, 1, 1, 1, 99]);
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -885,44 +1021,366 @@ mod tests {
         checkpoint(&a, "two");
         assert_eq!(vm_generation(&a.dir, 1), second);
         restore(&a, "one");
-        assert_ne!(vm_generation(&a.dir, 1), second);
-        assert_ne!(vm_generation(&a.dir, 1), first);
+        let third = vm_generation(&a.dir, 1);
+        assert!(third != second && third != first);
+        // An agentpc without layers restores or resets by replacing the disk, before and after the
+        // VM starts under this one.
+        let copy = a.dir.join(".disk.restore");
+        std::fs::copy(a.disk(), &copy).unwrap();
+        std::fs::rename(copy, a.disk()).unwrap();
+        let fourth = vm_generation(&a.dir, 1);
+        assert_ne!(fourth, third);
+        adopt(&a);
+        assert_eq!(vm_generation(&a.dir, 1), fourth);
         std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
-    fn layers_are_merged_when_they_hold_much_or_are_many() {
-        let sized = |bytes: &[u64]| -> Vec<(String, u64)> {
-            let named = bytes.iter().enumerate();
-            named.map(|(i, b)| (i.to_string(), *b)).collect()
-        };
-        let needed =
-            |names: &[&str]| -> HashSet<String> { names.iter().map(|n| n.to_string()).collect() };
-        let to_merge = |b: &[_], n: &HashSet<_>| to_merge(b, n, MERGE_AT);
+    fn layers_are_merged_when_that_is_worth_it_or_they_are_many() {
         let big = WORTH_MERGING;
-        assert_eq!(to_merge(&sized(&[]), &needed(&[])), 0);
-        assert_eq!(to_merge(&sized(&[big]), &needed(&["0"])), 0);
-        assert_eq!(to_merge(&sized(&[1, 1]), &needed(&[])), 0);
-        assert_eq!(to_merge(&sized(&[1, big]), &needed(&[])), 2);
-        assert_eq!(to_merge(&sized(&[big, big, big]), &needed(&["1", "2"])), 1);
-        let many = sized(&[1; MERGE_AT]);
-        assert_eq!(to_merge(&many, &needed(&["0"])), MERGE_AT);
-        assert_eq!(to_merge(&many[1..], &needed(&["0", "1"])), 0);
+        let merged = |disk: u64, bytes: &[u64], kept: &[usize], many: usize| {
+            let layer = |(i, b): (usize, &u64)| Below {
+                name: i.to_string(),
+                bytes: *b,
+                kept: kept.contains(&i),
+            };
+            let below: Vec<Below> = bytes.iter().enumerate().map(layer).collect();
+            to_merge(disk, &below, many)
+        };
+        assert_eq!(merged(0, &[], &[], 8), 0);
+        assert_eq!(merged(big, &[big], &[], 8), 1);
+        // Needed by a checkpoint or another VM, too little, or much with little above it.
+        assert_eq!(merged(big, &[big], &[0], 8), 0);
+        assert_eq!(merged(big, &[1, 1], &[], 8), 0);
+        assert_eq!(merged(1, &[big], &[], 8), 0);
+        assert_eq!(merged(big, &[big, big, big], &[1], 8), 1);
+        // Many: whoever needs them, but no big one again and again.
+        assert_eq!(merged(1, &[1; 8], &[0, 5], 8), 8);
+        assert_eq!(merged(1, &[1, 1, 1, 1, 1, 1, 1, big], &[7], 8), 7);
+        assert_eq!(
+            merged(1, &[4, 16, 64, 256, 1024, 4096, 16384, 65536], &[7], 8),
+            4
+        );
+        assert_eq!(merged(1, &[1; 7], &[0], 8), 0);
+    }
+
+    /// However much is written between checkpoints, and whether they stay or go: the layers stay
+    /// few, and what is copied for that, and what is kept that nothing needs, in proportion.
+    #[test]
+    fn merging_ends_with_few_layers_whatever_is_written() {
+        let sizes = [1, 5, 300, 4096, 20_000].map(|mb: u64| mb << 20);
+        let mut random = 7u64;
+        for case in 0..200 {
+            let (mut below, mut disk) = (Vec::<Below>::new(), 0);
+            let (mut written, mut copied) = (0, 0);
+            for i in 0..400 {
+                random = random
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let small = sizes[(random >> 40) as usize % (1 + case % sizes.len())];
+                let bytes = if i == 0 { 20_000 << 20 } else { small };
+                disk += bytes;
+                written += bytes;
+                below.insert(
+                    0,
+                    Below {
+                        name: i.to_string(),
+                        bytes: disk,
+                        kept: random >> 60 < 12,
+                    },
+                );
+                disk = 0;
+                assert!(below.len() <= MERGE_AT);
+                let n = to_merge(disk, &below, MERGE_AT);
+                disk = below.drain(..n).map(|l| l.bytes).sum();
+                copied += disk;
+                assert!(below.len() < MERGE_AT);
+            }
+            assert!(copied <= 6 * written, "{case}: {copied} for {written}");
+        }
+    }
+
+    /// A real QEMU with the disk of `inst` and nothing else, started as `qemu::launch` does.
+    struct Running {
+        qemu: std::process::Child,
+        q: Qmp,
+    }
+
+    impl Running {
+        fn start(inst: &Instance) -> Option<Self> {
+            let qemu = crate::qemu::which("qemu-system-x86_64")?;
+            adopt(inst);
+            let disk = disk_path(inst);
+            let socket = inst.dir.join("qmp");
+            let _ = std::fs::remove_file(&socket);
+            let option = node_option(&disk);
+            assert!(!option.is_empty());
+            let qemu = Command::new(qemu)
+                .args([
+                    "-machine",
+                    "none",
+                    "-nodefaults",
+                    "-display",
+                    "none",
+                    "-qmp",
+                ])
+                .arg(format!("unix:{},server=on,wait=off", socket.display()))
+                .arg("-drive")
+                .arg(format!(
+                    "file={},if=none,id=d,format=qcow2{option}",
+                    disk.display()
+                ))
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap();
+            // Also of every later call.
+            let deadline = Instant::now() + Duration::from_secs(240);
+            let q = loop {
+                match Qmp::connect_path_until(&socket, deadline) {
+                    Ok(q) => break q,
+                    Err(e) if Instant::now() > deadline => panic!("{e:#}"),
+                    Err(_) => std::thread::sleep(Duration::from_millis(20)),
+                }
+            };
+            Some(Self { qemu, q })
+        }
+
+        fn write(&mut self, block: u32, byte: u8) {
+            let command = format!("qemu-io d \"write -q -P {byte} {}k 64k\"", block * 64);
+            assert_eq!(self.q.hmp(&command).unwrap(), "");
+        }
+
+        /// As `ops::checkpoint` makes one.
+        fn checkpoint(&mut self, inst: &Instance, label: &str) -> Result<()> {
+            let frozen = freeze(inst, Some(&mut self.q))?.context("no layers")?;
+            frozen.switch(inst, &mut self.q)?;
+            let dir = inst.dir.join("checkpoints").join(label);
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir)?;
+            frozen.save_in(inst, &dir)
+        }
+
+        fn merged(&mut self, inst: &Instance) {
+            wait_merged(inst, &mut self.q, Instant::now() + Duration::from_secs(60)).unwrap();
+        }
+    }
+
+    impl Drop for Running {
+        fn drop(&mut self) {
+            let _ = self.qemu.kill();
+            let _ = self.qemu.wait();
+        }
+    }
+
+    #[test]
+    fn a_running_vm_keeps_few_layers_and_all_its_data() {
+        let Some((root, a, _)) = fixture("layers-run") else {
+            return;
+        };
+        let Some(mut vm) = Running::start(&a) else {
+            return;
+        };
+        let mut most = 0;
+        for i in 0..30u8 {
+            vm.write(u32::from(i % 20), 50 + i);
+            vm.checkpoint(&a, &format!("c{i}")).unwrap();
+            // The turn of the last merge ends with its helper.
+            let lock = root.join("locks/_merge.lock");
+            assert!(!lock.exists() || crate::instance::freed(&lock));
+            merge_if_due(&a, &mut vm.q, MERGE_AT).unwrap();
+            vm.merged(&a);
+            sweep(&a);
+            most = most.max(below(&a.dir, &a.disk()).unwrap().0.len());
+        }
+        assert!(most < MERGE_AT, "{most}");
+        // Killed: what is on disk counts.
+        drop(vm);
+        let now: Vec<u8> = (0..20)
+            .map(|b| if b < 10 { 70 + b } else { 50 + b })
+            .collect();
+        holds(&a, &now);
+        restore(&a, "c12");
+        let then: Vec<u8> = (0..13).map(|b| 50 + b).chain([1, 1, 1]).collect();
+        holds(&a, &then);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// QEMU cuts what it says of a file short once 20 or so are under it.
+    #[test]
+    fn a_long_chain_is_still_known_and_merged() {
+        let Some((root, a, _)) = fixture("layers-long") else {
+            return;
+        };
+        let Some(mut vm) = Running::start(&a) else {
+            return;
+        };
+        for i in 0..MOST as u8 {
+            vm.write(u32::from(i % 4), 10 + i);
+            vm.checkpoint(&a, "again").unwrap();
+        }
+        assert_eq!(below(&a.dir, &a.disk()).unwrap().0.len(), MOST);
+        assert!(active(&mut vm.q).unwrap().is_some());
+        // Another VM's merge: no checkpoint, and nothing lost.
+        let lock = root.join("locks/_merge.lock");
+        let turn = crate::instance::try_lock(&lock).unwrap();
+        let e = vm.checkpoint(&a, "again").unwrap_err().to_string();
+        assert!(e.contains("another VM's are being merged"), "{e}");
+        drop(turn);
+        assert!(crate::instance::freed(&lock));
+        vm.checkpoint(&a, "again").unwrap();
+        sweep(&a);
+        assert!(layers(&a) <= LEAVE + 2);
+        drop(vm);
+        holds(&a, &[38, 39, 40, 41]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_checkpoint_ends_the_merge_it_finds() {
+        let Some((root, a, _)) = fixture("layers-slow") else {
+            return;
+        };
+        let Some(mut vm) = Running::start(&a) else {
+            return;
+        };
+        for i in 0..MERGE_AT as u8 {
+            vm.write(u32::from(i), 10 + i);
+            vm.checkpoint(&a, "again").unwrap();
+        }
+        assert!(merge_if_due(&a, &mut vm.q, MERGE_AT).unwrap());
+        let soon = Instant::now() + Duration::from_secs(60);
+        while merge(&mut vm.q).unwrap() != Merge::Copied(MERGE_AT) {
+            assert!(Instant::now() < soon);
+        }
+        vm.write(9, 9);
+        vm.checkpoint(&a, "last").unwrap();
+        assert_eq!(merge(&mut vm.q).unwrap(), Merge::None);
+        assert_eq!(below(&a.dir, &a.disk()).unwrap().0.len(), 1);
+        drop(vm);
+        holds(&a, &[10, 11, 12, 13, 14, 15, 16, 17, 1, 9]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_merge_that_is_not_written_out_is_seen() {
+        let Some((root, a, _)) = fixture("layers-flush") else {
+            return;
+        };
+        let Some(mut vm) = Running::start(&a) else {
+            return;
+        };
+        for i in 0..MERGE_AT as u8 {
+            vm.write(u32::from(i), 10 + i);
+            vm.checkpoint(&a, "again").unwrap();
+        }
+        assert!(merge_if_due(&a, &mut vm.q, MERGE_AT).unwrap());
+        let soon = Instant::now() + Duration::from_secs(60);
+        while merge(&mut vm.q).unwrap() != Merge::Copied(MERGE_AT) {
+            assert!(Instant::now() < soon);
+        }
+        // As after a flush that failed: QEMU has the tables in its memory only.
+        let disk = disk_path(&a);
+        assert!(!holds_all_of(&disk, MERGE_AT).unwrap());
+        write_out(&a, &mut vm.q, MERGE_AT).unwrap();
+        assert!(holds_all_of(&disk, MERGE_AT).unwrap());
+        drop(vm);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// An agentpc without layers copies `disk.qcow2` of a running VM for a checkpoint.
+    #[test]
+    fn the_link_leads_to_what_a_running_vm_writes() {
+        let Some((root, a, _)) = fixture("layers-link") else {
+            return;
+        };
+        let Some(mut vm) = Running::start(&a) else {
+            return;
+        };
+        let written = linked(&a.disk());
+        // Until the switch, which follows the save of the memory.
+        let frozen = freeze(&a, Some(&mut vm.q)).unwrap().unwrap();
+        assert_eq!(linked(&a.disk()), written);
+        // QEMU refuses it: the overlay is gone.
+        std::fs::remove_file(a.dir.join(&frozen.next)).unwrap();
+        assert!(frozen.switch(&a, &mut vm.q).is_err());
+        assert_eq!(linked(&a.disk()), written);
+        // Cut off right before it: the next one finds out.
+        let next = overlay_on(&a, written.as_ref().unwrap()).unwrap();
+        point_disk_at(&a, &next).unwrap();
+        vm.write(0, 5);
+        // Not the end of a merge, which another process sees to while a restore may move the link.
+        write_out(&a, &mut vm.q, 0).unwrap();
+        assert_eq!(linked(&a.disk()), Some(next));
+        vm.checkpoint(&a, "one").unwrap();
+        assert_ne!(linked(&a.disk()), written);
+        assert_eq!(linked(&a.dir.join("checkpoints/one/disk.qcow2")), written);
+        vm.write(0, 6);
+        drop(vm);
+        restore(&a, "one");
+        holds(&a, &[5]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn nothing_is_deleted_unless_every_checkpoint_can_be_read() {
+        let Some((root, a, _)) = fixture("layers-unread") else {
+            return;
+        };
+        checkpoint(&a, "one");
+        write(&a, 0, 3);
+        checkpoint(&a, "two");
+        restore(&a, "one");
+        let dir = a.dir.join("checkpoints");
+        let away = a.dir.join("away");
+        assert_eq!(layers(&a), 3);
+        // Neither a directory that is no directory, nor a disk that can't be looked at.
+        std::fs::rename(&dir, &away).unwrap();
+        std::fs::write(&dir, "").unwrap();
+        assert!(unused(&a).is_err());
+        std::fs::remove_file(&dir).unwrap();
+        std::fs::rename(&away, &dir).unwrap();
+        std::fs::rename(dir.join("two"), &away).unwrap();
+        std::os::unix::fs::symlink("two", dir.join("two")).unwrap();
+        assert!(unused(&a).is_err());
+        std::fs::remove_file(dir.join("two")).unwrap();
+        // Half of a checkpoint that was being deleted needs nothing, and an unfinished one neither.
+        std::fs::create_dir(dir.join("two")).unwrap();
+        std::fs::create_dir(dir.join(".partial-three")).unwrap();
+        assert_eq!(unused(&a).unwrap().len(), 1);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn layers_another_vm_shares_are_not_copied_unless_they_are_many() {
+        let Some((root, a, b)) = fixture("layers-shared") else {
+            return;
+        };
+        let much = |i: u32| {
+            let args = format!("write -P {} 0 40M", 5 + i);
+            tool("qemu-io", &["-c", &args, a.disk().to_str().unwrap()]);
+        };
+        much(0);
+        checkpoint(&a, "one");
+        much(1);
+        checkpoint(&a, "two");
+        much(2);
+        let two = a.dir.join("checkpoints/two/disk.qcow2");
+        share(&a.dir, &two, &b).unwrap();
+        delete(&a, "one");
+        delete(&a, "two");
+        assert_eq!(due(&a, &disk_path(&a), MERGE_AT).unwrap(), None);
+        std::fs::remove_dir_all(&b.dir).unwrap();
+        let (n, _, on) = due(&a, &disk_path(&a), MERGE_AT).unwrap().unwrap();
+        assert_eq!((n, on.as_str()), (2, "../../images/ubuntu-24.04.qcow2"));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn a_merge_is_over_only_when_no_job_is_left() {
         let told = |jobs: Value| Merge::from_reply(&jobs);
+        let job = |status: &str| json!([{ "device": "agentpc-merge-3", "status": status, "offset": 5, "len": 20 }]);
         assert_eq!(told(json!([])), Merge::None);
-        assert_eq!(told(json!([{ "status": "running" }])), Merge::Runs);
-        assert_eq!(told(json!([{ "status": "pending" }])), Merge::Copied);
-    }
-
-    #[test]
-    fn the_file_of_a_node_is_told_from_both_forms() {
-        assert_eq!(file_of("/h/a.qcow2").unwrap(), Path::new("/h/a.qcow2"));
-        let nested = r#"json:{"backing": {"driver": "qcow2", "file": {"driver": "file", "filename": "/h/a"}}, "driver": "qcow2", "file": {"driver": "file", "filename": "/h/b"}}"#;
-        assert_eq!(file_of(nested).unwrap(), Path::new("/h/b"));
-        assert_eq!(file_of("json:{}"), None);
+        assert_eq!(told(job("running")), Merge::Runs(25));
+        assert_eq!(told(job("pending")), Merge::Copied(3));
     }
 }

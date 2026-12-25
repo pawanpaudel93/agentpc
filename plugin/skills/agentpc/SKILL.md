@@ -27,6 +27,8 @@ said about `x86apps`, FEX and Prism, and Ubuntu and Arch images are built on fir
 i386 programs on Ubuntu first need `sudo dpkg --add-architecture i386 && sudo apt update`, then their
 libraries (`libc6:i386`). A checkpoint pauses a running VM while its memory is saved, on ext4 too: its
 disk is not copied. Space a deleted checkpoint held there can be freed a while later, as the VM runs.
+Rarely (a slow disk, much data) `checkpoint_vm` is refused after 2 minutes because the VM's disk files are
+being merged: the VM runs on, so try again in a few minutes.
 
 | Tool | Use |
 | --- | --- |

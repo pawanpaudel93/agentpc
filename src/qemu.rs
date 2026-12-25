@@ -636,8 +636,9 @@ fn launch(
             );
             args.push("-drive".into());
             args.push(format!(
-                "file={},id=data,format=qcow2,if=none,discard=unmap,cache=writeback{}",
+                "file={},id=data,format=qcow2,if=none,discard=unmap,cache=writeback{}{}",
                 disk.display(),
+                crate::layers::node_option(&disk),
                 disk_aio(&disk)
             ));
             args.extend(
@@ -658,8 +659,9 @@ fn launch(
             args.extend(["-device", DISPLAY_DEVICE].map(String::from));
             args.push("-drive".into());
             args.push(format!(
-                "file={},if=virtio,format=qcow2,discard=unmap,cache=writeback{}",
+                "file={},if=virtio,format=qcow2,discard=unmap,cache=writeback{}{}",
                 disk.display(),
+                crate::layers::node_option(&disk),
                 disk_aio(&disk)
             ));
         }
