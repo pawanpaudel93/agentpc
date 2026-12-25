@@ -62,6 +62,8 @@ pub struct Links(Arc<Mutex<HashMap<PathBuf, Vm>>>);
 struct Vm {
     run: String,
     masters: Vec<Arc<Master>>,
+    /// Told whenever a command gives its place up.
+    freed: Arc<Notify>,
     /// Its logins can't be shared (it said so): not asked again.
     never: bool,
 }
@@ -95,6 +97,8 @@ struct Master {
     in_use: Mutex<Use>,
     /// Wakes the task that owns the connection when `in_use` calls for its end.
     look: Notify,
+    /// Its VM's.
+    freed: Arc<Notify>,
 }
 
 struct Use {
@@ -114,6 +118,21 @@ impl Master {
     fn closed(&self) -> bool {
         matches!(*self.state.borrow(), State::Closed)
     }
+
+    fn opening(&self) -> bool {
+        matches!(*self.state.borrow(), State::Opening)
+    }
+
+    /// A place on it, if it has one left.
+    fn place(self: &Arc<Self>, since: Option<Instant>) -> Option<Lease> {
+        let mut u = self.in_use.lock().unwrap();
+        if u.retired || u.sessions >= SESSIONS {
+            return None;
+        }
+        u.sessions += 1;
+        let master = self.clone();
+        Some(Lease { master, since })
+    }
 }
 
 /// A place on a connection. Given up when dropped.
@@ -129,12 +148,13 @@ impl Drop for Lease {
         u.idle_since = Instant::now();
         drop(u);
         self.master.look.notify_one();
+        self.master.freed.notify_waiters();
     }
 }
 
 impl Lease {
     /// The login, once the connection is up. None if it isn't going to be.
-    pub async fn login(&self) -> Option<Arc<Login>> {
+    async fn login(&self) -> Option<Arc<Login>> {
         let mut rx = self.master.state.subscribe();
         let state = rx.wait_for(|s| !matches!(s, State::Opening)).await.ok()?;
         match &*state {
@@ -197,6 +217,7 @@ impl Links {
         let vm = vms.entry(route.dir.to_path_buf()).or_insert_with(|| Vm {
             run: route.run.clone(),
             masters: Vec::new(),
+            freed: Arc::default(),
             never: false,
         });
         if vm.run != route.run {
@@ -208,25 +229,44 @@ impl Links {
             return None;
         }
         vm.masters.retain(|m| !m.closed());
-        let place = |m: &Arc<Master>| {
-            let mut u = m.in_use.lock().unwrap();
-            if u.retired || u.sessions >= SESSIONS {
-                return None;
-            }
-            u.sessions += 1;
-            let master = m.clone();
-            Some(Lease { master, since })
-        };
         // One that is up before one that is still connecting.
-        let up = |m: &&Arc<Master>| !matches!(*m.state.borrow(), State::Opening);
-        let (up, opening): (Vec<_>, Vec<_>) = vm.masters.iter().partition(up);
-        let found = up.into_iter().chain(opening).find_map(place);
+        let (opening, up): (Vec<_>, Vec<_>) = vm.masters.iter().partition(|m| m.opening());
+        let found = up.into_iter().chain(opening).find_map(|m| m.place(since));
         if found.is_some() {
             return found;
         }
-        let master = self.open(route)?;
+        let master = self.open(route, &vm.freed)?;
         vm.masters.push(master.clone());
-        place(&master)
+        master.place(since)
+    }
+
+    /// `lease`, once its connection is up: the new one, or one that had no place left until now,
+    /// whichever comes first. A login takes many times what most commands do.
+    async fn connected(
+        &self,
+        route: &Route<'_>,
+        since: Option<Instant>,
+    ) -> Option<(Lease, Arc<Login>)> {
+        let mut lease = self.lease(route, since)?;
+        let freed = lease.master.freed.clone();
+        while lease.master.opening() {
+            let mut freed = std::pin::pin!(freed.notified());
+            freed.as_mut().enable();
+            let up = self.0.lock().unwrap().get(route.dir).and_then(|vm| {
+                let mut up = vm.masters.iter().filter(|m| !m.opening());
+                up.find_map(|m| m.place(since))
+            });
+            if let Some(up) = up {
+                lease = up;
+                break;
+            }
+            tokio::select! {
+                _ = lease.login() => break,
+                () = freed => {}
+            }
+        }
+        let login = lease.login().await?;
+        Some((lease, login))
     }
 
     /// Remember that the VM at `dir` said its logins can't be shared.
@@ -250,7 +290,7 @@ impl Links {
 
 impl Links {
     /// Start a master connection. None if `ssh` can't be started, or can't take its socket's path.
-    fn open(&self, route: &Route) -> Option<Arc<Master>> {
+    fn open(&self, route: &Route, freed: &Arc<Notify>) -> Option<Arc<Master>> {
         static SEQ: AtomicU64 = AtomicU64::new(0);
         let socket = crate::instance::runtime_dir().join(format!(
             "{}-{}.shared",
@@ -292,6 +332,7 @@ impl Links {
                 took: Duration::ZERO,
             }),
             look: Notify::new(),
+            freed: freed.clone(),
         });
         let at = (route.dir.to_path_buf(), route.run.clone());
         tokio::spawn(self.clone().attend(master.clone(), child, at));
@@ -440,19 +481,18 @@ impl Links {
         let mut tries = 0;
         while tries < 2 {
             let Some(route) = route() else { return Err(id) };
-            let Some(lease) = self.lease(&route, Some(since)) else {
-                return Err(id);
-            };
             // Until the command is sent, its end needs nothing done in the VM.
-            let login = tokio::select! {
+            let place = tokio::select! {
                 biased;
                 source = job.signal.wait() => return Ok((id, Facts::nothing_sent(Some(source)))),
-                login = lease.login() => login,
+                place = self.connected(&route, Some(since)) => place,
                 () = tokio::time::sleep_until(deadline) => {
                     return Ok((id, Facts::nothing_sent(None)));
                 }
             };
-            let Some(login) = login else { return Err(id) };
+            let Some((lease, login)) = place else {
+                return Err(id);
+            };
             if lease.must_check() && !login.settled {
                 // It took this command in while it was connecting, and may have begun too early
                 // for it. It takes no more, so the next one is newer.
@@ -493,8 +533,8 @@ impl Links {
         limit: Duration,
     ) -> Option<Facts> {
         let began = Instant::now();
-        let lease = self.lease(route, None)?;
-        tokio::time::timeout(limit, lease.login()).await.ok()??;
+        let connected = tokio::time::timeout(limit, self.connected(route, None));
+        let (lease, _) = connected.await.ok()??;
         // The marker, as before a user's command, shows whether the connection is alive.
         let marker = String::from_utf8(start_marker(0)).expect("ASCII");
         let facts = supervise_run(
@@ -848,6 +888,17 @@ mod tests {
             secs: u64,
             signal: &CancelSignal,
         ) -> Result<(u64, Facts), u64> {
+            self.run_routed(|| self.route(), command, secs, signal)
+                .await
+        }
+
+        async fn run_routed<'r>(
+            &'r self,
+            route: impl Fn() -> Option<Route<'r>>,
+            command: &str,
+            secs: u64,
+            signal: &CancelSignal,
+        ) -> Result<(u64, Facts), u64> {
             let job = Job {
                 since: Instant::now(),
                 timeout: Duration::from_secs(secs),
@@ -871,7 +922,18 @@ mod tests {
                     ))
                 },
             };
-            self.links.run(|| self.route(), new_id(), new_id, job).await
+            self.links.run(route, new_id(), new_id, job).await
+        }
+
+        async fn run_over<'r>(
+            &'r self,
+            route: impl Fn() -> Option<Route<'r>>,
+            command: &str,
+        ) -> Facts {
+            let done = self
+                .run_routed(route, command, 60, &CancelSignal::new())
+                .await;
+            done.expect("over a shared connection").1
         }
 
         async fn run(&self, command: &str) -> Facts {
@@ -981,6 +1043,40 @@ mod tests {
         );
         let masters = g.links.0.lock().unwrap()[&g.dir].masters.len();
         assert_eq!(masters, 4, "30 commands, 8 to a connection");
+    }
+
+    #[tokio::test]
+    async fn a_command_with_no_place_left_takes_the_first_one_that_comes_free() {
+        let Some(g) = Guest::new("").await else {
+            return;
+        };
+        let sshd = g.sshd_pid().await;
+        let short = tokio::time::Instant::now();
+        let held = futures::future::join_all((1..SESSIONS).map(|_| g.run("sleep 6")));
+        let late = async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            // The last place, given up while the next command's connection is held up at login.
+            let last = g.run("sleep 0.7");
+            let next = async {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                let route = || {
+                    Some(Route {
+                        login_script: "sleep 20".into(),
+                        ..g.route()?
+                    })
+                };
+                g.run_over(route, "ps -o ppid= -p $(ps -o ppid= -p $PPID) | tr -d ' '")
+                    .await
+            };
+            let (_, next) = tokio::join!(last, next);
+            assert_eq!(next.stdout.text(), sshd);
+            assert!(
+                short.elapsed() < Duration::from_secs(5),
+                "{:?}",
+                short.elapsed()
+            );
+        };
+        tokio::join!(held, late);
     }
 
     #[tokio::test]
