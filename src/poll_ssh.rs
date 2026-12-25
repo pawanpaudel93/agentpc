@@ -155,7 +155,7 @@ impl PollSsh {
 /// one. The usual /tmp directory is always fine, but its fallback is under $AGENTPC_HOME, which
 /// can be anything: ssh splits the option at spaces, expands `%` and `${}`, and refuses, instead
 /// of connecting by itself, a path that is too long.
-fn ssh_takes(socket: &Path) -> bool {
+pub(crate) fn ssh_takes(socket: &Path) -> bool {
     // It adds 17 characters while binding, and macOS allows 104 with the final NUL.
     socket.to_str().is_some_and(|s| {
         s.len() + 17 < 104
@@ -165,7 +165,7 @@ fn ssh_takes(socket: &Path) -> bool {
 }
 
 /// Put `-o` options before the others: ssh keeps the first value it gets for each.
-fn prepend(args: &mut Vec<String>, options: &[String]) {
+pub(crate) fn prepend(args: &mut Vec<String>, options: &[String]) {
     args.splice(
         0..0,
         options.iter().flat_map(|o| ["-o".to_string(), o.clone()]),

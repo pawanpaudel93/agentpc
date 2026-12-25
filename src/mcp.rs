@@ -26,12 +26,15 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::json;
 
-use crate::execution::{self, Cancel, Captured, Mode, Probe, RecoveryAction, Reply, drain_ends};
+use crate::execution::{
+    self, Cancel, Captured, Login, Mode, Probe, RecoveryAction, Reply, drain_ends,
+};
 #[cfg(test)]
 use crate::execution::{CAPTURE_KEEP, clip};
 use crate::host::Arch;
 use crate::instance::{Image, Instance, Os};
 use crate::poll_ssh::PollSsh;
+use crate::shared_ssh::{self, LINKS};
 use crate::{jobs, ops, readiness};
 
 /// What `INSTRUCTIONS` says about programs for other processors, from its first words to its last.
@@ -936,6 +939,7 @@ impl Gateway {
                 .map(|i| i.name)
                 .collect(),
         };
+        made.iter().for_each(|name| warm(name));
         self.owned.lock().unwrap().extend(made);
         let note = self.stale_note().unwrap_or_default();
         text(res.map(|s| note + &s))
@@ -1041,7 +1045,11 @@ impl Gateway {
         text(
             async {
                 let inst = load(&a.name)?;
-                with_progress(&ctx, move || ops::checkpoint(&inst, &a.label)).await
+                // Its end of a connection would come back with the checkpoint, and nobody here.
+                LINKS.retire(&inst.dir, std::time::Instant::now());
+                let done = with_progress(&ctx, move || ops::checkpoint(&inst, &a.label)).await;
+                warm(&a.name);
+                done
             }
             .await,
         )
@@ -1068,7 +1076,10 @@ impl Gateway {
         }
         let r = async {
             let inst = load(&a.name)?;
-            with_progress(&ctx, move || ops::restore(&inst, &a.label)).await
+            LINKS.retire(&inst.dir, std::time::Instant::now());
+            let done = with_progress(&ctx, move || ops::restore(&inst, &a.label)).await;
+            warm(&a.name);
+            done
         }
         .await;
         text(r)
@@ -1729,7 +1740,10 @@ impl Gateway {
     ) -> Result<String> {
         self.drop_session(name);
         let inst = load(name)?;
-        with_progress(ctx, move || op(&inst)).await
+        LINKS.retire(&inst.dir, std::time::Instant::now());
+        let done = with_progress(ctx, move || op(&inst)).await;
+        warm(name);
+        done
     }
 
     /// Puts a note in front of a desktop call's result when its connection to the VM's driver
@@ -2020,7 +2034,7 @@ async fn exec(name: &str, command: &str, timeout: u64, desktop_env: bool) -> Res
         (Os::Macos, true) => format!("export {}; {command}", ops::MACOS_SESSION_ENV),
         (Os::Ubuntu | Os::Arch | Os::Macos, false) => command.to_string(),
     };
-    let raw = ssh_raw(&inst, &command, timeout).await?;
+    let raw = ssh_script(&inst, &command, timeout).await?;
     let text = raw.text(timeout);
     if raw.timed_out || raw.code != Some(0) {
         bail!("{text}");
@@ -2059,6 +2073,25 @@ async fn ssh_raw(inst: &Instance, remote: &str, timeout: u64) -> Result<Raw> {
     ssh_raw_with(ops::ssh_args(inst, remote), timeout).await
 }
 
+/// `ssh_raw` for a script of agentpc's own that is safe to run twice: on a Linux VM over a shared
+/// connection, unless that gives no answer.
+async fn ssh_script(inst: &Instance, remote: &str, timeout: u64) -> Result<Raw> {
+    let began = std::time::Instant::now();
+    let limit = Duration::from_secs(timeout);
+    if let Some(route) = shared_route(inst)
+        && let Some(done) = LINKS.run_script(&route, remote, limit).await
+    {
+        return Ok(Raw {
+            code: done.code,
+            timed_out: done.timed_out,
+            stdout: done.stdout,
+            stderr: done.stderr,
+        });
+    }
+    let left = limit.saturating_sub(began.elapsed());
+    ssh_raw(inst, remote, left.as_secs_f64().ceil() as u64).await
+}
+
 /// `ssh_raw` for a script a wait runs again and again (see `poll_ssh`).
 async fn ssh_poll(link: &PollSsh, remote: &str, timeout: u64) -> Result<Raw> {
     let mut poll = link.poll(remote);
@@ -2067,6 +2100,14 @@ async fn ssh_poll(link: &PollSsh, remote: &str, timeout: u64) -> Result<Raw> {
         .as_ref()
         .is_ok_and(|r| !r.timed_out && !matches!(r.code, Some(255) | None));
     raw
+}
+
+/// One of a wait's polls: over the VM's shared connection, or (`link`) one the wait has for itself.
+async fn poll(inst: &Instance, link: &PollSsh, remote: &str, timeout: u64) -> Result<Raw> {
+    match inst.os {
+        Os::Ubuntu | Os::Arch => ssh_script(inst, remote, timeout).await,
+        Os::Macos | Os::Windows => ssh_poll(link, remote, timeout).await,
+    }
 }
 
 fn poll_link(inst: &Instance) -> PollSsh {
@@ -2136,6 +2177,7 @@ async fn run_tracked(
     timeout: u64,
     requested: impl std::future::Future<Output = ()>,
 ) -> Reply {
+    let since = std::time::Instant::now();
     let inst = match load(name) {
         Ok(inst) => inst,
         Err(e) => return Reply::not_started(format!("{e:#}"), None),
@@ -2153,11 +2195,7 @@ async fn run_tracked(
         );
     }
     let id = job_id();
-    let remote = match inst.os {
-        Os::Ubuntu | Os::Arch => execution::linux_foreground(id, command, ops::LINUX_SESSION_ENV),
-        Os::Macos => execution::macos_foreground(id, command, ops::MACOS_SESSION_ENV),
-        Os::Windows => execution::windows_foreground(id, command),
-    };
+    let command = command.to_string();
     // The VM this run starts in: a stop or check for it never reaches a reset or restored
     // VM, whose records (and ids) are another generation's.
     let generation = jobs::vm_generation(&inst.dir, inst.slot);
@@ -2165,22 +2203,54 @@ async fn run_tracked(
     let s = supervisors
         .supervise(Mode::Foreground, requested, move |signal| async move {
             let name = owned_name;
-            let mut cmd = tokio::process::Command::new("ssh");
-            cmd.args(ops::ssh_args(&inst, &remote));
             let limits = execution::Limits::DEFAULT;
-            let facts = execution::run_supervised(
-                cmd,
-                id,
-                Duration::from_secs(timeout),
+            let limit = Duration::from_secs(timeout);
+            let stop = |id, cause| cancel_execution(&inst, id, cause, &generation, limits.cancel);
+            let check = |id| probe_execution(&inst, id, &generation, limits.probe);
+            let job = shared_ssh::Job {
+                since,
+                timeout: limit,
                 limits,
-                &signal,
-                |cause| cancel_execution(&inst, id, cause, &generation, limits.cancel),
-                || probe_execution(&inst, id, &generation, limits.probe),
-            )
-            .await;
-            let reply = match facts {
-                Ok(f) => execution::conclude(f, id, &name, timeout),
-                Err(e) => Reply::spawn_failed(id, format!("run ssh: {e}")),
+                signal: &signal,
+                script: |id, login: &Login, check| {
+                    login.foreground(id, &command, check, ops::LINUX_SESSION_ENV)
+                },
+                stop,
+                check,
+            };
+            let facts = match LINKS.run(|| shared_route(&inst), id, job_id, job).await {
+                Ok(done) => Ok(done),
+                // Nothing has started: over a connection of its own.
+                Err(id) => {
+                    let remote = match inst.os {
+                        Os::Ubuntu | Os::Arch => {
+                            execution::linux_foreground(id, &command, ops::LINUX_SESSION_ENV)
+                        }
+                        Os::Macos => {
+                            execution::macos_foreground(id, &command, ops::MACOS_SESSION_ENV)
+                        }
+                        Os::Windows => execution::windows_foreground(id, &command),
+                    };
+                    let mut cmd = tokio::process::Command::new("ssh");
+                    cmd.args(ops::ssh_args(&inst, &remote));
+                    let left = limit.saturating_sub(since.elapsed());
+                    execution::run_supervised(
+                        cmd,
+                        id,
+                        left,
+                        limits,
+                        &signal,
+                        |cause| stop(id, cause),
+                        || check(id),
+                    )
+                    .await
+                    .map(|facts| (id, facts))
+                    .map_err(|e| (id, e))
+                }
+            };
+            let (id, reply) = match facts {
+                Ok((id, f)) => (id, execution::conclude(f, id, &name, timeout)),
+                Err((id, e)) => (id, Reply::spawn_failed(id, format!("run ssh: {e}"))),
             };
             // A cancelled request's reply usually goes nowhere (rmcp drops it): say what
             // became of the command here too. Its state and id only; no command or output.
@@ -2196,6 +2266,34 @@ async fn run_tracked(
         })
         .await;
     settle(s, id, name, false)
+}
+
+/// How a Linux VM's shared connections are reached and told apart; None for the others, whose
+/// logins aren't shared.
+fn shared_route(inst: &Instance) -> Option<shared_ssh::Route<'_>> {
+    if !matches!(inst.os, Os::Ubuntu | Os::Arch) {
+        return None;
+    }
+    Some(shared_ssh::Route {
+        dir: &inst.dir,
+        // A restarted VM keeps its disk, but not its connections.
+        run: format!(
+            "{}:{}",
+            jobs::vm_generation(&inst.dir, inst.slot),
+            inst.pid()?
+        ),
+        args: Box::new(|remote| ops::ssh_args(inst, remote)),
+        login_script: execution::linux_login_script(ops::LINUX_SESSION_ENV),
+    })
+}
+
+/// Open a shared connection to a VM that has just started, so that its first command finds one.
+fn warm(name: &str) {
+    if let Ok(inst) = load(name)
+        && let Some(route) = shared_route(&inst)
+    {
+        drop(LINKS.lease(&route, None));
+    }
 }
 
 /// The reply for a supervised run: its own, or why it never started or was lost.
@@ -2268,11 +2366,71 @@ async fn probe_execution(inst: &Instance, id: u64, generation: &str, deadline: D
     }
 }
 
+/// The script that starts background job `id` over an SSH session of its own.
+fn launch_script(os: Os, id: u64, script: &str) -> String {
+    use base64::Engine;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(script);
+    match os {
+        // See `execution::linux_background`.
+        Os::Ubuntu | Os::Arch => execution::linux_background(id, &b64, ops::LINUX_SESSION_ENV),
+        Os::Macos => execution::macos_background(id, &b64, ops::MACOS_SESSION_ENV),
+        Os::Windows => ops::windows_command(&format!(
+            r#"$d = "$env:USERPROFILE\agentpc-bg"; New-Item -ItemType Directory -Force $d | Out-Null
+$ps = "$d\{id}.ps1"; $log = "$d\{id}.log"; $exit = "$d\{id}.exit"; $task = 'agentpc-bg-{id}'
+# A BOM, or Windows PowerShell 5.1 reads the script as ANSI.
+[IO.File]::WriteAllText($ps, [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{b64}')), (New-Object Text.UTF8Encoding $true))
+$inner = "& '$ps' *>&1 | Out-File -Encoding utf8 '$log'; `$c = `$LASTEXITCODE; if (`$null -eq `$c) {{ `$c = 0 }}; Set-Content -Encoding utf8 '$exit' `$c"
+# Headless, or the job's console is a window on the desktop for as long as it runs.
+$a = New-ScheduledTaskAction -Execute 'conhost.exe' -Argument "--headless powershell.exe -NoProfile -ExecutionPolicy Bypass -Command `"$inner`""
+$p = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Highest
+$s = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+Register-ScheduledTask -TaskName $task -Action $a -Principal $p -Settings $s -Force | Out-Null
+Start-ScheduledTask -TaskName $task
+$log"#
+        )),
+    }
+}
+
+/// Start background job `id` on a Linux VM over a shared connection (see `Links::run`).
+async fn launch_shared(
+    inst: &Instance,
+    id: u64,
+    since: std::time::Instant,
+    command: &str,
+) -> Result<(u64, Raw), u64> {
+    let generation = jobs::vm_generation(&inst.dir, inst.slot);
+    let limits = execution::Limits {
+        session_grace: Duration::ZERO,
+        ..execution::Limits::DEFAULT
+    };
+    let job = shared_ssh::Job {
+        since,
+        timeout: Duration::from_secs(60),
+        limits,
+        // Once under way, a launch is left to finish.
+        signal: &execution::CancelSignal::new(),
+        script: |id, login: &Login, check| {
+            login.background(id, command, check, ops::LINUX_SESSION_ENV)
+        },
+        stop: |_, _| std::future::ready(Cancel::Unconfirmed("the launch took over 60s".into())),
+        check: |id| probe_execution(inst, id, &generation, limits.probe),
+    };
+    let (id, facts) = LINKS.run(|| shared_route(inst), id, job_id, job).await?;
+    let raw = Raw {
+        // Without an answer, whether it started is as unknown as after ssh's own failure.
+        code: facts.code.or((!facts.timed_out).then_some(255)),
+        timed_out: facts.timed_out,
+        stdout: facts.stdout,
+        stderr: facts.stderr,
+    };
+    Ok((id, raw))
+}
+
 /// Start `command` detached from the SSH session, which would otherwise take it down when it
 /// ends. On Windows that means a scheduled task in the logged-in session (so GUI apps show).
 /// The command travels base64-encoded, so no quoting can break it.
 async fn exec_background(name: &str, command: &str, id: u64) -> Reply {
-    use base64::Engine;
+    let since = std::time::Instant::now();
     let refused = |text: String, recovery| {
         let mut r = Reply::not_started(text, recovery);
         r.outcome.background = true;
@@ -2299,27 +2457,19 @@ async fn exec_background(name: &str, command: &str, id: u64) -> Reply {
         ),
         Os::Ubuntu | Os::Arch | Os::Macos => command.to_string(),
     };
-    let b64 = base64::engine::general_purpose::STANDARD.encode(script);
-    let script = match inst.os {
-        // See `execution::linux_background`.
-        Os::Ubuntu | Os::Arch => execution::linux_background(id, &b64, ops::LINUX_SESSION_ENV),
-        Os::Macos => execution::macos_background(id, &b64, ops::MACOS_SESSION_ENV),
-        Os::Windows => ops::windows_command(&format!(
-            r#"$d = "$env:USERPROFILE\agentpc-bg"; New-Item -ItemType Directory -Force $d | Out-Null
-$ps = "$d\{id}.ps1"; $log = "$d\{id}.log"; $exit = "$d\{id}.exit"; $task = 'agentpc-bg-{id}'
-# A BOM, or Windows PowerShell 5.1 reads the script as ANSI.
-[IO.File]::WriteAllText($ps, [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{b64}')), (New-Object Text.UTF8Encoding $true))
-$inner = "& '$ps' *>&1 | Out-File -Encoding utf8 '$log'; `$c = `$LASTEXITCODE; if (`$null -eq `$c) {{ `$c = 0 }}; Set-Content -Encoding utf8 '$exit' `$c"
-# Headless, or the job's console is a window on the desktop for as long as it runs.
-$a = New-ScheduledTaskAction -Execute 'conhost.exe' -Argument "--headless powershell.exe -NoProfile -ExecutionPolicy Bypass -Command `"$inner`""
-$p = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Highest
-$s = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
-Register-ScheduledTask -TaskName $task -Action $a -Principal $p -Settings $s -Force | Out-Null
-Start-ScheduledTask -TaskName $task
-$log"#
-        )),
+    let raw = if matches!(inst.os, Os::Ubuntu | Os::Arch) {
+        launch_shared(&inst, id, since, &script).await
+    } else {
+        Err(id)
     };
-    let raw = match ssh_raw(&inst, &script, 60).await {
+    let (id, raw) = match raw {
+        Ok((id, raw)) => (id, Ok(raw)),
+        Err(id) => (
+            id,
+            ssh_raw(&inst, &launch_script(inst.os, id, &script), 60).await,
+        ),
+    };
+    let raw = match raw {
         Ok(raw) => raw,
         Err(e) => return execution::background_failed(id, format!("{e:#}"), false, name),
     };
@@ -2437,7 +2587,7 @@ async fn guest_probe(
     let secs = (budget + readiness::Pacing::DEFAULT.transport)
         .as_secs_f64()
         .ceil() as u64;
-    let raw = ssh_poll(link, &script, secs)
+    let raw = poll(inst, link, &script, secs)
         .await
         .map_err(|_| ProbeFailure::unreachable("ssh could not be run"))?;
     if raw.timed_out {
@@ -2575,7 +2725,7 @@ async fn guest_list(
         Os::Windows => ops::windows_command(&jobs::windows_list_script(&query)),
     };
     let secs = timeout.as_secs_f64().ceil().max(1.0) as u64;
-    let raw = ssh_raw(inst, &script, secs)
+    let raw = ssh_script(inst, &script, secs)
         .await
         .map_err(|e| jobs::Failure::unreachable(&format!("{e:#}")))?;
     let why = |what: &str| {
@@ -2626,7 +2776,7 @@ async fn guest_status(
         Os::Windows => ops::windows_command(&jobs::windows_script(id, &query)),
     };
     let secs = timeout.as_secs_f64().ceil().max(1.0) as u64;
-    let raw = ssh_poll(link, &script, secs)
+    let raw = poll(inst, link, &script, secs)
         .await
         .map_err(|e| jobs::Failure::unreachable(&format!("{e:#}")))?;
     let why = |what: &str| {
