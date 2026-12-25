@@ -1826,8 +1826,10 @@ fn wait_settled(inst: &Instance, untouched: bool, warm: bool, running: bool) -> 
     let limit = Duration::from_secs(inst.os.boot_timeout());
     if matches!(inst.os, Os::Ubuntu | Os::Arch) {
         let mut settled = None;
+        let start = Instant::now();
         let took = wait_usable(inst, limit, warm, || {
-            settled = once_more(|| ready_and_settled(inst, untouched));
+            let limit = login_limit(start.elapsed());
+            settled = once_more(|| ready_and_settled(inst, untouched, limit));
             Ok(settled.is_some())
         })?;
         if let Some(Err(e)) = settled {
@@ -2506,17 +2508,21 @@ impl Settling {
 
 /// `ready` and `settle_guest` of a Linux guest in one SSH login, which on a busy computer takes
 /// longer than all it is for. None until the guest is ready; then, whether settling it worked.
-fn ready_and_settled(inst: &Instance, untouched: bool) -> Option<std::result::Result<(), String>> {
+fn ready_and_settled(
+    inst: &Instance,
+    untouched: bool,
+    limit: Duration,
+) -> Option<std::result::Result<(), String>> {
     let settling = Settling::new(inst, untouched);
     let script = linux_settle(&linux_ready(), settling.zone.as_deref(), settling.fex);
     let mut ssh = Command::new("ssh");
     ssh.args(ssh_args(inst, &script)).stderr(Stdio::piped());
     // The guest asks for the time only once it is ready to set it: a login can take seconds, and
     // the clock would be behind by as much.
-    let (up, reply) = answer_within(&mut ssh, READY_LIMIT, READY_LIMIT, || {
+    let (up, reply) = answer_within(&mut ssh, limit, limit, || {
         format!("{}\n", unix_time(now_ms()))
     });
-    up.then(|| settling.finish(inst, reply, READY_LIMIT))
+    up.then(|| settling.finish(inst, reply, limit))
 }
 
 /// `settle`, and again if the guest was ready but couldn't be settled: the connection may have been
@@ -2532,6 +2538,12 @@ fn once_more(
 
 /// How long a guest may take to answer whether it is ready; and a Linux one, to be settled.
 const READY_LIMIT: Duration = Duration::from_secs(20);
+
+/// `READY_LIMIT`, and more the longer it takes: on a computer so busy that each login needs over
+/// 20 s, a guest that is ready would never be found to be.
+fn login_limit(waited: Duration) -> Duration {
+    (waited / 2).clamp(READY_LIMIT, 3 * READY_LIMIT)
+}
 
 /// Run `cmd`, which asks for what `answer` returns by printing `TIME_WANTED`. Whether it did within
 /// `limit`, and how it ended, None if that took over `more` from then on. `cmd` closing its output
@@ -3644,6 +3656,12 @@ mod tests {
         );
         assert_eq!(got.unwrap(), Waited::Ready);
         assert_eq!((greets, asked), (2, 2));
+    }
+
+    #[test]
+    fn a_login_gets_longer_on_a_computer_that_is_slow_to_make_one() {
+        let limit = |s| login_limit(Duration::from_secs(s)).as_secs();
+        assert_eq!([0, 20, 60, 100, 170].map(limit), [20, 20, 30, 50, 60]);
     }
 
     #[test]
