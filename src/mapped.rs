@@ -121,14 +121,14 @@ fn memory_name(arch: Arch) -> &'static str {
 }
 
 /// QEMU's options for `memory_gb` of memory that is the file `ram`'s, with the VM's writes kept
-/// apart.
+/// apart. Aligned as a huge page is, on both processors (see `hugemem.c`).
 pub fn memory_args(arch: Arch, memory_gb: u32, ram: &Path) -> Vec<String> {
     let id = memory_name(arch);
     vec![
         "-object".into(),
         format!(
             "memory-backend-file,id={id},x-use-canonical-path-for-ramblock-id=off,\
-             size={memory_gb}G,share=off,readonly=on,rom=off,mem-path={}",
+             size={memory_gb}G,align=2M,share=off,readonly=on,rom=off,mem-path={}",
             ram.to_string_lossy().replace(',', ",,")
         ),
         "-machine".into(),
@@ -712,7 +712,7 @@ mod tests {
             of(Arch::X86_64),
             [
                 "-object",
-                "memory-backend-file,id=pc.ram,x-use-canonical-path-for-ramblock-id=off,size=4G,\
+                "memory-backend-file,id=pc.ram,x-use-canonical-path-for-ramblock-id=off,size=4G,align=2M,\
                  share=off,readonly=on,rom=off,mem-path=/home/a,,b/state.ram",
                 "-machine",
                 "memory-backend=pc.ram",

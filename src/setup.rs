@@ -730,6 +730,14 @@ fn canonical_image_lock(name: &str) -> bool {
     image_of_file(name).is_some_and(|image| name == format!(".{image}.lock"))
 }
 
+/// A file in `~/.agentpc/lib` that `clean` may remove: another build's `hugemem-*.so`, which a
+/// running QEMU keeps even when it is deleted, or a leftover from writing one.
+fn stale_hugemem_lib(name: &str, current: &str) -> bool {
+    name.starts_with("hugemem-")
+        && name != current
+        && (name.ends_with(".so") || name.ends_with(".tmp"))
+}
+
 /// A file in `~/.agentpc/lib` that `clean` may remove: another build's `hvf-tso-*.dylib`
 /// or a leftover `hvf-tso-*.tmp` from writing one, never this build's `current` library.
 fn stale_tso_lib(name: &str, current: &str) -> bool {
@@ -971,11 +979,13 @@ pub fn clean(dry_run: bool) -> Result<String> {
         .ok()
         .and_then(|p| Some(p.file_name()?.to_string_lossy().into_owned()))
         .unwrap_or_default();
-    let current_tso = crate::qemu::hvf_tso_path();
-    let current_tso = current_tso
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
+    let named = |p: PathBuf| {
+        p.file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    };
+    let current_tso = named(crate::qemu::hvf_tso_path());
+    let current_hugemem = named(crate::qemu::hugemem_path());
     for e in std::fs::read_dir(home().join("lib"))
         .into_iter()
         .flatten()
@@ -988,6 +998,10 @@ pub fn clean(dry_run: bool) -> Result<String> {
             } else {
                 targets.push((e.path(), "macOS VM helper of another agentpc version"));
             }
+            continue;
+        }
+        if stale_hugemem_lib(&name, &current_hugemem) {
+            targets.push((e.path(), "huge page library of another agentpc version"));
             continue;
         }
         if !stale_tso_lib(&name, &current_tso) {
@@ -1497,6 +1511,11 @@ mod tests {
         assert!(!stale_tso_lib(cur, cur));
         assert!(!stale_tso_lib("other.dylib", cur));
         assert!(!stale_tso_lib("hvf-tso-notes.txt", cur));
+        let cur = "hugemem-1a2b3c4d.so";
+        assert!(stale_hugemem_lib("hugemem-deadbeef.so", cur));
+        assert!(stale_hugemem_lib("hugemem-deadbeef.4242.tmp", cur));
+        assert!(!stale_hugemem_lib(cur, cur));
+        assert!(!stale_hugemem_lib("hvf-tso-deadbeef.dylib", cur));
     }
 
     #[test]

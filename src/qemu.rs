@@ -1,5 +1,6 @@
 //! Launching QEMU (HVF on macOS, KVM on Linux) and driving it over QMP.
 
+use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
@@ -165,30 +166,67 @@ const HVF_TSO: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/hvf-tso.dylib")
 #[cfg(not(target_os = "macos"))]
 const HVF_TSO: &[u8] = &[];
 
-/// Where this build's TSO library lives, named by its hash so an upgrade never rewrites one
-/// a running QEMU has loaded (`clean` removes the other builds' copies).
-pub fn hvf_tso_path() -> PathBuf {
+/// Where a library this build injects into QEMU lives, named by its hash so an upgrade never
+/// rewrites one a running QEMU has loaded (`clean` removes the other builds' copies).
+fn library_path(name: &str, extension: &str, library: &[u8]) -> PathBuf {
     use sha2::{Digest, Sha256};
-    let hash = Sha256::digest(HVF_TSO);
+    let hash = Sha256::digest(library);
     let name = format!(
-        "hvf-tso-{:x}.dylib",
+        "{name}-{:x}.{extension}",
         u32::from_be_bytes([hash[0], hash[1], hash[2], hash[3]])
     );
     crate::instance::home().join("lib").join(name)
 }
 
+/// See `library_path`.
+pub fn hvf_tso_path() -> PathBuf {
+    library_path("hvf-tso", "dylib", HVF_TSO)
+}
+
 /// The TSO library on disk, written on first use.
 fn hvf_tso() -> Result<PathBuf> {
-    let path = hvf_tso_path();
-    let dir = path.parent().context("TSO library path has no parent")?;
+    write_library(hvf_tso_path(), HVF_TSO)
+}
+
+fn write_library(path: PathBuf, library: &[u8]) -> Result<PathBuf> {
+    let dir = path.parent().context("library path has no parent")?;
     if !path.is_file() {
         std::fs::create_dir_all(dir)?;
         // Per-process temp: parallel launches must not write into each other's file.
         let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
-        std::fs::write(&tmp, HVF_TSO)?;
+        std::fs::write(&tmp, library)?;
         std::fs::rename(&tmp, &path)?;
     }
     Ok(path)
+}
+
+/// src/hugemem.c, built by build.rs: injected into a QEMU that maps the VM's memory from a file,
+/// it lets Linux give the VM huge pages where that file is empty.
+#[cfg(target_os = "linux")]
+const HUGEMEM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/hugemem.so"));
+/// macOS gives QEMU no huge pages, so there are none to lose.
+#[cfg(not(target_os = "linux"))]
+const HUGEMEM: &[u8] = &[];
+
+/// See `library_path`.
+pub fn hugemem_path() -> PathBuf {
+    library_path("hugemem", "so", HUGEMEM)
+}
+
+/// `LD_PRELOAD` with the huge page library added to what it `was`. The loader can't be given a
+/// path with a space, a colon or a `$` in it. Where it ignores the library (it says so in
+/// `qemu.log`), all of the VM's memory is the file's, with small pages.
+fn preload(library: &Path, was: Option<OsString>) -> Option<OsString> {
+    let odd = |b: &u8| b.is_ascii_whitespace() || b":;$".contains(b);
+    if library.as_os_str().as_encoded_bytes().iter().any(odd) {
+        return None;
+    }
+    let mut all = library.as_os_str().to_owned();
+    if let Some(was) = was.filter(|w| !w.is_empty()) {
+        all.push(":");
+        all.push(was);
+    }
+    Some(all)
 }
 
 /// Whether QEMU turned on TSO for every vCPU of this run (hvf_tso.c logs each one).
@@ -604,6 +642,16 @@ fn launch(
                 cmd.env("DYLD_INSERT_LIBRARIES", lib);
             }
             Err(e) => log!("{}: no hardware TSO ({e:#})", inst.name),
+        }
+    }
+    if !crate::host::MACOS && incoming.is_some_and(|i| i.pair.is_some()) {
+        match write_library(hugemem_path(), HUGEMEM) {
+            Ok(lib) => {
+                if let Some(all) = preload(&lib, std::env::var_os("LD_PRELOAD")) {
+                    cmd.env("LD_PRELOAD", all);
+                }
+            }
+            Err(e) => log!("{}: small memory pages only ({e:#})", inst.name),
         }
     }
     let host_args = crate::host::machine_args(Arch::HOST, crate::host::MACOS, &machine, &cpu);
@@ -1121,6 +1169,13 @@ impl Qmp {
 
 #[cfg(test)]
 mod tests {
+    use super::{
+        Command, Migration, Path, RunState, check_same_cpu, machine_sidecar, preload,
+        resume_machine, sidecar_text, stop_before, tso_on_every_vcpu, wait_until, watch,
+    };
+    use serde_json::{Value, json};
+    use std::cell::{Cell, RefCell};
+    use std::time::{Duration, Instant};
 
     /// Of several starts that fail together, only one finds a record to remove.
     #[test]
@@ -1130,42 +1185,6 @@ mod tests {
             assert!(!super::aio_still_works(&disk));
         }
     }
-
-    #[test]
-    fn migration_status_maps_to_wait_or_stop() {
-        let m = |v: Value| Migration::from_reply(&v);
-        assert_eq!(m(json!({"status": "completed"})), Migration::Completed);
-        assert_eq!(
-            m(json!({"status": "failed", "error-desc": "disk full"})),
-            Migration::Failed("disk full".into())
-        );
-        assert_eq!(
-            m(json!({"status": "cancelled"})),
-            Migration::Failed("unknown error".into())
-        );
-        for busy in ["setup", "active", "device", "pre-switchover", ""] {
-            assert_eq!(m(json!({"status": busy})), Migration::InProgress, "{busy}");
-        }
-        assert_eq!(m(json!({})), Migration::InProgress);
-    }
-
-    #[test]
-    fn run_state_keeps_qemus_name() {
-        assert_eq!(RunState::parse("running"), RunState::Running);
-        for halted in ["paused", "postmigrate", "io-error", "inmigrate"] {
-            let st = RunState::parse(halted);
-            assert!(matches!(st, RunState::Halted(_)), "{halted}");
-            assert_eq!(st.as_str(), halted);
-        }
-        assert_eq!(RunState::Running.as_str(), "running");
-    }
-    use super::{
-        Command, Migration, RunState, check_same_cpu, machine_sidecar, resume_machine,
-        sidecar_text, stop_before, tso_on_every_vcpu, wait_until, watch,
-    };
-    use serde_json::{Value, json};
-    use std::cell::{Cell, RefCell};
-    use std::time::{Duration, Instant};
 
     /// Runs `stop_before` against a fake VM; returns (stopped, commands sent, forced).
     fn stop_with(
@@ -1197,6 +1216,139 @@ mod tests {
         (stopped, sent.into_inner(), forced.get())
     }
 
+    #[test]
+    fn preloads_only_what_the_loader_can_take() {
+        let lib = Path::new("/h/lib/a.so");
+        assert_eq!(preload(lib, None).unwrap(), "/h/lib/a.so");
+        assert_eq!(preload(lib, Some("".into())).unwrap(), "/h/lib/a.so");
+        assert_eq!(
+            preload(lib, Some("b.so c.so".into())).unwrap(),
+            "/h/lib/a.so:b.so c.so"
+        );
+        for odd in ["/my home/a.so", "/a:b/a.so", "/$x/a.so"] {
+            assert_eq!(preload(Path::new(odd), None), None);
+        }
+    }
+
+    /// `hugemem.c` in a process of its own: this one again, running only `hugemem_covers_holes`.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    const PRELOADED: &str = "AGENTPC_TEST_PRELOADED";
+
+    /// A static (musl) test has no loader to preload with.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[test]
+    fn hugemem_covers_holes() {
+        use std::os::unix::fs::FileExt;
+        if let Ok(file) = std::env::var(PRELOADED) {
+            return map_with_holes(Path::new(&file));
+        }
+        let dir = std::env::temp_dir().join(format!("agentpc-hugemem-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        use super::{HUGEMEM, write_library};
+        let (lib, ram) = (dir.join("hugemem.so"), dir.join("ram"));
+        write_library(lib.clone(), HUGEMEM).unwrap();
+        let file = std::fs::File::create(&ram).unwrap();
+        file.set_len(1 << 30).unwrap();
+        for at in [0, (6 << 20) + 4096, (1 << 30) - 4096] {
+            file.write_all_at(&[7; 4096], at).unwrap();
+        }
+        drop(file);
+        let run = |lib: &Path| {
+            let out = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "qemu::tests::hugemem_covers_holes",
+                    "--nocapture",
+                ])
+                .env(PRELOADED, &ram)
+                .env("LD_PRELOAD", preload(lib, None).unwrap())
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&out.stdout).into_owned();
+            assert!(out.status.success(), "{said}");
+            said
+        };
+        // 2 to 6 MiB, and 8 MiB to the last huge page. None in a file opened for writing.
+        assert!(run(&lib).contains("anonymous: [4, 1014] then []"));
+        // A loader that can't load it goes on without: all is the file's.
+        assert!(run(&dir.join("none.so")).contains("anonymous: [] then []"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    fn map_with_holes(ram: &Path) {
+        use std::os::fd::AsRawFd;
+        unsafe extern "C" {
+            fn mmap(at: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, from: i64) -> *mut u8;
+            fn munmap(at: *mut u8, len: usize) -> i32;
+        }
+        const LEN: usize = 1 << 30;
+        const HUGE: usize = 2 << 20;
+        let map = |file: &std::fs::File| {
+            // As QEMU does it: room first, then the file into it.
+            // SAFETY: only memory reserved here is mapped over, read, written and unmapped.
+            unsafe {
+                let room = mmap(std::ptr::null_mut(), LEN + HUGE, 0, 0x22, -1, 0);
+                let at = room.add(room.align_offset(HUGE));
+                assert_eq!(mmap(at, LEN, 3, 0x12, file.as_raw_fd(), 0), at);
+                let memory = std::slice::from_raw_parts_mut(at, LEN);
+                for n in [0, HUGE, 3 * HUGE, 3 * HUGE + 4096, LEN - 4096] {
+                    let data = [0, 3 * HUGE + 4096, LEN - 4096].contains(&n);
+                    assert_eq!(memory[n], if data { 7 } else { 0 }, "at {n}");
+                    memory[n] = 9;
+                }
+                let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
+                let anonymous: Vec<usize> = maps
+                    .lines()
+                    .filter_map(|l| {
+                        let (from, to) = l.split_once(' ')?.0.split_once('-')?;
+                        let from = usize::from_str_radix(from, 16).ok()?;
+                        let to = usize::from_str_radix(to, 16).ok()?;
+                        let ours = from >= at as usize && to <= at as usize + LEN;
+                        (ours && !l.contains('/')).then_some((to - from) >> 20)
+                    })
+                    .collect();
+                munmap(room, LEN + HUGE);
+                anonymous
+            }
+        };
+        let read = map(&std::fs::File::open(ram).unwrap());
+        let written = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .open(ram)
+            .unwrap();
+        println!("anonymous: {read:?} then {:?}", map(&written));
+    }
+
+    #[test]
+    fn migration_status_maps_to_wait_or_stop() {
+        let m = |v: Value| Migration::from_reply(&v);
+        assert_eq!(m(json!({"status": "completed"})), Migration::Completed);
+        assert_eq!(
+            m(json!({"status": "failed", "error-desc": "disk full"})),
+            Migration::Failed("disk full".into())
+        );
+        assert_eq!(
+            m(json!({"status": "cancelled"})),
+            Migration::Failed("unknown error".into())
+        );
+        for busy in ["setup", "active", "device", "pre-switchover", ""] {
+            assert_eq!(m(json!({"status": busy})), Migration::InProgress, "{busy}");
+        }
+        assert_eq!(m(json!({})), Migration::InProgress);
+    }
+
+    #[test]
+    fn run_state_keeps_qemus_name() {
+        assert_eq!(RunState::parse("running"), RunState::Running);
+        for halted in ["paused", "postmigrate", "io-error", "inmigrate"] {
+            let st = RunState::parse(halted);
+            assert!(matches!(st, RunState::Halted(_)), "{halted}");
+            assert_eq!(st.as_str(), halted);
+        }
+        assert_eq!(RunState::Running.as_str(), "running");
+    }
     #[test]
     fn stop_asks_for_a_powerdown_first_and_forces_only_last() {
         // Time to spare: a guest that powers off is never sent anything else.

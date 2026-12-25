@@ -554,10 +554,10 @@ The guest login is `agent` / `agent` for the desktop and `sudo`; SSH takes only 
   rest is shared by all VMs of the image. That file takes disk space about equal to the memory in use
   (1–4 GB) per image, and per checkpoint once it has been restored; it is made with the snapshot, or in
   the background after the first VM that lacks it. Without it (little disk space, a VM of another
-  size, a damaged file) VMs read their memory as before. A VM's memory is then in small pages, which
-  can make programs that jump around in much memory a few percent slower; a VM created with its own
-  `--memory`, or stopped and started, has its memory to itself. `AGENTPC_MAPPED_RAM=0` turns this
-  off. On a Mac it is off, as it hasn't been tried there; `AGENTPC_MAPPED_RAM=1` turns it on.
+  size, a damaged file) VMs read their memory as before. Linux gives a mapped file no huge pages, so
+  a small library loaded into QEMU (`src/hugemem.c`) puts ordinary memory where the file is empty,
+  and what a VM starts later mostly runs from there. A VM reads the file for as long as it runs, so
+  the disk that holds `~/.agentpc` has to stay there. `AGENTPC_MAPPED_RAM=0` turns this off. On a Mac it is off, as it hasn't been tried there; `AGENTPC_MAPPED_RAM=1` turns it on.
 - **Checkpoints.** A checkpoint pauses the VM for a few seconds, writes its memory to a file
   and clones its disk (a copy-on-write clone on APFS, Btrfs and XFS, so it costs nothing until the
   VM writes more; on ext4 a full copy, during which the VM is paused). Restoring resumes from them like a new VM does. Each checkpoint of a running VM
