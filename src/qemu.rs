@@ -580,8 +580,12 @@ fn spawn(inst: &Instance, mut cmd: Command, limit: Duration) -> Result<()> {
     // Spawned detached rather than with -daemonize: QEMU's fork-based daemonizing
     // crashes during RAM snapshot save/restore under HVF.
     let mut child = cmd.spawn().with_context(|| format!("spawn {program}"))?;
-    let deadline = Instant::now() + limit;
-    while !inst.qmp_socket().exists() {
+    let start = Instant::now();
+    // The socket file is there a moment before QEMU listens on it.
+    let socket = loop {
+        if let Ok(socket) = UnixStream::connect(inst.qmp_socket()) {
+            break socket;
+        }
         if let Some(st) = child.try_wait()? {
             let log = std::fs::read_to_string(&log_path).unwrap_or_default();
             bail!(
@@ -590,7 +594,7 @@ fn spawn(inst: &Instance, mut cmd: Command, limit: Duration) -> Result<()> {
                 log.trim()
             );
         }
-        if Instant::now() > deadline {
+        if start.elapsed() > limit {
             // Don't leave a wedged QEMU holding the slot's ports and the disk.
             let _ = child.kill();
             let _ = child.wait();
@@ -599,19 +603,21 @@ fn spawn(inst: &Instance, mut cmd: Command, limit: Duration) -> Result<()> {
                 inst.name
             );
         }
-        std::thread::sleep(Duration::from_millis(20));
-    }
+        std::thread::sleep(
+            (start.elapsed() / 10).clamp(Duration::from_millis(2), Duration::from_millis(20)),
+        );
+    };
     // Reap it when it exits so a long-lived parent (the MCP server) keeps no zombie,
     // which would still look alive to kill(pid, 0).
     std::thread::spawn(move || child.wait());
-    set_vnc_password(inst);
+    set_vnc_password(inst, socket);
     Ok(())
 }
 
 /// Apply this VM's stored VNC password over QMP (VNC was started with password=on, so it
 /// rejects connections until this runs). Best-effort: a failure only affects the viewer,
 /// and the password never reaches the log.
-fn set_vnc_password(inst: &Instance) {
+fn set_vnc_password(inst: &Instance, socket: UnixStream) {
     let Ok(pass) = inst.ensure_vnc_password() else {
         log!(
             "{}: could not set a VNC password; viewer may be unavailable",
@@ -619,7 +625,7 @@ fn set_vnc_password(inst: &Instance) {
         );
         return;
     };
-    if Qmp::connect(inst)
+    if Qmp::over(socket)
         .and_then(|mut q| {
             q.execute(
                 "set_password",
@@ -886,6 +892,10 @@ impl Qmp {
     pub fn connect(inst: &Instance) -> Result<Self> {
         let stream = UnixStream::connect(inst.qmp_socket())
             .with_context(|| format!("connect QMP for {}", inst.name))?;
+        Self::over(stream)
+    }
+
+    fn over(stream: UnixStream) -> Result<Self> {
         stream.set_read_timeout(Some(Duration::from_secs(60)))?;
         let mut q = Self {
             reader: BufReader::new(stream.try_clone()?),
@@ -973,9 +983,10 @@ impl Qmp {
         if let Some(a) = args {
             msg["arguments"] = a;
         }
+        // In one piece: a formatter's write per token is a system call each.
+        let mut bytes = serde_json::to_vec(&msg)?;
+        bytes.push(b'\n');
         if self.deadline.is_some() {
-            let mut bytes = serde_json::to_vec(&msg)?;
-            bytes.push(b'\n');
             let mut written = 0;
             while written < bytes.len() {
                 self.writer.set_write_timeout(self.remaining()?)?;
@@ -986,7 +997,7 @@ impl Qmp {
                 written += n;
             }
         } else {
-            writeln!(self.writer, "{msg}")?;
+            self.writer.write_all(&bytes)?;
         }
         loop {
             let v = self.read_msg()?;
