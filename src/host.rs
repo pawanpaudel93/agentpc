@@ -269,9 +269,64 @@ pub fn copies_are_free(dir: &Path) -> bool {
     cloned
 }
 
+/// The biggest file `copy_file` copies without a `cp`, which takes longer to start: firmware
+/// variables fit.
+#[cfg(target_os = "linux")]
+const SMALL_COPY: u64 = 64 << 20;
+
+/// `copy_file`: shares the blocks if it can, else copies only the data between the holes.
+#[cfg(target_os = "linux")]
+fn copy_small(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::io::{Read, Seek, SeekFrom};
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::fs::PermissionsExt;
+    let mut source = std::fs::File::open(from)?;
+    let meta = source.metadata()?;
+    let mode = meta.permissions();
+    let mut copy = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(mode.mode())
+        .open(to)?;
+    copy.set_permissions(mode)?;
+    let (src, size) = (source.as_raw_fd(), meta.len() as libc::off_t);
+    // SAFETY: ioctl(2) on two descriptors we own.
+    if unsafe { libc::ioctl(copy.as_raw_fd(), libc::FICLONE, src) } == 0 {
+        return Ok(());
+    }
+    let mut at = 0;
+    while at < size {
+        // SAFETY: lseek(2) on a descriptor we own; -1 past the last data (ENXIO), and where the
+        // file system has no holes it says it is all data.
+        let data = unsafe { libc::lseek(src, at, libc::SEEK_DATA) };
+        if data < 0 {
+            match std::io::Error::last_os_error().raw_os_error() {
+                Some(libc::ENXIO) => break,
+                _ => return std::fs::copy(from, to).map(drop),
+            }
+        }
+        // SAFETY: as above.
+        let hole = match unsafe { libc::lseek(src, data, libc::SEEK_HOLE) } {
+            end if end > data => end,
+            _ => size,
+        };
+        source.seek(SeekFrom::Start(data as u64))?;
+        copy.seek(SeekFrom::Start(data as u64))?;
+        std::io::copy(&mut source.by_ref().take((hole - data) as u64), &mut copy)?;
+        at = hole;
+    }
+    copy.set_len(size as u64)
+}
+
 /// `std::fs::copy`, but a file's holes stay holes on Linux too: written out as zeros, those of a
 /// VM's disk (what its guest freed) take time and space again in every copy.
 pub fn copy_file(from: &Path, to: &Path) -> std::io::Result<()> {
+    #[cfg(target_os = "linux")]
+    if std::fs::metadata(from)?.len() <= SMALL_COPY {
+        return copy_small(from, to);
+    }
     if !MACOS
         && let Ok(cp) = std::process::Command::new("cp")
             .env("LC_ALL", "C")
@@ -446,17 +501,10 @@ impl Flash {
 
     /// The size of the drive, which for qcow2 isn't the file's.
     pub fn size(&self) -> Result<u64> {
-        use std::io::Read;
         if self.format == "raw" {
             return Ok(std::fs::metadata(&self.path)?.len());
         }
-        // The qcow2 header: magic, version, backing file (offset, size), cluster bits, size.
-        let mut header = [0; 32];
-        std::fs::File::open(&self.path)?.read_exact(&mut header)?;
-        if &header[..4] != b"QFI\xfb" {
-            bail!("{} is not a qcow2 file", self.path.display());
-        }
-        Ok(u64::from_be_bytes(header[24..].try_into()?))
+        crate::qcow2::virtual_size(&self.path)
     }
 }
 

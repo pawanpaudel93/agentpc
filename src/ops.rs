@@ -1020,7 +1020,7 @@ pub fn clone_disk(inst: &Instance) -> Result<()> {
     } else {
         (image.disk(), image.vars())
     };
-    let base_name = base.file_name().unwrap().to_string_lossy();
+    let base_name = base.file_name().unwrap();
     let _ = std::fs::remove_file(inst.disk());
     let _ = std::fs::remove_file(inst.dir.join(ZONE_MARKER));
     forget_checkpoint_origin(inst);
@@ -1031,20 +1031,7 @@ pub fn clone_disk(inst: &Instance) -> Result<()> {
         set_writable(&inst.disk())?;
         copy_identity(&image.identity(), inst)?;
     } else {
-        run(
-            "qemu-img",
-            &[
-                "create",
-                "-q",
-                "-f",
-                "qcow2",
-                "-b",
-                &format!("../../images/{base_name}"),
-                "-F",
-                "qcow2",
-                &inst.disk().to_string_lossy(),
-            ],
-        )?;
+        crate::qcow2::create_overlay(&inst.disk(), &Path::new("../../images").join(base_name))?;
     }
     let _ = std::fs::remove_file(inst.vars());
     copy_file(&vars, &inst.vars())?;
