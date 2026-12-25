@@ -57,12 +57,15 @@ pub const SSH_OPTS: [&str; 26] = [
 ];
 
 /// `SSH_OPTS`, plus AES-GCM ahead of ssh's default ChaCha20 where this computer's processor and
-/// ssh make it the faster one, for copies and tunnels above all (see `host::fast_aes_gcm`).
+/// ssh make it the faster one, for copies and tunnels above all (see `host::fast_aes_gcm`), and
+/// on Linux a quicker way to connect (see `dial`).
 pub fn ssh_opts() -> Vec<&'static str> {
     let mut opts = SSH_OPTS.to_vec();
     if crate::host::fast_aes_gcm() {
         opts.extend(["-o", "Ciphers=^aes128-gcm@openssh.com"]);
     }
+    #[cfg(target_os = "linux")]
+    opts.extend(crate::dial::ssh_opts().into_iter().flatten());
     opts
 }
 

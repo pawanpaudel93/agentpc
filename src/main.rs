@@ -1,5 +1,7 @@
 //! agentpc: instant, resettable Windows, macOS, Ubuntu and Arch Linux ARM desktop VMs for AI agents on Apple Silicon Macs and Linux computers.
 
+#[cfg(target_os = "linux")]
+mod dial;
 mod execution;
 mod guest;
 mod host;
@@ -320,6 +322,8 @@ or use any other name (windows-custom). For macOS it is a restore image (.ipsw) 
 }
 
 fn main() {
+    #[cfg(target_os = "linux")]
+    dial::run_if_asked();
     ensure_path();
     instance::secure_home();
     if let Err(e) = instance::migrate_legacy_images() {
@@ -416,6 +420,9 @@ fn run(cli: Cli) -> Result<()> {
                 args.pop();
                 args.insert(0, "-t".into());
             }
+            // `dial` runs this process again, which is about to become ssh.
+            #[cfg(target_os = "linux")]
+            args.insert(0, "-oProxyCommand=none".into());
             use std::os::unix::process::CommandExt;
             Err(std::process::Command::new("ssh").args(args).exec().into())
         }
@@ -540,6 +547,13 @@ fn ensure_path() {
     }
     // SAFETY: runs first thing in main, before any other thread exists.
     unsafe { std::env::set_var("PATH", dirs.join(":")) };
+    // ssh starts its proxy command (`dial`) with $SHELL, and what a user's shell does at startup
+    // could take long or print something in the way.
+    #[cfg(target_os = "linux")]
+    // SAFETY: as above.
+    unsafe {
+        std::env::set_var("SHELL", "/bin/sh")
+    };
 }
 
 /// `agentpc cp` endpoints: `<vm>:<path>` inside a VM, anything else on this computer.
