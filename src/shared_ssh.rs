@@ -25,6 +25,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
+use nix::sys::socket::{ControlMessage, MsgFlags, sendmsg};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, Interest};
 use tokio::net::UnixStream;
 use tokio::net::unix::pipe;
@@ -815,30 +816,10 @@ impl Drop for Session {
 
 /// Pass a file to the process at the other end, with the one byte ssh wants along with it.
 fn send_file(sock: &UnixStream, file: i32) -> io::Result<()> {
-    let mut byte = 0u8;
-    let mut iov = libc::iovec {
-        iov_base: (&raw mut byte).cast(),
-        iov_len: 1,
-    };
-    // Aligned for the header, and larger than one descriptor's message on any system.
-    let mut control = [0u64; 8];
-    // SAFETY: `msg` points at `iov` and `control`, which outlive the call; CMSG_FIRSTHDR is not
-    // null, as `control` has room for a header, and CMSG_DATA is within it.
-    unsafe {
-        let mut msg: libc::msghdr = std::mem::zeroed();
-        msg.msg_iov = &raw mut iov;
-        msg.msg_iovlen = 1;
-        msg.msg_control = control.as_mut_ptr().cast();
-        msg.msg_controllen = libc::CMSG_SPACE(4) as _;
-        let c = libc::CMSG_FIRSTHDR(&msg);
-        (*c).cmsg_level = libc::SOL_SOCKET;
-        (*c).cmsg_type = libc::SCM_RIGHTS;
-        (*c).cmsg_len = libc::CMSG_LEN(4) as _;
-        libc::CMSG_DATA(c).cast::<i32>().write_unaligned(file);
-        if libc::sendmsg(sock.as_raw_fd(), &msg, 0) < 0 {
-            return Err(io::Error::last_os_error());
-        }
-    }
+    let files = [file];
+    let rights = [ControlMessage::ScmRights(&files)];
+    let byte = [io::IoSlice::new(&[0])];
+    sendmsg::<()>(sock.as_raw_fd(), &byte, &rights, MsgFlags::empty(), None)?;
     Ok(())
 }
 
@@ -944,6 +925,7 @@ mod tests {
             );
             let user = at("user");
             let mut args = vec!["-F", "none", "-i", &user, "-o", &sshd];
+            args.extend(["-o", "ProxyUseFdpass=no"]);
             args.extend(crate::ops::ssh_opts());
             args.extend([self.user.as_str(), remote]);
             args.into_iter().map(String::from).collect()
