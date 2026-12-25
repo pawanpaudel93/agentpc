@@ -342,6 +342,7 @@ const END: u8 = 3;
 const FULL: u8 = 4;
 const SUBSECTION: u8 = 5;
 const CONFIGURATION: u8 = 7;
+const COMMAND_TO_LOADER: u8 = 8;
 const FOOTER: u8 = 0x7e;
 const ZERO: u64 = 0x02;
 const MEM_SIZE: u64 = 0x04;
@@ -400,14 +401,13 @@ struct Pages<'a> {
     file: &'a File,
     at: u64,
     held: Vec<u8>,
-    /// The end of what has been written, and so may need zeros later.
-    written: u64,
+    /// The pages that came, a bit for each.
+    came: Vec<u64>,
 }
 
 impl Pages<'_> {
     fn flush(&mut self) -> Result<()> {
         self.file.write_all_at(&self.held, self.at)?;
-        self.written = self.written.max(self.at + self.held.len() as u64);
         self.held.clear();
         Ok(())
     }
@@ -423,19 +423,29 @@ impl Pages<'_> {
         Ok(())
     }
 
-    /// A page is normally sent once, in order, but may be sent again with other contents.
     fn zero(&mut self, at: u64, len: usize) -> Result<()> {
-        if at < self.written.max(self.at + self.held.len() as u64) {
-            self.flush()?;
-            self.file.write_all_at(&vec![0; len], at)?;
-        }
+        self.flush()?;
+        self.file.write_all_at(&vec![0; len], at)?;
         Ok(())
+    }
+
+    /// Note page `n`. False if it came before: QEMU sends a page again when it changed meanwhile.
+    fn first(&mut self, n: u64) -> bool {
+        let (word, bit) = (&mut self.came[n as usize / 64], 1 << (n % 64));
+        let first = *word & bit == 0;
+        *word |= bit;
+        first
+    }
+
+    fn count(&self) -> u64 {
+        self.came.iter().map(|w| u64::from(w.count_ones())).sum()
     }
 }
 
 /// Copy the stream `from` to `to` without the pages of the memory called `name`, of `size` bytes,
 /// which go to where they belong in `ram`. QEMU loads what is left: it takes the pages it is sent
-/// and leaves the others as they are. Fails on anything it doesn't know.
+/// and leaves the others as they are. Fails on anything it doesn't know: it has to have accounted
+/// for every byte up to the first device, and for every page.
 fn split_stream(from: impl Read, name: &str, ram: &File, size: u64, to: impl Write) -> Result<()> {
     let mut s = Stream {
         from,
@@ -446,7 +456,7 @@ fn split_stream(from: impl Read, name: &str, ram: &File, size: u64, to: impl Wri
         file: ram,
         at: 0,
         held: vec![],
-        written: 0,
+        came: vec![],
     };
     ensure!(s.bytes(MAGIC.len())? == MAGIC, "not a saved VM");
     let mut page = 4096;
@@ -478,11 +488,19 @@ fn split_stream(from: impl Read, name: &str, ram: &File, size: u64, to: impl Wri
         }
     }
     let mut section = None;
+    pages.came = vec![0; (size / page).div_ceil(64) as usize];
     // Whether the last page record named the memory: the ones after it may only say "the same".
-    let mut ours = false;
+    let mut ours = None;
     let mut size_seen = false;
     // Everything up to the devices is about memory.
     while kind != FULL {
+        if kind == COMMAND_TO_LOADER {
+            // "The VM is paused, the rest follows", which QEMU says since 10.0. It has no data.
+            ensure!(s.bytes(4)? == [0, 11, 0, 0], "an unknown command");
+            s.keep()?;
+            kind = s.u8()?;
+            continue;
+        }
         let id = s.u32()?;
         match kind {
             START if section.is_none() => {
@@ -518,8 +536,9 @@ fn split_stream(from: impl Read, name: &str, ram: &File, size: u64, to: impl Wri
                 }
                 what @ (PAGE | ZERO) => {
                     if flags & CONTINUE == 0 {
-                        ours = s.name()? == name.as_bytes();
+                        ours = Some(s.name()? == name.as_bytes());
                     }
+                    let ours = ours.context("a page of nothing")?;
                     let len = page as usize;
                     if !ours {
                         s.bytes(if what == PAGE { len } else { 1 })?;
@@ -528,12 +547,15 @@ fn split_stream(from: impl Read, name: &str, ram: &File, size: u64, to: impl Wri
                     }
                     ensure!(size_seen && at < size, "a page at {at} of {size}");
                     s.drop();
+                    let first = pages.first(at / page);
                     if what == PAGE {
                         pages.put(at, len, &mut s.from)?;
                     } else {
                         ensure!(s.u8()? == 0, "a zero page that isn't");
                         s.drop();
-                        pages.zero(at, len)?;
+                        if !first {
+                            pages.zero(at, len)?;
+                        }
                     }
                 }
                 _ => bail!("memory flags {flags:#x}"),
@@ -546,7 +568,11 @@ fn split_stream(from: impl Read, name: &str, ram: &File, size: u64, to: impl Wri
             kind = s.u8()?;
         }
     }
-    ensure!(size_seen, "no memory in it");
+    // QEMU sends every page, the zero ones too. A damaged offset leaves one out.
+    ensure!(
+        size_seen && pages.count() == size / page,
+        "memory is missing"
+    );
     pages.flush()?;
     s.keep()?;
     std::io::copy(&mut s.from, &mut s.to)?;
@@ -714,6 +740,13 @@ mod tests {
         out
     }
 
+    /// Every page of the memory, as QEMU sends them: these have contents, the others are zero.
+    fn all(memory: &str, size: usize, filled: &[(usize, u8)]) -> Vec<u8> {
+        let mut out: Vec<(usize, u8)> = (0..size / PAGE_SIZE).map(|n| (n, 0)).collect();
+        filled.iter().for_each(|(at, fill)| out[*at].1 = *fill);
+        pages(memory, &out)
+    }
+
     /// Pages of `block`: the first record names it, the others say "the same".
     fn pages(block: &str, pages: &[(usize, u8)]) -> Vec<u8> {
         let mut out = vec![];
@@ -750,9 +783,9 @@ mod tests {
         // More than BLOCK in one run, a gap of zeros, a page sent again, another block between.
         let run: Vec<(usize, u8)> = (0..300).map(|n| (n, (n % 250) as u8 + 1)).collect();
         let parts = [
-            pages("pc.ram", &run),
+            all("pc.ram", size, &run),
             [
-                pages("pc.ram", &[(300, 0), (301, 0), (500, 7)]),
+                pages("pc.ram", &[(500, 7)]),
                 pages("flash", &[(0, 9)]),
                 pages("pc.ram", &[(599, 8), (3, 77), (4, 0)]),
             ]
@@ -775,17 +808,58 @@ mod tests {
     #[test]
     fn a_stream_it_does_not_know_is_refused() {
         let size = 4 * PAGE_SIZE;
-        let good = stream("pc.ram", size, &[pages("pc.ram", &[(1, 5)])], b"x");
+        let every = all("pc.ram", size, &[(1, 5)]);
+        let good = stream("pc.ram", size, std::slice::from_ref(&every), b"x");
         assert!(split_of("good", &good, size).is_ok());
         assert!(split_of("size", &good, 8 * PAGE_SIZE).is_err());
         let of = |parts: &[Vec<u8>]| stream("pc.ram", size, parts, b"x");
+        // Before the section that ends the memory, where QEMU 10 has one.
+        let command = |body: &[u8]| {
+            let at = good.len() - section(END, &word(0, EOS)).len() - 2;
+            [&good[..at], &[COMMAND_TO_LOADER], body, &good[at..]].concat()
+        };
+        assert!(split_of("newer", &command(&[0, 11, 0, 0]), size).is_ok());
         let bad = [
             ("empty", vec![]),
             ("another file", b"QFI\xfb and more, and more".to_vec()),
-            ("arm", stream("mach-virt.ram", size, &[], b"x")),
-            ("outside", of(&[pages("pc.ram", &[(4, 5)])])),
-            ("compressed", of(&[word(0, 0x100).to_vec()])),
-            ("extra", of(&[word(0, 0x200).to_vec()])),
+            (
+                "arm",
+                stream(
+                    "mach-virt.ram",
+                    size,
+                    &[all("mach-virt.ram", size, &[])],
+                    b"x",
+                ),
+            ),
+            (
+                "a page missing",
+                of(&[pages("pc.ram", &[(0, 0), (1, 5), (3, 0)])]),
+            ),
+            ("outside", of(&[every.clone(), pages("pc.ram", &[(4, 5)])])),
+            (
+                "a page of nothing",
+                of(&[word(0, ZERO | CONTINUE).to_vec(), every.clone()]),
+            ),
+            ("xbzrle", of(&[every.clone(), word(0, 0x40).to_vec()])),
+            ("a hook", of(&[every.clone(), word(0, 0x80).to_vec()])),
+            ("compressed", of(&[every.clone(), word(0, 0x100).to_vec()])),
+            ("multifd", of(&[every.clone(), word(0, 0x200).to_vec()])),
+            (
+                "a flag to come",
+                of(&[every.clone(), word(0, 0x400).to_vec()]),
+            ),
+            (
+                "two flags",
+                of(&[every.clone(), word(0, PAGE | ZERO).to_vec()]),
+            ),
+            ("another version", {
+                let mut s = good.clone();
+                let at = s.windows(4).position(|w| w == b"\x03ram").unwrap();
+                s[at + 11] = 5;
+                s
+            }),
+            ("a command it does not know", command(&[0, 9, 0, 0])),
+            ("a command with data", command(&[0, 11, 0, 1])),
             ("cut in memory", good[..good.len() - PAGE_SIZE].to_vec()),
             ("cut before the devices", good[..good.len() - 2].to_vec()),
             ("cut in a name", good[..12].to_vec()),
@@ -810,6 +884,41 @@ mod tests {
         }
     }
 
+    /// The stream says nothing of its own damage. What matters is that the memory doesn't come out
+    /// wrong for a damage in between the pages: that is refused, or left for QEMU to refuse.
+    #[test]
+    fn a_damaged_stream_never_gives_wrong_memory() {
+        let size = 20 * PAGE_SIZE;
+        let filled: Vec<(usize, u8)> = (0..20).step_by(9).map(|n| (n, n as u8 + 1)).collect();
+        let parts = [all("pc.ram", size, &filled), pages("flash", &[(0, 9)])];
+        let good = stream("pc.ram", size, &parts, b"devices");
+        let (memory, _) = split_of("sound", &good, size).unwrap();
+        for cut in (0..good.len() - 8)
+            .step_by(61)
+            .chain(good.len() - 60..good.len() - 8)
+        {
+            assert!(split_of("cut", &good[..cut], size).is_err(), "cut at {cut}");
+        }
+        // Where a page's contents are, damage can't be told, here or in QEMU.
+        let content = |at: usize| {
+            let run = |b: &u8| *b == good[at];
+            let before = good[..at].iter().rev().take_while(|b| run(b)).count();
+            before + good[at..].iter().take_while(|b| run(b)).count() >= PAGE_SIZE
+        };
+        for at in (0..good.len()).filter(|at| !content(*at)) {
+            for flip in [1 << (at % 8), 0xff] {
+                let mut bad = good.clone();
+                bad[at] ^= flip;
+                if let Ok((got, rest)) = split_of("flip", &bad, size) {
+                    assert!(got == memory, "byte {at} ^ {flip}");
+                    // QEMU gets the damage to judge.
+                    let left = stream("pc.ram", size, &[vec![], parts[1].clone()], b"devices");
+                    assert!(rest != left, "byte {at} ^ {flip} went unnoticed");
+                }
+            }
+        }
+    }
+
     /// A saved VM with 2 GB, of which one page is used.
     fn source(test: &str) -> (PathBuf, Source) {
         let dir =
@@ -818,7 +927,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let memory = memory_name(Arch::HOST);
         let state = dir.join("state");
-        let used = pages(memory, &[(9, 5)]);
+        let used = all(memory, 2 << 30, &[(9, 5)]);
         std::fs::write(&state, stream(memory, 2 << 30, &[used], b"devices")).unwrap();
         let source = Source {
             state,

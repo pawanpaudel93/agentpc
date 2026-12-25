@@ -549,6 +549,15 @@ The guest login is `agent` / `agent` for the desktop and `sudo`; SSH takes only 
   until the desktop and its control server are running, and saves the VM's memory. New VMs
   resume from that saved state instead of booting (~1 s / ~4 s instead of ~15 s / ~25 s). A
   `start` after `stop` is a normal boot; `reset` resumes a fresh copy again.
+- **Shared memory between VMs (Linux).** The saved memory is also kept as a file that new VMs map
+  copy-on-write instead of reading: a VM runs at once and takes only the memory it changes, and the
+  rest is shared by all VMs of the image. That file takes disk space about equal to the memory in use
+  (1–4 GB) per image, and per checkpoint once it has been restored; it is made with the snapshot, or in
+  the background after the first VM that lacks it. Without it (little disk space, a VM of another
+  size, a damaged file) VMs read their memory as before. A VM's memory is then in small pages, which
+  can make programs that jump around in much memory a few percent slower; a VM created with its own
+  `--memory`, or stopped and started, has its memory to itself. `AGENTPC_MAPPED_RAM=0` turns this
+  off. On a Mac it is off, as it hasn't been tried there; `AGENTPC_MAPPED_RAM=1` turns it on.
 - **Checkpoints.** A checkpoint pauses the VM for a few seconds, writes its memory to a file
   and clones its disk (a copy-on-write clone on APFS, Btrfs and XFS, so it costs nothing until the
   VM writes more; on ext4 a full copy, during which the VM is paused). Restoring resumes from them like a new VM does. Each checkpoint of a running VM
