@@ -888,9 +888,17 @@ impl RunState {
     }
 }
 
+/// How long a QEMU gets to say what its VM does. A busy one (it is loading saved memory, or hangs)
+/// must not hold up everyone who lists the VMs.
+const STATUS_LIMIT: Duration = Duration::from_secs(2);
+
 /// The VM's QMP run state, or `None` if the VM isn't up (or QMP didn't answer).
 pub fn status(inst: &Instance) -> Option<RunState> {
-    let mut q = Qmp::connect(inst).ok()?;
+    status_within(inst, STATUS_LIMIT)
+}
+
+fn status_within(inst: &Instance, limit: Duration) -> Option<RunState> {
+    let mut q = Qmp::connect_until(inst, Instant::now() + limit).ok()?;
     let r = q.execute("query-status", None).ok()?;
     r["status"].as_str().map(RunState::parse)
 }
@@ -898,7 +906,7 @@ pub fn status(inst: &Instance) -> Option<RunState> {
 /// Resume a VM that's up but not running — paused, `postmigrate`, or `io-error` left by an
 /// interrupted checkpoint. Best-effort.
 pub fn resume_if_paused(inst: &Instance) {
-    if let Some(RunState::Halted(_)) = status(inst) {
+    if let Some(RunState::Halted(_)) = status_within(inst, Duration::from_secs(60)) {
         let _ = Qmp::connect(inst).and_then(|mut q| q.execute("cont", None));
     }
 }
