@@ -34,7 +34,11 @@ const PREFIX: &str = "layer-";
 
 /// More layers than this under the disk are merged into it in the background: each costs QEMU
 /// a file, a cache and a lookup on reads, and keeps what later ones have overwritten.
-const MERGE_AT: usize = 8;
+pub const MERGE_AT: usize = 8;
+
+/// The same for a VM that was just started. A restore brings back the layers its checkpoint has,
+/// and one that is restored for each task shouldn't have them all copied each time.
+pub const MERGE_STARTED_AT: usize = 16;
 
 /// A checkpoint of a disk with this many layers waits for that merge first.
 const MOST: usize = 32;
@@ -219,12 +223,12 @@ pub fn sweep(inst: &Instance) {
     }
 }
 
-/// `sweep`, and have a running VM's QEMU merge layers if that is due.
-pub fn tidy(inst: &Instance) {
+/// `sweep`, and have a running VM's QEMU merge layers if that is due: `many` of them are too many.
+pub fn tidy(inst: &Instance, many: usize) {
     sweep(inst);
     if suited(inst)
         && inst.running()
-        && let Err(e) = Qmp::connect(inst).and_then(|mut q| merge_if_due(inst, &mut q))
+        && let Err(e) = Qmp::connect(inst).and_then(|mut q| merge_if_due(inst, &mut q, many))
     {
         log!(
             "{}: did not merge the layers of its disk ({e:#})",
@@ -234,9 +238,9 @@ pub fn tidy(inst: &Instance) {
 }
 
 /// How many of the layers `below` the disk (topmost first) to merge into it: those down to the
-/// first one a checkpoint needs, as what is under that is needed too; or all, once there are many.
-fn to_merge(below: &[(String, u64)], needed: &HashSet<String>) -> usize {
-    if below.len() >= MERGE_AT {
+/// first one a checkpoint needs, as what is under that is needed too; or all, once there are `many`.
+fn to_merge(below: &[(String, u64)], needed: &HashSet<String>, many: usize) -> usize {
+    if below.len() >= many {
         return below.len();
     }
     let own = below
@@ -249,7 +253,7 @@ fn to_merge(below: &[(String, u64)], needed: &HashSet<String>) -> usize {
 
 /// Start QEMU's job that copies layers into the disk while the guest runs, if it is due and there
 /// is room. A process of its own ends it and deletes the layers. True if a job runs.
-fn merge_if_due(inst: &Instance, q: &mut Qmp) -> Result<bool> {
+fn merge_if_due(inst: &Instance, q: &mut Qmp, many: usize) -> Result<bool> {
     let (layers, image) = below(&inst.dir, &inst.disk())?;
     if layers.is_empty() {
         return Ok(false);
@@ -270,7 +274,7 @@ fn merge_if_due(inst: &Instance, q: &mut Qmp) -> Result<bool> {
             (l, bytes)
         })
         .collect();
-    let n = to_merge(&sized, &in_checkpoints(inst)?);
+    let n = to_merge(&sized, &in_checkpoints(inst)?, many);
     let bytes: u64 = sized[..n].iter().map(|(_, bytes)| bytes).sum();
     let room = crate::instance::free_disk_bytes(&inst.dir).is_none_or(|f| f > bytes + (2 << 30));
     if n == 0 || !room {
@@ -479,7 +483,7 @@ pub fn freeze(inst: &Instance, q: Option<&mut Qmp>) -> Result<Option<Freeze>> {
             let Some(found) = active(inst, q)? else {
                 return Ok(None);
             };
-            if below(&inst.dir, &inst.disk())?.0.len() >= MOST && merge_if_due(inst, q)? {
+            if below(&inst.dir, &inst.disk())?.0.len() >= MOST && merge_if_due(inst, q, MERGE_AT)? {
                 log!("{}: merging the layers of its disk first", inst.name);
                 wait_merged(inst, q, Duration::from_secs(1800))?;
             }
@@ -892,7 +896,9 @@ mod tests {
             let named = bytes.iter().enumerate();
             named.map(|(i, b)| (i.to_string(), *b)).collect()
         };
-        let needed = |names: &[&str]| names.iter().map(|n| n.to_string()).collect();
+        let needed =
+            |names: &[&str]| -> HashSet<String> { names.iter().map(|n| n.to_string()).collect() };
+        let to_merge = |b: &[_], n: &HashSet<_>| to_merge(b, n, MERGE_AT);
         let big = WORTH_MERGING;
         assert_eq!(to_merge(&sized(&[]), &needed(&[])), 0);
         assert_eq!(to_merge(&sized(&[big]), &needed(&["0"])), 0);

@@ -1812,7 +1812,7 @@ fn boot_from(inst: &Instance, state: Option<&Path>) -> Result<String> {
     log!("{} ready in {:.1}s", inst.name, took.as_secs_f32());
     if !running {
         // What the last disk left, after a reset or restore.
-        layers::tidy(inst);
+        layers::tidy(inst, layers::MERGE_STARTED_AT);
     }
     if let Some(state) = state.filter(|_| warm && !running) {
         crate::mapped::derive_later(inst, state);
@@ -2301,7 +2301,7 @@ pub fn checkpoint(inst: &Instance, label: &str) -> Result<String> {
             inst.name
         );
     }
-    layers::tidy(inst);
+    layers::tidy(inst, layers::MERGE_AT);
     let memory = dir.join("state").is_file();
     Ok(checkpoint_saved_text(label, &inst.name, memory, &flush))
 }
@@ -2386,7 +2386,7 @@ pub fn delete_checkpoint(inst: &Instance, label: &str) -> Result<String> {
         bail!("{} has no checkpoint '{label}'", inst.name);
     }
     std::fs::remove_dir_all(&dir)?;
-    layers::tidy(inst);
+    layers::tidy(inst, layers::MERGE_AT);
     Ok(format!("deleted checkpoint {label} of {}", inst.name))
 }
 
