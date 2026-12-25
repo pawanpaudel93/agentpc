@@ -1779,6 +1779,7 @@ fn boot_from(inst: &Instance, state: Option<&Path>) -> Result<String> {
     if running {
         // Already up: a checkpoint interrupted mid-save can leave it paused. Nudge it on.
         qemu::resume_if_paused(inst);
+        layers::settle(inst);
     } else {
         // Booting instead of resuming would not help against this one.
         check_may_run(inst)?;
@@ -2191,8 +2192,8 @@ fn checkpoint_saved_text(label: &str, name: &str, memory: bool, flush: &Flush) -
 /// take no space until the VM writes more; elsewhere the disk is frozen instead (`layers`), or
 /// copied whole in the pause if the file system has no hard links. Where this Mac can't save a macOS VM's memory, the checkpoint has only its disk, and the reply says so.
 pub fn checkpoint(inst: &Instance, label: &str) -> Result<String> {
-    let _lock = inst.lock()?;
     let dir = checkpoint_dir(inst, label)?;
+    let _lock = layers::lock_unmerged(inst)?;
     // Sibling that can't be a valid label (labels never start with a dot), so `v1` and
     // `v1.2` get distinct temps — `with_extension("partial")` would collide them.
     let tmp = inst
@@ -2211,9 +2212,6 @@ pub fn checkpoint(inst: &Instance, label: &str) -> Result<String> {
         ensure_free_space(mem_gb + 2, "checkpoint")?;
     } else {
         ensure_space_to_copy(&inst.disk(), mem_gb + 2, "checkpoint")?;
-    }
-    if inst.running() {
-        qemu::end_interrupted_save(inst)?;
     }
     // Before the pause: a VM made from this checkpoint (create_vm from_checkpoint) boots cold
     // from its disk, which then has to hold what the guest still kept in its page cache.

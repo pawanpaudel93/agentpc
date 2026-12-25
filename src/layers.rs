@@ -225,8 +225,16 @@ fn in_checkpoints(inst: &Instance) -> Result<HashSet<String>> {
             Err(e) if matches!(e.kind(), NotFound | NotADirectory) => continue,
             found => found.with_context(|| format!("read {}", disk.display()))?,
         };
-        needed.extend(link_of(&disk)?);
-        needed.extend(below(&inst.dir, &disk)?.0);
+        let layers = link_of(&disk).and_then(|top| Ok((top, below(&inst.dir, &disk)?.0)));
+        let (top, under) = layers.with_context(|| {
+            let label = e.file_name();
+            format!(
+                "checkpoint {} can't be read; if that lasts, delete it",
+                label.to_string_lossy()
+            )
+        })?;
+        needed.extend(top);
+        needed.extend(under);
     }
     Ok(needed)
 }
@@ -500,24 +508,76 @@ fn holds_all_of(disk: &Path, layers: usize) -> Result<bool> {
     Ok(!map.iter().any(|e| (1..=layers as u64).contains(&from(e))))
 }
 
-/// Wait for a merge, as QEMU can't freeze a disk or save memory during one. It is never stopped: the
-/// next one would copy it all again, and again too slowly.
-fn wait_merged(inst: &Instance, q: &mut Qmp, deadline: Instant) -> Result<()> {
-    while end_copied(inst, q)? {
-        if Instant::now() > deadline {
-            let done = match merge(q)? {
-                Merge::Runs(percent) => percent,
-                _ => 100,
-            };
-            bail!(
-                "the files of {}'s disk are being merged ({done}% done), and it can't have a \
-                 checkpoint before that ends. The VM runs on; try again in a few minutes",
-                inst.name
-            );
+/// The VM's lock, once a checkpoint can be made: QEMU can't freeze a disk or save memory during a
+/// merge. Waits for one without the lock, so that the VM can be stopped meanwhile.
+pub fn lock_unmerged(inst: &Instance) -> Result<std::fs::File> {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        while suited(inst)
+            && inst.running()
+            // Anew each time, as QEMU serves one connection at a time. If it can't be asked, the
+            // caller will find out why.
+            && let Ok(mut q) = Qmp::connect(inst)
+            && merging(inst, &mut q, deadline)?
+        {
+            drop(q);
+            std::thread::sleep(Duration::from_millis(50));
         }
-        std::thread::sleep(Duration::from_millis(20));
+        let lock = inst.lock()?;
+        if !inst.running() {
+            return Ok(lock);
+        }
+        // It would refuse a merge, too.
+        crate::qemu::end_interrupted_save(inst)?;
+        if !suited(inst) {
+            return Ok(lock);
+        }
+        if !must_merge(inst, &mut Qmp::connect(inst)?, deadline)? {
+            return Ok(lock);
+        }
     }
-    Ok(())
+}
+
+/// Whether a merge still runs; an error after `deadline`. It is never stopped: the next one would
+/// copy it all again, and again too slowly.
+fn merging(inst: &Instance, q: &mut Qmp, deadline: Instant) -> Result<bool> {
+    let runs = end_copied(inst, q)?;
+    if runs && Instant::now() > deadline {
+        let done = match merge(q)? {
+            Merge::Runs(percent) => percent,
+            _ => 100,
+        };
+        bail!(
+            "the files of {}'s disk are being merged ({done}% done), and it can't have a \
+             checkpoint before that ends. The VM runs on; try again in a few minutes",
+            inst.name
+        );
+    }
+    Ok(runs)
+}
+
+/// Whether a checkpoint has to wait for a merge: one that runs, or one started here because there
+/// are too many layers. With the VM's lock held, none starts after this.
+fn must_merge(inst: &Instance, q: &mut Qmp, deadline: Instant) -> Result<bool> {
+    if merging(inst, q, deadline)? {
+        return Ok(true);
+    }
+    if settled(inst, q)?.is_none() || below(&inst.dir, &inst.disk())?.0.len() < MOST {
+        return Ok(false);
+    }
+    if Instant::now() > deadline {
+        bail!("the files of {}'s disk could not be merged", inst.name);
+    }
+    log!("{}: merging the files of its disk first", inst.name);
+    if !merge_if_due(inst, q, MERGE_AT)? {
+        bail!(
+            "{}'s disk is made of {MOST} files, which have to be merged before another \
+             checkpoint, but there is no room for that now, or another VM's are being \
+             merged. Free disk space (deleting checkpoints helps) or try again later",
+            inst.name
+        );
+    }
+    Ok(true)
 }
 
 /// The drive of a running VM that is its disk, and the layer it writes to.
@@ -549,6 +609,15 @@ fn settled(inst: &Instance, q: &mut Qmp) -> Result<Option<Active>> {
         point_disk_at(inst, &active.layer)?;
     }
     Ok(found)
+}
+
+/// `settled` for a VM that an operation finds running. Call it with the VM's lock held.
+pub fn settle(inst: &Instance) {
+    if suited(inst)
+        && let Err(e) = Qmp::connect(inst).and_then(|mut q| settled(inst, &mut q))
+    {
+        log!("{}: could not look at its disk ({e:#})", inst.name);
+    }
 }
 
 /// The name of the qcow2 node that is the file `path`: one QEMU found under the disk when it started,
@@ -585,27 +654,14 @@ pub struct Freeze {
 }
 
 /// Prepare to freeze the disk. For a VM that is down (`q` is None) this is all there is to do; one
-/// that runs has to `switch`. None if the disk can only be copied.
+/// that runs has to `switch`, and its lock to be from `lock_unmerged`. None if the disk can only be
+/// copied.
 pub fn freeze(inst: &Instance, q: Option<&mut Qmp>) -> Result<Option<Freeze>> {
     let (layer, device) = match q {
         Some(q) => {
-            let deadline = Instant::now() + WAIT;
-            wait_merged(inst, q, deadline)?;
             let Some(found) = settled(inst, q)? else {
                 return Ok(None);
             };
-            if below(&inst.dir, &inst.disk())?.0.len() >= MOST {
-                log!("{}: merging the files of its disk first", inst.name);
-                if !merge_if_due(inst, q, MERGE_AT)? {
-                    bail!(
-                        "{}'s disk is made of {MOST} files, which have to be merged before another \
-                         checkpoint, but there is no room for that now, or another VM's are being \
-                         merged. Free disk space (deleting checkpoints helps) or try again later",
-                        inst.name
-                    );
-                }
-                wait_merged(inst, q, deadline)?;
-            }
             (found.layer, Some(found.device))
         }
         None => {
@@ -1152,6 +1208,10 @@ mod tests {
 
         /// As `ops::checkpoint` makes one.
         fn checkpoint(&mut self, inst: &Instance, label: &str) -> Result<()> {
+            let deadline = Instant::now() + WAIT;
+            while must_merge(inst, &mut self.q, deadline)? {
+                std::thread::sleep(Duration::from_millis(5));
+            }
             let frozen = freeze(inst, Some(&mut self.q))?.context("no layers")?;
             frozen.switch(inst, &mut self.q)?;
             let dir = inst.dir.join("checkpoints").join(label);
@@ -1161,7 +1221,10 @@ mod tests {
         }
 
         fn merged(&mut self, inst: &Instance) {
-            wait_merged(inst, &mut self.q, Instant::now() + Duration::from_secs(60)).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while merging(inst, &mut self.q, deadline).unwrap() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
         }
     }
 
