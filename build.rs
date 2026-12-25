@@ -10,7 +10,7 @@ fn main() {
         // Only macOS hosts run QEMU on Apple's Hypervisor framework.
         Ok("macos") => compile(
             "src/hvf_tso.c",
-            Command::new(compiler())
+            compiler()
                 .args(["-dynamiclib", "-O2", "-arch", "arm64"])
                 .args(["-mmacosx-version-min=12.0", "-framework", "Hypervisor"])
                 .arg("-o")
@@ -18,7 +18,7 @@ fn main() {
         ),
         Ok("linux") => compile(
             "src/hugemem.c",
-            Command::new(compiler())
+            compiler()
                 .args(["-shared", "-nostdlib", "-ffreestanding", "-fPIC", "-O2"])
                 .args(["-fno-stack-protector", "-fvisibility=hidden", "-o"])
                 .arg(out.join("hugemem.so")),
@@ -28,16 +28,23 @@ fn main() {
 }
 
 /// The C compiler for the target: a cross build (cargo-zigbuild) names it in `CC_<target>`.
-fn compiler() -> String {
+fn compiler() -> Command {
     let target = env::var("TARGET").unwrap().replace('-', "_");
     for name in [format!("CC_{target}"), "CC".into()] {
         // A different one must rebuild the library.
         println!("cargo:rerun-if-env-changed={name}");
         if let Ok(cc) = env::var(name) {
-            return cc;
+            // It may come with arguments, or be `ccache cc`.
+            if PathBuf::from(&cc).is_file() {
+                return Command::new(cc);
+            }
+            let mut words = cc.split_whitespace();
+            let mut command = Command::new(words.next().unwrap_or("cc"));
+            command.args(words);
+            return command;
         }
     }
-    "cc".into()
+    Command::new("cc")
 }
 
 fn compile(source: &str, cc: &mut Command) {

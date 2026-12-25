@@ -183,14 +183,16 @@ pub fn hvf_tso_path() -> PathBuf {
     library_path("hvf-tso", "dylib", HVF_TSO)
 }
 
-/// The TSO library on disk, written on first use.
+/// The TSO library on disk.
 fn hvf_tso() -> Result<PathBuf> {
     write_library(hvf_tso_path(), HVF_TSO)
 }
 
+/// Written on first use, and again if the file isn't whole: that would crash each QEMU it is
+/// loaded into.
 fn write_library(path: PathBuf, library: &[u8]) -> Result<PathBuf> {
     let dir = path.parent().context("library path has no parent")?;
-    if !path.is_file() {
+    if !std::fs::read(&path).is_ok_and(|there| there == library) {
         std::fs::create_dir_all(dir)?;
         // Per-process temp: parallel launches must not write into each other's file.
         let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
@@ -1266,6 +1268,20 @@ mod tests {
         for odd in ["/my home/a.so", "/a:b/a.so", "/$x/a.so"] {
             assert_eq!(preload(Path::new(odd), None), None);
         }
+    }
+
+    #[test]
+    fn a_damaged_library_is_written_again() {
+        let dir = std::env::temp_dir().join(format!("agentpc-library-{}", std::process::id()));
+        let path = dir.join("lib/a.so");
+        for there in [None, Some(&b"who"[..]), Some(b"wrong")] {
+            if let Some(there) = there {
+                std::fs::write(&path, there).unwrap();
+            }
+            super::write_library(path.clone(), b"whole").unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), b"whole");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// `hugemem.c` in a process of its own: this one again, running only `hugemem_covers_holes`.
