@@ -21,6 +21,7 @@ mod registry;
 mod screen;
 mod setup;
 mod shared_ssh;
+mod untar;
 mod update;
 mod viewer;
 mod vz;

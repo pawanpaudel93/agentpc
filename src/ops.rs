@@ -94,7 +94,7 @@ pub fn upload(inst: &Instance, host: &Path, guest: &str) -> Result<String> {
         let name = last_component(&host.to_string_lossy()).to_string();
         let unpack = guest_command(inst, &crate::guest::unpack_folder(guest, &name));
         pipe(pack, unpack)?;
-    } else if !upload_new_folder(inst, host, guest)? {
+    } else if !upload_folder(inst, host, guest)? {
         scp(
             inst,
             &host.to_string_lossy(),
@@ -109,23 +109,21 @@ pub fn upload(inst: &Instance, host: &Path, guest: &str) -> Result<String> {
 }
 
 /// Upload a folder to a Linux guest as one stream, where `scp -r` waits for the guest several
-/// times per file. Only as a new folder: scp has its own ways with what is there already. Like
-/// scp, it copies what links lead to. False if this copy is one for scp.
-fn upload_new_folder(inst: &Instance, host: &Path, guest: &str) -> Result<bool> {
-    // `~name`, another user's home folder, is scp's to find.
-    let other_home = guest.starts_with('~') && guest != "~" && !guest.starts_with("~/");
+/// times per file. Like scp, it copies what links lead to, and into a folder that is there
+/// already. False if this copy is one for scp.
+fn upload_folder(inst: &Instance, host: &Path, guest: &str) -> Result<bool> {
     if inst.os == Os::Windows
-        || other_home
+        || other_home(guest)
         || !host.is_dir()
-        || !Path::new("/usr/bin/tar").exists()
+        || !have_tar()
         || links_loop(host, &[])
     {
         return Ok(false);
     }
     let name = last_component(&host.to_string_lossy()).to_string();
-    let unpack = guest_command(inst, &crate::guest::unpack_new_folder(guest, &name));
+    let unpack = guest_command(inst, &crate::guest::merge_folder(guest, &name));
     match pipe(pack_followed(host), unpack) {
-        Err(e) if e.to_string().contains(crate::guest::FOLDER_EXISTS) => Ok(false),
+        Err(e) if e.to_string().contains(crate::guest::FOR_SCP) => Ok(false),
         copied => copied.map(|()| true),
     }
 }
@@ -146,16 +144,25 @@ fn links_loop(dir: &Path, above: &[(u64, u64)]) -> bool {
         })
 }
 
+/// Whether `guest` is under `~name`, another user's home folder, which is scp's to find.
+fn other_home(guest: &str) -> bool {
+    guest.starts_with('~') && guest != "~" && !guest.starts_with("~/")
+}
+
+fn have_tar() -> bool {
+    Path::new("/usr/bin/tar").exists()
+}
+
 /// A tar of what is in the folder `host`, with what its links lead to in their place.
 fn pack_followed(host: &Path) -> Command {
     let mut c = if crate::host::MACOS {
         local_tar()
     } else {
         // GNU tar's exit code 1 is for a file that changed while it was read, which scp doesn't
-        // mind, but also for one it left out: a link that leads nowhere.
+        // mind, but also for one it left out, a link that leads nowhere, or filled up with zeros.
         const PACK: &str = r#"exec 3>&1; said=$(LC_ALL=C /usr/bin/tar "$@" 2>&1 >&3); c=$?
             printf '%s\n' "$said" >&2; [ $c = 1 ] || exit $c
-            case $said in *"File removed before"*) exit 1 ;; esac"#;
+            case $said in *"File removed before"*|*"File shrank"*) exit 1 ;; esac"#;
         let mut c = Command::new("sh");
         c.args(["-c", PACK, "tar", "--hard-dereference"]);
         c
@@ -175,7 +182,7 @@ pub fn download(inst: &Instance, guest: &str, host: &Path) -> Result<String> {
             &dest,
             &crate::instance::cache_dir(),
         )?);
-    } else {
+    } else if !receive(inst, guest, host)? {
         scp(
             inst,
             &format!("agent@127.0.0.1:{guest}"),
@@ -187,6 +194,78 @@ pub fn download(inst: &Instance, guest: &str, host: &Path) -> Result<String> {
         inst.name,
         host.display()
     ))
+}
+
+/// Copy a file or folder out of a Linux guest as one stream, where `scp -r` waits for the guest
+/// several times per file, with the result scp has. False if this copy is one for scp.
+fn receive(inst: &Instance, guest: &str, host: &Path) -> Result<bool> {
+    if !inst.os.is_linux() || other_home(guest) {
+        return Ok(false);
+    }
+    receive_from(
+        guest_command(inst, &crate::guest::send(guest)),
+        last_component(guest),
+        host,
+    )
+}
+
+/// `receive`, from the command that runs `guest::send`; `name` is what is copied.
+fn receive_from(mut send: Command, name: &str, host: &Path) -> Result<bool> {
+    let mut child = send
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("start the copy")?;
+    let mut out = child.stdout.take().context("the copy has no output")?;
+    let said = read_aside(child.stderr.take().context("the copy has no errors")?);
+    let written = write_received(&mut out, &folder_target(host, name));
+    // Ends the sender when it isn't done.
+    drop(out);
+    let status = child.wait().context("wait for the copy")?;
+    let said = said.join().unwrap_or_default();
+    let said = String::from_utf8_lossy(&said).trim().to_string();
+    match written {
+        Ok(false) if status.code() == Some(3) => Ok(false),
+        // What stopped it here comes first: the sender only sees its pipe close.
+        Err(e) if !said.is_empty() && !status.success() => bail!("copy failed: {e:#}; {said}"),
+        Err(e) => bail!("copy failed: {e:#}"),
+        Ok(true) if status.success() => Ok(true),
+        Ok(_) => bail!("copy failed: {said}"),
+    }
+}
+
+/// Write what `guest::send` sends to `dest`. False if it sent nothing.
+fn write_received(from: impl std::io::Read, dest: &Path) -> Result<bool> {
+    use std::io::{BufRead, Read};
+    let mut from = std::io::BufReader::with_capacity(1 << 18, from);
+    let mut line = Vec::new();
+    from.by_ref().take(32).read_until(b'\n', &mut line)?;
+    let line = String::from_utf8_lossy(&line);
+    let line = line.trim_end_matches('\n');
+    if line == "folder" {
+        crate::untar::unpack(&mut from, dest)?;
+        return Ok(true);
+    }
+    let Some(mode) = line.strip_prefix("file ") else {
+        return Ok(false);
+    };
+    let mode = u32::from_str_radix(mode, 8).context("the VM's reply is not a file")?;
+    let mut to = crate::untar::create(dest, mode)?;
+    std::io::copy(&mut from, &mut to)
+        .map_err(anyhow::Error::from)
+        .and_then(|size| crate::untar::end_at(&to, size))
+        .with_context(|| format!("write {}", dest.display()))?;
+    Ok(true)
+}
+
+/// Read all of `from` while something else is waited for.
+fn read_aside(mut from: impl std::io::Read + Send + 'static) -> std::thread::JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        let mut s = Vec::new();
+        let _ = from.read_to_end(&mut s);
+        s
+    })
 }
 
 /// What `guest::is_folder` found. ssh's own failure is no answer: taken for "a file", it would
@@ -395,14 +474,7 @@ fn pipe(mut from: Command, mut to: Command) -> Result<()> {
         .spawn()
         .context("start the copy")?;
     let out = from.stdout.take().context("the copy has no output")?;
-    let sender = std::thread::spawn({
-        let mut err = from.stderr.take().context("the copy has no errors")?;
-        move || {
-            let mut s = Vec::new();
-            let _ = std::io::Read::read_to_end(&mut err, &mut s);
-            s
-        }
-    });
+    let sender = read_aside(from.stderr.take().context("the copy has no errors")?);
     let received = to
         .stdin(out)
         .stdout(Stdio::null())
@@ -3066,6 +3138,115 @@ mod tests {
             let e = pipe(pack_followed(&from), unpack()).unwrap_err();
             assert!(e.to_string().contains("dangling"), "{e}");
         }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// tar fills up what a file that shrinks lacks, with zeros: no copy of it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_file_that_shrinks_while_it_is_copied_is_an_error() {
+        let dir = std::env::temp_dir().join(format!("agentpc-shrink-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("d")).unwrap();
+        let log = dir.join("d/log");
+        // Once tar has begun with the file, and waits for its reader.
+        let shrink = format!("head -c 20000; truncate -s 1000 '{}'; cat", log.display());
+        let reader = || {
+            let mut c = Command::new("sh");
+            c.args(["-c", &shrink]);
+            c
+        };
+        let mut send = Command::new("bash");
+        send.args(["-c", &crate::guest::send(&dir.join("d").to_string_lossy())]);
+        for from in [send, pack_followed(&dir.join("d"))] {
+            std::fs::write(&log, vec![b'x'; 5_000_000]).unwrap();
+            let e = pipe(from, reader()).unwrap_err().to_string();
+            assert!(e.contains("shrank"), "{e}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// `guest::send`, run by a local bash in place of the VM's.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_copy_from_a_linux_vm_is_what_scp_makes_of_it() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = std::env::temp_dir().join(format!("agentpc-receive-{}", std::process::id()));
+        let (vm, here) = (dir.join("vm"), dir.join("here"));
+        std::fs::create_dir_all(vm.join("d/deep/empty")).unwrap();
+        std::fs::create_dir_all(&here).unwrap();
+        let long = "n".repeat(200);
+        let big: Vec<u8> = (0..700_000u32).map(|i| i as u8).collect();
+        std::fs::write(vm.join("d/deep").join(&long), &big).unwrap();
+        std::fs::write(vm.join("d/run me"), "#!").unwrap();
+        std::fs::write(vm.join("d/fixed"), "f").unwrap();
+        for (f, mode) in [("d/run me", 0o755), ("d/fixed", 0o444)] {
+            let mode = std::fs::Permissions::from_mode(mode);
+            std::fs::set_permissions(vm.join(f), mode).unwrap();
+        }
+        symlink("../d/fixed", vm.join("d/link")).unwrap();
+        let get = |what: &str, to: &Path| {
+            let mut c = Command::new("bash");
+            c.args(["-c", &crate::guest::send(what)]).current_dir(&vm);
+            c.env("HOME", &vm);
+            receive_from(c, last_component(what), to)
+        };
+        // Into a folder that is there, over that copy, and under a new name.
+        for (what, to, made) in [
+            ("d", here.clone(), "d"),
+            ("~/d/", here.clone(), "d"),
+            ("~/d", here.join("new"), "new"),
+        ] {
+            assert!(get(what, &to).unwrap(), "{what}");
+            let made = here.join(made);
+            assert!(std::fs::read(made.join("deep").join(&long)).unwrap() == big);
+            assert!(made.join("deep/empty").is_dir());
+            assert!(!made.join("link").is_symlink());
+            assert_eq!(std::fs::read_to_string(made.join("link")).unwrap(), "f");
+            let mode = |f| made.join(f).metadata().unwrap().permissions().mode();
+            assert_eq!(
+                (mode("run me") & 0o700, mode("fixed") & 0o700),
+                (0o700, 0o600)
+            );
+        }
+        // One file, into the folder and over another file.
+        for to in [here.clone(), here.join("run me")] {
+            assert!(get("d/run me", &to).unwrap());
+            let mode = here.join("run me").metadata().unwrap().permissions().mode();
+            assert_eq!(mode & 0o700, 0o700);
+        }
+        assert!(get(&format!("d/deep/{long}"), &here.join("run me")).unwrap());
+        assert!(std::fs::read(here.join("run me")).unwrap() == big);
+        // A shorter one leaves nothing of the longer.
+        assert!(get("d/fixed", &here.join("run me")).unwrap());
+        assert_eq!(std::fs::read(here.join("run me")).unwrap(), b"f");
+        std::fs::write(here.join("d/fixed"), "longer").unwrap();
+        assert!(get("d", &here).unwrap());
+        assert_eq!(std::fs::read(here.join("d/fixed")).unwrap(), b"f");
+        // What only scp can explain, or find.
+        for what in ["nothing", "d/*", "/dev/null"] {
+            assert!(!get(what, &here).unwrap(), "{what}");
+        }
+        // Nor a folder that following its links never gets out of.
+        std::fs::create_dir_all(vm.join("loop/a")).unwrap();
+        symlink("..", vm.join("loop/a/up")).unwrap();
+        assert!(!get("loop", &here).unwrap());
+        // A device or a pipe is left out, and the rest copied.
+        std::fs::create_dir(vm.join("units")).unwrap();
+        symlink("/dev/null", vm.join("units/masked.service")).unwrap();
+        let fifo = Command::new("mkfifo").arg(vm.join("units/a")).status();
+        assert!(fifo.unwrap().success());
+        std::fs::write(vm.join("units/real"), "unit").unwrap();
+        assert!(get("units", &here).unwrap());
+        assert_eq!(std::fs::read(here.join("units/real")).unwrap(), b"unit");
+        assert_eq!(std::fs::read_dir(here.join("units")).unwrap().count(), 1);
+        // A link that leads nowhere is an error, and no folder to copy to another.
+        symlink("nowhere", vm.join("d/dangling")).unwrap();
+        let e = get("d", &here).unwrap_err().to_string();
+        assert!(e.contains("dangling"), "{e}");
+        let e = get("d/fixed", &here.join("no/such"))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("no/such"), "{e}");
         std::fs::remove_dir_all(dir).unwrap();
     }
 

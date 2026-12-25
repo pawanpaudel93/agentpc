@@ -1,5 +1,5 @@
 //! Guest-side scripts for checkpoint_vm's flush, for create_vm(from_checkpoint)'s job-record
-//! cleanup, for copying folders, for the viewer's paste, and for what every
+//! cleanup, for copying files and folders, for the viewer's paste, and for what every
 //! start sets in the guest (clock, time zone, FEX). No `crate::` dependencies, so tests/guest.rs runs them for real (bash, and pwsh when
 //! this machine has it). The Windows ones are raw PowerShell 5.1: `ops::windows_command` wraps
 //! them for the guest's SSH shell.
@@ -49,15 +49,66 @@ pub fn unpack_folder(guest: &str, name: &str) -> String {
     )
 }
 
-/// What `unpack_new_folder` says when the folder is there already.
-pub const FOLDER_EXISTS: &str = "AGENTPC_FOLDER_EXISTS";
+/// What `merge_folder` says when a copy is one for scp.
+pub const FOR_SCP: &str = "AGENTPC_FOR_SCP";
 
-/// `unpack_folder`, but only as a new folder, and with the files' times as scp leaves them.
-pub fn unpack_new_folder(guest: &str, name: &str) -> String {
+/// `unpack_folder` for a Linux guest, with the result `scp -r` has there: the files' times are
+/// of the copy, and one that is there already is written in place, with its own permissions.
+/// tar would replace it, so into an existing folder it unpacks apart, and the files are written
+/// from there. Where scp would write through a link to a folder, or say why it can't write, it
+/// leaves the copy to scp, before anything is written.
+pub fn merge_folder(guest: &str, name: &str) -> String {
     format!(
-        r#"{}; n={}; if [ -d "$p" ] && [ -n "$n" ]; then p=$p/$n; fi; if [ -e "$p" ] || [ -L "$p" ]; then echo {FOLDER_EXISTS} >&2; exit 1; fi; mkdir "$p" && {GUEST_TAR} -xmf - -C "$p""#,
+        r#"{}; n={}; if [ -d "$p" ] && [ -n "$n" ]; then p=$p/$n; fi
+if [ ! -e "$p" ] && [ ! -L "$p" ]; then mkdir "$p" && {GUEST_TAR} -xmf - -C "$p"; exit; fi
+for_scp() {{ echo {FOR_SCP} >&2; exit 1; }}
+[ -d "$p" ] && [ -w "$p" ] && t=$(mktemp -d /var/tmp/agentpc-copy.XXXXXXXX) || for_scp
+trap 'chmod -R u+rwx "$t"; rm -rf "$t"' EXIT
+{GUEST_TAR} -xmf - -C "$t" || for_scp
+case $p in /*) ;; *) p=$PWD/$p ;; esac
+there=()
+while IFS= read -r -d '' e; do
+  to=$p/${{e#?/}}
+  if [[ $e = d/* && ! -L $to && -d $to && -w $to && -x $to ]] || [[ ! -e $to && ! -L $to ]]; then continue; fi
+  [[ $e = f/* && -f $to && -w $to ]] || for_scp
+  there+=("${{e#f/}}")
+done < <(find "$t" -mindepth 1 \( -type d -o -type f \) -printf '%y/%P\0' -o -delete)
+if [ ${{#there[@]}} -gt 0 ] && command -v perl >/dev/null; then
+  (cd "$t" && printf '%s\0' "${{there[@]}}" | P=$p perl -n0e '{OVERWRITE}') || exit 1
+fi
+cp -r "$t/." "$p""#,
         set_path(guest),
         quote(name)
+    )
+}
+
+/// Perl: write each file it is told of over the one of that name in $P, and delete it here.
+/// `cp` empties the old one first, which makes ext4 write each new one to disk when it's closed
+/// (about ten times slower). It does the ones left, or all without a perl.
+const OVERWRITE: &str = r#"use Fcntl; chomp; $to = "$ENV{P}/$_";
+sysopen(my $in, $_, O_RDONLY) && sysopen(my $out, $to, O_WRONLY) or die "$to: $!\n";
+while ($n = sysread($in, $b, 1 << 18) // die "$_: $!\n") {
+  for ($o = 0; $o < $n; $o += $w) { $w = syswrite($out, $b, $n - $o, $o) // die "$to: $!\n" }
+}
+truncate($out, -s $in) && close $out or die "$to: $!\n"; unlink"#;
+
+/// Bash, on a Linux guest: a file or folder as `scp -r` would read it, following links. First
+/// says which: `folder`, then a tar of what is in it, or `file <permissions>`, then its content.
+/// Exits 3, having said nothing, for anything else, which scp can say more about.
+pub fn send(guest: &str) -> String {
+    // GNU tar's exit code 1 is for a file that changed while it was read, which scp doesn't
+    // mind, but also for one it left out, a link that leads nowhere, or filled up with zeros.
+    // Links that lead back to a folder above them it would follow for ever.
+    format!(
+        r#"{}; if [ -d "$p" ]; then
+if LC_ALL=C find -L "$p" -false 2>&1 | grep -q 'File system loop'; then exit 3; fi
+echo folder; exec 3>&1
+said=$({GUEST_TAR} --format=gnu --hard-dereference -chf - -C "$p" . 2>&1 >&3); c=$?
+printf '%s\n' "$said" >&2; [ $c = 1 ] || exit $c
+case $said in *"File removed before"*|*"File shrank"*) exit 1 ;; esac
+elif [ -f "$p" ] && [ -r "$p" ]; then stat -L -c 'file %a' -- "$p" && exec cat -- "$p"
+else exit 3; fi"#,
+        set_path(guest)
     )
 }
 
