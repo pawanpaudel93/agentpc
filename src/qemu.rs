@@ -297,8 +297,9 @@ pub fn start_resumed(inst: &Instance, state: &Path) -> Result<()> {
         Some(Ok(q)) => q,
         None => load(inst, state, None)?,
         Some(Err(e)) => {
-            // QEMU ends when it can't load something.
-            let ended = !inst.running();
+            // QEMU ends when it can't load something, just after its last word.
+            let soon = Instant::now() + Duration::from_secs(1);
+            let ended = wait_until(&|| inst.running(), soon);
             log!(
                 "{}: mapping its saved memory failed ({e:#}); reading it instead",
                 inst.name
