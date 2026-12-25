@@ -124,6 +124,9 @@ pub const CLOCK_FAILED: &str = "agentpc-failed: clock";
 pub const ZONE_FAILED: &str = "agentpc-failed: zone";
 pub const FEX_FAILED: &str = "agentpc-failed: fex";
 
+/// Printed by a ready guest that wants the time, on a line of its own.
+pub const TIME_WANTED: &str = "agentpc-time?";
+
 /// Printed before the Windows name the guest found for the Mac's time zone.
 pub const ZONE_NAME: &str = "agentpc-zone: ";
 
@@ -133,12 +136,14 @@ pub fn said_lines(said: &str) -> impl Iterator<Item = &str> {
         .map(|l| l.trim_start_matches('\u{feff}').trim())
 }
 
-/// `ops::settle_guest`'s script for a Linux guest. Every step runs, and the exit code is 0.
-pub fn linux_settle(ms: u128, zone: Option<&str>, fex: Option<&str>) -> String {
+/// `ops::ready_and_settled`'s script for a Linux guest. If `ready` succeeds, it asks for the time
+/// (`TIME_WANTED`) and settles the guest (see `ops::settle_guest`) with the one that comes back on
+/// standard input, in seconds since 1970; every step runs, and the exit code is 0. Else it
+/// exits with 1.
+pub fn linux_settle(ready: &str, zone: Option<&str>, fex: Option<&str>) -> String {
     let mut s = format!(
-        "sudo date -s @{}.{:03} >/dev/null || echo '{CLOCK_FAILED}'",
-        ms / 1000,
-        ms % 1000
+        "{ready} || exit 1; echo '{TIME_WANTED}'; IFS= read -r t; \
+         sudo date -s \"@$t\" >/dev/null || echo '{CLOCK_FAILED}'"
     );
     if let Some(mode) = fex {
         s += &format!("; sudo /usr/local/sbin/agentpc-fex-tso {mode} >&2 || echo '{FEX_FAILED}'");
@@ -149,7 +154,7 @@ pub fn linux_settle(ms: u128, zone: Option<&str>, fex: Option<&str>) -> String {
     s
 }
 
-/// The same for a macOS guest.
+/// `ops::settle_guest`'s script for a macOS guest, the same without the question.
 pub fn macos_settle(ms: u128, zone: Option<&str>) -> String {
     let mut s = format!(
         "sudo date -f %s {} >/dev/null || echo '{CLOCK_FAILED}'",

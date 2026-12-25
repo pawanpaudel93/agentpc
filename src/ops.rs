@@ -1,8 +1,8 @@
 //! Instance lifecycle shared by the CLI and the MCP gateway.
 
 use crate::guest::{
-    CLOCK_FAILED, FEX_FAILED, ZONE_FAILED, ZONE_NAME, linux_settle, macos_settle, said_lines,
-    windows_settle,
+    CLOCK_FAILED, FEX_FAILED, TIME_WANTED, ZONE_FAILED, ZONE_NAME, linux_settle, macos_settle,
+    said_lines, windows_settle,
 };
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -700,6 +700,14 @@ pub const MACOS_CUA_DRIVER: &str = "/Applications/CuaDriver.app/Contents/MacOS/c
 pub const MACOS_SESSION_ENV: &str =
     "LANG=en_US.UTF-8 PATH=/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:$PATH";
 
+/// What succeeds in a Linux guest whose desktop session is up, with its control server.
+fn linux_ready() -> String {
+    format!(
+        "test -f /var/lib/cloud/agent-ready && pgrep -x xfce4-session >/dev/null && \
+         {LINUX_SESSION_ENV} ~/.local/bin/cua-driver --version >/dev/null"
+    )
+}
+
 /// Desktop session up and its control server answering. Errs when it never will be.
 pub fn ready(inst: &Instance) -> Result<bool> {
     match inst.os {
@@ -737,15 +745,9 @@ else {{ 'missing' }}"#
         }
         // Bounded like the Windows probe: a guest whose probe hangs while SSH stays up must
         // not hold boot (and the VM's lock) past its timeout.
-        Os::Ubuntu | Os::Arch => Ok(ssh_within(
-            inst,
-            &format!(
-                "test -f /var/lib/cloud/agent-ready && pgrep -x xfce4-session >/dev/null && \
-                 {LINUX_SESSION_ENV} ~/.local/bin/cua-driver --version"
-            ),
-            Duration::from_secs(20),
-        )
-        .is_some_and(|o| o.status.success())),
+        Os::Ubuntu | Os::Arch => {
+            Ok(ssh_within(inst, &linux_ready(), READY_LIMIT).is_some_and(|o| o.status.success()))
+        }
         // The driver runs in the logged-in desktop, so its daemon answering says both are up.
         Os::Macos => Ok(ssh_within(
             inst,
@@ -800,11 +802,18 @@ fn feed_within(cmd: &mut Command, input: Option<&[u8]>, limit: Duration) -> Opti
             let _ = stdin.write_all(&input);
         });
     }
+    wait_within(child, limit)
+}
+
+/// Wait for `child` to exit, killing it after `limit`; None if it didn't finish.
+fn wait_within(mut child: std::process::Child, limit: Duration) -> Option<Output> {
     let start = Instant::now();
     loop {
         match child.try_wait() {
             Ok(Some(_)) => return child.wait_with_output().ok(),
-            Ok(None) if start.elapsed() < limit => std::thread::sleep(Duration::from_millis(10)),
+            Ok(None) if start.elapsed() < limit => std::thread::sleep(
+                (start.elapsed() / 10).clamp(Duration::from_millis(1), Duration::from_millis(10)),
+            ),
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -891,18 +900,24 @@ pub fn old_windows_image(inst: &Instance) -> String {
 
 /// Wait for a VM that was just booted (cold) to become usable.
 pub fn wait_ready(inst: &Instance, timeout: Duration) -> Result<Duration> {
-    wait_usable(inst, timeout, false)
+    wait_usable(inst, timeout, false, || ready(inst))
 }
 
-/// `wait_ready`; `warm` says the guest should answer already (it was resumed, or was up).
-fn wait_usable(inst: &Instance, timeout: Duration, warm: bool) -> Result<Duration> {
+/// `wait_ready`; `warm` says the guest should answer already (it was resumed, or was up), and
+/// `ready` asks it.
+fn wait_usable(
+    inst: &Instance,
+    timeout: Duration,
+    warm: bool,
+    ready: impl FnMut() -> Result<bool>,
+) -> Result<Duration> {
     let start = Instant::now();
     let watched = inst.pid().map(|pid| qemu::watch(pid, || inst.running()));
     let took = poll_ready(
         timeout,
         warm,
         |limit| ssh_greets(inst.ssh_port(), limit),
-        || ready(inst),
+        ready,
         || watched.as_ref().map_or_else(|| inst.running(), |up| up()),
     )?;
     match took {
@@ -1663,31 +1678,54 @@ fn boot_from(inst: &Instance, state: Option<&Path>) -> Result<String> {
         }
     }
     // The viewer is a convenience; a download or start failure must not fail the boot.
-    if let Err(e) = viewer::ensure_running() {
+    let (viewer, took) = std::thread::scope(|s| {
+        let viewer = s.spawn(viewer::ensure_running);
+        let took = wait_settled(inst, untouched, warm, running);
+        (viewer.join(), took)
+    });
+    if let Ok(Err(e)) = viewer {
         log!("{}: viewer unavailable ({e:#})", inst.name);
     }
+    let took = took?;
+    log!("{} ready in {:.1}s", inst.name, took.as_secs_f32());
+    Ok(info(inst) + &note + &macos_notes(inst))
+}
+
+/// Wait until a VM that was started (or was `running`) is usable and has what it needs from this
+/// computer (see `settle_guest`). A failure of the latter is only logged.
+fn wait_settled(inst: &Instance, untouched: bool, warm: bool, running: bool) -> Result<Duration> {
     let limit = Duration::from_secs(inst.os.boot_timeout());
+    if matches!(inst.os, Os::Ubuntu | Os::Arch) {
+        let mut settled = None;
+        let took = wait_usable(inst, limit, warm, || {
+            settled = once_more(|| ready_and_settled(inst, untouched));
+            Ok(settled.is_some())
+        })?;
+        if let Some(Err(e)) = settled {
+            log!("{}: {e}", inst.name);
+        }
+        return Ok(took);
+    }
     let (took, settled) = if warm && !running {
         // A resumed guest usually answers at once: ask both at the same time. One that took
         // longer has a clock that is behind by as much, so it is set again.
         std::thread::scope(|s| {
             let settled = s.spawn(|| {
                 let start = Instant::now();
-                settle_guest(inst, untouched, Duration::from_secs(20)).is_ok()
+                settle_guest(inst, untouched, READY_LIMIT).is_ok()
                     && start.elapsed() < Duration::from_secs(2)
             });
-            let took = wait_usable(inst, limit, warm);
+            let took = wait_usable(inst, limit, warm, || ready(inst));
             (took, settled.join().unwrap_or(false))
         })
     } else {
-        (wait_usable(inst, limit, warm), false)
+        (wait_usable(inst, limit, warm, || ready(inst)), false)
     };
     let took = took?;
     if !settled && let Err(e) = settle_guest(inst, untouched, SETTLE_LIMIT) {
         log!("{}: {e}", inst.name);
     }
-    log!("{} ready in {:.1}s", inst.name, took.as_secs_f32());
-    Ok(info(inst) + &note + &macos_notes(inst))
+    Ok(took)
 }
 
 /// What the reply says when a saved memory couldn't be used: of an image's snapshot only the
@@ -2167,60 +2205,193 @@ fn settle_guest(
     untouched: bool,
     limit: Duration,
 ) -> std::result::Result<(), String> {
-    let marker = inst.dir.join(ZONE_MARKER);
-    let zone = crate::instance::mac_timezone()
-        .filter(|tz| plain_zone(tz))
-        .filter(|tz| !std::fs::read_to_string(&marker).is_ok_and(|t| t == *tz));
-    let windows_zone = zone.as_deref().and_then(known_windows_zone);
-    let fex = inst.image.x86_apps().then(|| x86_tso(inst));
-    let ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis();
+    let settling = Settling::new(inst, untouched);
+    let ms = now_ms();
+    let zone = settling.zone.as_deref();
     let cmd = match inst.os {
-        Os::Ubuntu | Os::Arch => linux_settle(ms, zone.as_deref(), fex),
-        Os::Macos => macos_settle(ms, zone.as_deref()),
-        Os::Windows => windows_command(&windows_settle(
-            ms,
-            zone.as_deref(),
-            windows_zone.as_deref(),
-        )),
+        Os::Macos => macos_settle(ms, zone),
+        _ => windows_command(&windows_settle(ms, zone, settling.windows_zone.as_deref())),
     };
     let mut ssh = Command::new("ssh");
     ssh.args(ssh_args(inst, &cmd)).stderr(Stdio::piped());
-    let reply = run_within(&mut ssh, limit);
-    let why = reply.as_ref().map_or_else(
-        || format!("no answer (limit {} s)", limit.as_secs()),
-        |out| plain_text(&out.stderr),
-    );
-    let Some(out) = reply.filter(|out| out.status.success()) else {
-        let what = match fex {
-            Some(_) => "the clock, time zone and FEX's memory model",
-            None => "the clock and time zone",
+    settling.finish(inst, run_within(&mut ssh, limit), limit)
+}
+
+/// Milliseconds since 1970.
+fn now_ms() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+}
+
+/// The time `ms` as `date -s @...` takes it.
+fn unix_time(ms: u128) -> String {
+    format!("{}.{:03}", ms / 1000, ms % 1000)
+}
+
+/// What one guest is to be set to (see `settle_guest`), and what its answer is worth.
+struct Settling {
+    marker: PathBuf,
+    zone: Option<String>,
+    windows_zone: Option<String>,
+    fex: Option<&'static str>,
+    untouched: bool,
+}
+
+impl Settling {
+    fn new(inst: &Instance, untouched: bool) -> Self {
+        let marker = inst.dir.join(ZONE_MARKER);
+        let zone = crate::instance::mac_timezone()
+            .filter(|tz| plain_zone(tz))
+            .filter(|tz| !std::fs::read_to_string(&marker).is_ok_and(|t| t == *tz));
+        Self {
+            marker,
+            windows_zone: zone.as_deref().and_then(known_windows_zone),
+            zone,
+            fex: inst.image.x86_apps().then(|| x86_tso(inst)),
+            untouched,
+        }
+    }
+
+    /// Record what the guest answered within `limit`, and say what failed.
+    fn finish(
+        self,
+        inst: &Instance,
+        reply: Option<Output>,
+        limit: Duration,
+    ) -> std::result::Result<(), String> {
+        let why = reply.as_ref().map_or_else(
+            || format!("no answer (limit {} s)", limit.as_secs()),
+            |out| plain_text(&out.stderr),
+        );
+        let Some(out) = reply.filter(|out| out.status.success()) else {
+            let what = match self.fex {
+                Some(_) => "the clock, time zone and FEX's memory model",
+                None => "the clock and time zone",
+            };
+            return Err(format!("setting {what} failed: {why}"));
         };
-        return Err(format!("setting {what} failed: {why}"));
+        let said = String::from_utf8_lossy(&out.stdout);
+        let failed: Vec<&str> = [
+            (CLOCK_FAILED, "the clock"),
+            (FEX_FAILED, "FEX's memory model"),
+        ]
+        .into_iter()
+        .filter(|(failed, _)| said_lines(&said).any(|l| l == *failed))
+        .map(|(_, what)| what)
+        .collect();
+        if let Some(zone) = self.zone {
+            let name = match (inst.os, self.windows_zone) {
+                (Os::Windows, Some(_)) => ZoneName::Remembered,
+                (Os::Windows, None) if self.untouched => ZoneName::Trusted,
+                _ => ZoneName::Ignored,
+            };
+            record_zone(&said, &zone, &self.marker, &windows_zone_file(), name);
+        }
+        if !failed.is_empty() {
+            return Err(format!("setting {} failed: {why}", failed.join(" and ")));
+        }
+        Ok(())
+    }
+}
+
+/// `ready` and `settle_guest` of a Linux guest in one SSH login, which on a busy computer takes
+/// longer than all it is for. None until the guest is ready; then, whether settling it worked.
+fn ready_and_settled(inst: &Instance, untouched: bool) -> Option<std::result::Result<(), String>> {
+    let settling = Settling::new(inst, untouched);
+    let script = linux_settle(&linux_ready(), settling.zone.as_deref(), settling.fex);
+    let mut ssh = Command::new("ssh");
+    ssh.args(ssh_args(inst, &script)).stderr(Stdio::piped());
+    // The guest asks for the time only once it is ready to set it: a login can take seconds, and
+    // the clock would be behind by as much.
+    let (up, reply) = answer_within(&mut ssh, READY_LIMIT, READY_LIMIT, || {
+        format!("{}\n", unix_time(now_ms()))
+    });
+    up.then(|| settling.finish(inst, reply, READY_LIMIT))
+}
+
+/// `settle`, and again if the guest was ready but couldn't be settled: the connection may have been
+/// lost, and without the time a resumed guest's clock stays at when its snapshot was taken.
+fn once_more(
+    mut settle: impl FnMut() -> Option<std::result::Result<(), String>>,
+) -> Option<std::result::Result<(), String>> {
+    match settle() {
+        Some(Err(e)) => settle().or(Some(Err(e))),
+        done => done,
+    }
+}
+
+/// How long a guest may take to answer whether it is ready; and a Linux one, to be settled.
+const READY_LIMIT: Duration = Duration::from_secs(20);
+
+/// Run `cmd`, which asks for what `answer` returns by printing `TIME_WANTED`. Whether it did within
+/// `limit`, and how it ended, None if that took over `more` from then on. `cmd` closing its output
+/// without asking says no at once.
+fn answer_within(
+    cmd: &mut Command,
+    limit: Duration,
+    more: Duration,
+    answer: impl FnOnce() -> String,
+) -> (bool, Option<Output>) {
+    use std::io::{Read, Write};
+    let Ok(mut child) = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn() else {
+        return (false, None);
     };
-    let said = String::from_utf8_lossy(&out.stdout);
-    let failed: Vec<&str> = [
-        (CLOCK_FAILED, "the clock"),
-        (FEX_FAILED, "FEX's memory model"),
-    ]
-    .into_iter()
-    .filter(|(failed, _)| said_lines(&said).any(|l| l == *failed))
-    .map(|(_, what)| what)
-    .collect();
-    if let Some(zone) = zone {
-        let name = match (inst.os, windows_zone) {
-            (Os::Windows, Some(_)) => ZoneName::Remembered,
-            (Os::Windows, None) if untouched => ZoneName::Trusted,
-            _ => ZoneName::Ignored,
-        };
-        record_zone(&said, &zone, &marker, &windows_zone_file(), name);
+    let (Some(mut stdin), Some(mut stdout)) = (child.stdin.take(), child.stdout.take()) else {
+        return (false, None);
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        // A byte at a time, and no more than its short replies need: a guest that never ends its
+        // line must not fill our memory.
+        let (mut line, mut byte) = (vec![], [0]);
+        while line.len() < 4096 && stdout.read(&mut byte).is_ok_and(|n| n == 1) {
+            if byte[0] == b'\n' {
+                let _ = tx.send(line);
+                line = vec![];
+            } else {
+                line.push(byte[0]);
+            }
+        }
+        // Dropping both ends the wait below.
+    });
+    let end = |mut child: std::process::Child| {
+        let _ = child.kill();
+        let _ = child.wait();
+    };
+    let deadline = Instant::now() + limit;
+    loop {
+        match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(line) if String::from_utf8_lossy(&line).trim() == TIME_WANTED => break,
+            // Something the login printed.
+            Ok(_) if Instant::now() < deadline => {}
+            _ => {
+                end(child);
+                return (false, None);
+            }
+        }
     }
-    if !failed.is_empty() {
-        return Err(format!("setting {} failed: {why}", failed.join(" and ")));
+    let _ = stdin.write_all(answer().as_bytes());
+    drop(stdin);
+    let deadline = Instant::now() + more;
+    let mut said = vec![];
+    loop {
+        match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(line) if said.len() < 1 << 16 => said.extend(line.into_iter().chain(*b"\n")),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            _ => {
+                end(child);
+                return (true, None);
+            }
+        }
     }
-    Ok(())
+    let left = deadline.saturating_duration_since(Instant::now());
+    let mut out = wait_within(child, left);
+    if let Some(out) = &mut out {
+        out.stdout = said;
+    }
+    (true, out)
 }
 
 /// The command that moves a guest's clock on by `by`, for one whose clock stands still while the
@@ -3199,6 +3370,70 @@ mod tests {
         assert_eq!(limit(120), Duration::from_secs(connect.parse().unwrap()));
         // Well within the shortest boot timeout.
         assert_eq!(limit(Os::Ubuntu.boot_timeout() / 3), limit(120));
+    }
+
+    /// `answer_within`, with bash as the guest.
+    fn asked(script: &str, limit: u64, more: u64) -> (bool, Option<String>, Duration) {
+        let start = std::time::Instant::now();
+        let mut bash = std::process::Command::new("bash");
+        bash.args(["-c", script])
+            .stderr(std::process::Stdio::piped());
+        let ms = Duration::from_millis;
+        let (up, out) = super::answer_within(&mut bash, ms(limit), ms(more), || "now\n".into());
+        let said = out.map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
+        (up, said, start.elapsed())
+    }
+
+    #[test]
+    fn a_ready_guest_gets_the_time_when_it_asks_and_no_earlier() {
+        let script = |ready: &str| {
+            crate::guest::linux_settle(ready, None, None)
+                .replace("sudo date -s", "echo date")
+                .replace(">/dev/null", "")
+        };
+        // What the login prints first is not the question.
+        let (up, said, _) = asked(&format!("echo hello; {}", script("true")), 9_000, 9_000);
+        assert_eq!((up, said.as_deref()), (true, Some("date @now\n")));
+        let (up, said, _) = asked(&script("false"), 9_000, 9_000);
+        assert_eq!((up, said), (false, None));
+        // No answer: the login ended, or hangs.
+        assert!(!asked("exit 255", 9_000, 9_000).0);
+        let (up, _, took) = asked("sleep 30", 200, 9_000);
+        assert!(!up && took < Duration::from_secs(8), "{took:?}");
+        // Asked, then hung, or never stopped talking.
+        for then in ["exec sleep 30", "while :; do echo x; done", "exec yes >&2"] {
+            let script = format!("echo '{}'; {then}", crate::guest::TIME_WANTED);
+            let (up, said, took) = asked(&script, 9_000, 400);
+            assert_eq!((up, said), (true, None), "{then}");
+            assert!(took < Duration::from_secs(8), "{then}: {took:?}");
+        }
+        // One endless line.
+        let (up, ..) = asked("exec tr '\\0' x </dev/zero", 9_000, 9_000);
+        assert!(!up);
+    }
+
+    #[test]
+    fn a_guest_lost_while_it_is_settled_is_asked_once_more() {
+        let lost = || Some(Err("lost".to_string()));
+        for (answers, asked, end) in [
+            (vec![Some(Ok(()))], 1, Some(Ok(()))),
+            (vec![None], 1, None),
+            (vec![lost(), Some(Ok(()))], 2, Some(Ok(()))),
+            (
+                vec![lost(), Some(Err("again".into()))],
+                2,
+                Some(Err("again".into())),
+            ),
+            // Not ready any more: it was, so the wait is over.
+            (vec![lost(), None], 2, lost()),
+        ] {
+            let (mut n, mut answers) = (0, answers.into_iter());
+            let got = super::once_more(|| {
+                n += 1;
+                answers.next().unwrap()
+            });
+            assert_eq!((got, n), (end, asked));
+        }
     }
 
     #[test]
