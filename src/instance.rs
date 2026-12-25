@@ -130,15 +130,6 @@ impl Os {
         matches!(self, Os::Ubuntu | Os::Arch)
     }
 
-    /// Memory (GB) and CPUs a VM gets unless created with others. Image snapshots are
-    /// captured at this size, and a VM of another size can't resume them.
-    pub fn default_size(self) -> (u32, u32) {
-        match self {
-            Os::Windows | Os::Macos => (8, 4),
-            Os::Ubuntu | Os::Arch => (4, 4),
-        }
-    }
-
     /// Seconds a cold boot may take before the desktop and its control server answer.
     pub fn boot_timeout(self) -> u64 {
         match self {
@@ -163,6 +154,11 @@ const X86_APPS: &str = "x86apps";
 /// The Ubuntu releases `guests/ubuntu/x86apps.sh` pins an x86 root filesystem for.
 const UBUNTU_X86_RELEASES: &[&str] = &["22.04", "24.04"];
 
+/// The Ubuntu image variant with t3os on it (`guests/ubuntu/t3os.sh`): `ubuntu-26.04-t3os`, or
+/// just `t3os`. t3os is made for that one release.
+const T3OS: &str = "t3os";
+const T3OS_VERSION: &str = "26.04-t3os";
+
 /// Whether `s` is a registry build date, `YYYYMMDD`.
 fn is_date(s: &str) -> bool {
     s.len() == 8 && s.bytes().all(|b| b.is_ascii_digit())
@@ -172,6 +168,14 @@ fn is_date(s: &str) -> bool {
 /// (`24.04-20260930`, `rolling-x86apps-20261001`). Those can only be downloaded.
 pub fn is_pinned(version: &str) -> bool {
     version.rsplit_once('-').is_some_and(|(_, d)| is_date(d))
+}
+
+/// `version` without the date that pins it, if it has one.
+fn unpinned(version: &str) -> &str {
+    match version.rsplit_once('-') {
+        Some((v, _)) if is_pinned(version) => v,
+        _ => version,
+    }
 }
 
 impl Image {
@@ -189,6 +193,19 @@ impl Image {
         {
             version = format!("{}-{version}", os.default_version());
         }
+        if version == T3OS
+            || version
+                .strip_prefix(T3OS)
+                .and_then(|d| d.strip_prefix('-'))
+                .is_some_and(is_date)
+        {
+            version = format!("26.04-{version}");
+        }
+        if version.split('-').any(|p| p == T3OS)
+            && (os != Os::Ubuntu || unpinned(&version) != T3OS_VERSION)
+        {
+            bail!("t3os is a set of tools on Ubuntu 26.04: use the image t3os");
+        }
         if os == Os::Windows && version.split('-').any(|p| p == X86_APPS) {
             bail!("Windows runs x64 and x86 apps through Prism already; use a plain windows image");
         }
@@ -204,11 +221,7 @@ impl Image {
         // Arch is rolling: one version (plain or x86apps), plus the dated tags of published
         // builds (pinned pulls).
         let arch_x86 = format!("{ARCH_VERSION}-{X86_APPS}");
-        let unpinned = match version.rsplit_once('-') {
-            Some((v, _)) if is_pinned(&version) => v,
-            _ => &version,
-        };
-        if os == Os::Arch && unpinned != ARCH_VERSION && unpinned != arch_x86 {
+        if os == Os::Arch && ![ARCH_VERSION, &arch_x86].contains(&unpinned(&version)) {
             bail!(
                 "arch is a rolling release; images: arch, arch-x86apps, arch-{ARCH_VERSION}-YYYYMMDD, \
                  arch-{arch_x86}-YYYYMMDD (as a version: none, \"{X86_APPS}\", \"{ARCH_VERSION}-YYYYMMDD\" \
@@ -270,15 +283,32 @@ impl Image {
         matches!(self.os, Os::Ubuntu | Os::Arch) && self.version.split('-').any(|p| p == X86_APPS)
     }
 
+    /// Whether this is Ubuntu with t3os on it (`guests/ubuntu/t3os.sh`).
+    pub fn t3os(&self) -> bool {
+        self.os == Os::Ubuntu && unpinned(&self.version) == T3OS_VERSION
+    }
+
+    /// Memory (GB) and CPUs a VM gets unless created with others. Image snapshots are
+    /// captured at this size, and a VM of another size can't resume them.
+    pub fn default_size(&self) -> (u32, u32) {
+        match self.os {
+            Os::Windows | Os::Macos => (8, 4),
+            // What t3os asks for: it runs several agents, each with its own screen.
+            Os::Ubuntu if self.t3os() => (8, 4),
+            Os::Ubuntu | Os::Arch => (4, 4),
+        }
+    }
+
     /// A dated published build (`ubuntu-24.04-20260930`): download-only, never built here.
     pub fn pinned(&self) -> bool {
         is_pinned(&self.version)
     }
 
-    /// The OS release the image installs: its version up to the x86apps variant, if any.
+    /// The OS release the image installs: its version up to the x86apps or t3os variant, if any.
     pub fn release(&self) -> &str {
-        self.version
-            .split_once(&format!("-{X86_APPS}"))
+        [X86_APPS, T3OS]
+            .iter()
+            .find_map(|variant| self.version.split_once(&format!("-{variant}")))
             .map_or(&self.version, |(r, _)| r)
     }
 
@@ -402,12 +432,15 @@ impl fmt::Display for Image {
     }
 }
 
-/// `ubuntu` (default version) or `ubuntu-22.04`; `windows-11` means the default Windows 11
+/// `ubuntu` (default version), `ubuntu-22.04` or `t3os`; `windows-11` means the default Windows 11
 /// release.
 impl FromStr for Image {
     type Err = anyhow::Error;
     fn from_str(s: &str) -> Result<Self> {
         match s.split_once('-') {
+            // People ask for t3os, not for the Ubuntu it is.
+            Some((T3OS, _)) => Self::new(Os::Ubuntu, Some(s)),
+            None if s == T3OS => Self::new(Os::Ubuntu, Some(s)),
             Some((os, version)) => Self::new(os.parse()?, Some(version)),
             None => Self::new(s.parse()?, None),
         }
@@ -569,7 +602,7 @@ impl Instance {
 
     /// Memory (GB) and CPUs, from `agentpc create --memory/--cpus` or the OS default.
     pub fn size(&self) -> (u32, u32) {
-        let (mem, cpus) = self.os.default_size();
+        let (mem, cpus) = self.image.default_size();
         let read = |f: &str, d: u32| {
             read_trimmed(&self.dir.join(f))
                 .ok()
@@ -1450,6 +1483,29 @@ mod tests {
         assert!("windows-x86apps".parse::<Image>().is_err());
         assert!("ubuntu-26.04-x86apps".parse::<Image>().is_err());
         assert!("ubuntu-22.04-x86apps".parse::<Image>().is_ok());
+
+        let i: Image = "ubuntu-t3os".parse().unwrap();
+        assert_eq!(i.to_string(), "ubuntu-26.04-t3os");
+        assert_eq!((i.t3os(), i.x86_apps()), (true, false));
+        assert_eq!((i.release(), i.default_size()), ("26.04", (8, 4)));
+        assert_eq!("ubuntu-26.04-t3os".parse::<Image>().unwrap(), i);
+        assert_eq!("t3os".parse::<Image>().unwrap(), i);
+        let i: Image = "t3os-20261225".parse().unwrap();
+        assert_eq!(i.to_string(), "ubuntu-26.04-t3os-20261225");
+        assert!(i.t3os() && i.pinned());
+        let i: Image = "ubuntu-26.04".parse().unwrap();
+        assert_eq!((i.t3os(), i.default_size()), (false, (4, 4)));
+        for bad in [
+            "ubuntu-24.04-t3os",
+            "t3os-26.04",
+            "ubuntu-26.04-t3os-x86apps",
+            "ubuntu-24.04-x86apps-t3os",
+            "windows-t3os",
+            "arch-t3os",
+            "macos-t3os",
+        ] {
+            assert!(bad.parse::<Image>().is_err(), "{bad}");
+        }
         assert!("windows-11-25h2-x86apps".parse::<Image>().is_err());
         let i: Image = "ubuntu-24.04-x86apps-20260930".parse().unwrap();
         assert_eq!((i.x86_apps(), i.release()), (true, "24.04"));

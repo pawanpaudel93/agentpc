@@ -54,7 +54,7 @@ enum Cmd {
     /// Create a VM from an image and boot it (default name: <os>-<n>); gets the image if
     /// missing. With --from, from a checkpoint of another VM instead (it boots cold)
     Create {
-        /// ubuntu, windows, macos, arch, or a version: ubuntu-22.04, ubuntu-x86apps, arch-x86apps, windows-11-23h2, macos-15 (see image build --help). Optional with --from (then it must be the source's image)
+        /// ubuntu, windows, macos, arch, t3os, or a version: ubuntu-22.04, ubuntu-x86apps, arch-x86apps, windows-11-23h2, macos-15 (see image build --help). Optional with --from (then it must be the source's image)
         #[arg(required_unless_present = "from")]
         image: Option<String>,
         /// VM name: up to 64 letters, digits, . - _ (default: <os>-<n>)
@@ -65,7 +65,7 @@ enum Cmd {
         /// Make the VM from checkpoint <vm>/<label>: a copy of its disk, booted cold; its memory, port forwards and job records are not carried over
         #[arg(long, value_name = "VM/LABEL")]
         from: Option<String>,
-        /// Memory in GB (default 8 Windows and macOS, 4 Ubuntu and Arch); a non-default size cold-boots
+        /// Memory in GB (default 8 Windows, macOS and t3os, 4 Ubuntu and Arch); a non-default size cold-boots
         #[arg(long)]
         memory: Option<u32>,
         /// CPUs (default 4); a non-default count cold-boots
@@ -258,11 +258,12 @@ enum Cmd {
 #[derive(Subcommand)]
 enum ImageCmd {
     /// Build an image locally by installing the OS (Ubuntu ~3 min, Arch ~6 min, ubuntu-x86apps ~8 min,
-    /// arch-x86apps ~10 min, Windows ~12 min, macOS ~11 min)
+    /// arch-x86apps ~10 min, t3os ~15 min, Windows ~12 min, macOS ~11 min)
     #[command(after_help = "\
 Images are <os>-<version>; a bare os means the default version.
   ubuntu-<release>            any release at cloud-images.ubuntu.com/releases (default 24.04)
   ubuntu-<release>-x86apps    also runs x86_64/i386 Linux programs, through FEX (22.04, 24.04; ARM64 only)
+  ubuntu-26.04-t3os           t3os on Ubuntu 26.04: T3 Code, Claude Code, Codex and a screen per agent (t3os)
   windows-11-25h2             Windows 11 25H2 Home/Pro (default: windows, windows-11)
   windows-11-24h2             Windows 11 24H2 Home/Pro (archive mirror; x86_64 Linux needs --iso)
   windows-11-23h2             Windows 11 23H2 Home/Pro (archive mirror; x86_64 Linux needs --iso)

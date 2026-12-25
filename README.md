@@ -69,7 +69,7 @@ computer agentpc runs on, whichever it is.
 | Hardware | Apple Silicon Mac (M1 or later; tested on M4) |
 | OS | A macOS version QEMU supports: the current one and, for up to two years, the previous one (tested on macOS 15) |
 | Runtime | [QEMU](https://www.qemu.org) from Homebrew (the installer handles it, installing Homebrew too if needed) |
-| Memory | 4 GB per running Ubuntu or Arch VM, 8 GB per running Windows or macOS VM |
+| Memory | 4 GB per running Ubuntu or Arch VM, 8 GB per running Windows, macOS or t3os VM |
 | Disk | up to ~10 GB per Ubuntu or Arch image, ~30 GB per Windows image, ~23 GB per macOS image (each including its snapshot); a macOS build needs ~70 GB free, ~18 GB of it for the download, which stays in the cache, on an APFS volume |
 
 ## Installation
@@ -440,6 +440,7 @@ full name when the release matters, e.g. in test harnesses.
 | `ubuntu-<release>` | Any release in [cloud-images.ubuntu.com/releases](https://cloud-images.ubuntu.com/releases/), e.g. `22.04`, `26.04` | `image build ubuntu-22.04`, or `image pull` if published |
 | `ubuntu-x86apps` = `ubuntu-24.04-x86apps` | Ubuntu 24.04 that also runs x86_64 and i386 Linux programs (see [x86_64 Linux programs](#x86_64-linux-programs)) | `image pull` (automatic on first `create`; built locally, ~8 min, if the download fails) or `image build ubuntu-x86apps` |
 | `ubuntu-22.04-x86apps` | 22.04 with x86 programs (x86apps is for 22.04 and 24.04 only) | `image build ubuntu-22.04-x86apps`, or `image pull` if published |
+| `t3os` = `ubuntu-26.04-t3os` | Ubuntu 26.04 with [t3os](https://github.com/pingdotgg/t3os): T3 Code, Claude Code, Codex and a screen per agent (see [t3os](#t3os)) | built locally on first `create` (~15 min), or `image build t3os` |
 | `arch` = `arch-rolling` | [Arch Linux ARM](https://archlinuxarm.org) (a community port of Arch), installed from its aarch64 tarball in an Ubuntu helper VM | `image pull` (automatic on first `create`; built locally, ~6 min, if the download fails) or `image build arch` (needs the Ubuntu image, fetched if missing) |
 | `arch-x86apps` = `arch-rolling-x86apps` | Arch Linux ARM that also runs x86_64 and i386 Linux programs (see [x86_64 Linux programs](#x86_64-linux-programs)) | `image pull` (automatic on first `create`; built locally, ~10 min, if the download fails) or `image build arch-x86apps` |
 | `windows-11-25h2` (`windows`) | Windows 11 25H2 (Home/Pro), 7.3 GB ISO from Microsoft | `image build windows` |
@@ -604,6 +605,9 @@ The guest login is `agent` / `agent` for the desktop and `sudo`; SSH takes only 
   QEMU for these VMs loads `src/hvf_tso.c`, which turns on the CPU's TSO mode; agentpc checks
   the result after each boot and tells FEX, which falls back to emulating x86 memory ordering
   when TSO is off.
+- **t3os build.** On `t3os`, `guests/ubuntu/t3os.sh` downloads the newest t3os release and
+  runs its own setup scripts in the guest, in place of its USB installer. Not in the image: its
+  disk layout, newer kernel and network watchdog, and its install ping is off.
 - **Agent-ready guests.** Each time a snapshot is captured, a prepare script turns off what
   interrupts unattended work (Windows SmartScreen, updates, first-run and tip pop-ups; Ubuntu's
   background apt jobs; Arch's pacman timers; macOS's automatic updates, security ones
@@ -756,6 +760,32 @@ macOS on ARM64 Linux isn't supported.
   The first `-Syu` may upgrade the whole system, so give `run_command` a longer `timeout` or
   `background: true`; after a kernel upgrade, reboot (`start_vm`) before loading new modules.
 - **`/tmp` is a tmpfs**, cleared at every boot (unlike Ubuntu's); keep files elsewhere.
+
+### t3os
+
+[t3os](https://github.com/pingdotgg/t3os) turns a PC into a box for coding agents: a set of scripts
+on Ubuntu 26.04 that adds [T3 Code](https://t3.codes), Claude Code, Codex, common dev tools and a
+private screen for each agent session. The `t3os` image has it on agentpc's Ubuntu, so you can use it
+without a spare PC (`agentpc create t3os`, or `create_vm` with `os: "t3os"`). It is an early alpha,
+and agentpc is not affiliated with it.
+
+- **Sign in** in the VM: `claude auth login`, `codex login --device-auth`, `gh auth login`.
+- **T3 Code** is installed but not started, because its first start makes the identity and secrets
+  of that one VM. Run `t3 up --lan --yes` in it, forward its port with `agentpc forward <name> 3773
+  3773`, and pair your T3 Code with the link that `t3 pair` prints, with `127.0.0.1:3773` as its
+  address.
+- **Tailscale** is off for the same reason: `sudo systemctl enable --now tailscaled`, then
+  `sudo tailscale up --operator=$USER`.
+- **Agent screens** are X displays of their own (`:99` and `:101` up), apart from the desktop in
+  agentpc's viewer. Their VNC password is `agent`.
+- A VM gets 8 GB of memory, 4 CPUs and a 64 GB disk, which is what t3os asks for in a VM.
+- **A new t3os release** needs a new image, not a new agentpc: delete the VMs of the old one and
+  run `agentpc image build t3os`, which always takes the newest release. To keep a VM, ask
+  an agent in it to update t3os (`t3os update`). `t3os info` shows both versions.
+- **Not in it:** t3os's disk layout, its newer kernel and its network watchdog. Its install ping is
+  off.
+- On Apple Silicon and other ARM64 computers the image is ARM64, which t3os itself doesn't
+  support: the tools it has only for x86_64 come from Ubuntu instead.
 
 ### x86_64 Linux programs
 

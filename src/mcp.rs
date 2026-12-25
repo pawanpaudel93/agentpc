@@ -94,6 +94,8 @@ inside FEX, sudo fex-unit <unit> does the same. An installer
 that refuses non-x86_64 (uname -m) runs unmodified under the x86 bash: sudo FEXBash ./install.sh;
 for a paste block (curl ... | sudo bash -s), start FEXBash and paste it there.
 list_vms shows x86_tso: hardware (fast; needs macOS 15+) or emulated.
+A t3os guest (os \"t3os\") is Ubuntu 26.04 with T3 Code, Claude Code, Codex and a private screen
+per agent. T3 Code isn't started: t3 up --lan --yes, then forward_port 3773 and t3 pair.
 An Arch Linux ARM guest (os \"arch\") works like Ubuntu (XFCE, bash, the same desktop tools), but
 packages come from pacman (sudo pacman -Syu --noconfirm <pkg>: Arch doesn't support partial
 upgrades, and an image's package lists age; the first -Syu may upgrade everything, so give
@@ -487,22 +489,26 @@ enum OsArg {
     Ubuntu,
     Arch,
     Macos,
+    T3os,
 }
 
-impl From<OsArg> for Os {
-    fn from(o: OsArg) -> Os {
-        match o {
-            OsArg::Windows => Os::Windows,
-            OsArg::Ubuntu => Os::Ubuntu,
-            OsArg::Arch => Os::Arch,
-            OsArg::Macos => Os::Macos,
+impl OsArg {
+    /// The image name it stands for, which a version can follow.
+    fn image(self) -> &'static str {
+        match self {
+            OsArg::Windows => "windows",
+            OsArg::Ubuntu => "ubuntu",
+            OsArg::Arch => "arch",
+            OsArg::Macos => "macos",
+            OsArg::T3os => "t3os",
         }
     }
 }
 
 #[derive(Deserialize, JsonSchema)]
 struct CreateArgs {
-    /// ubuntu, windows, macos or arch. Optional with from_checkpoint; if given there, it (and version)
+    /// ubuntu, windows, macos, arch or t3os (Ubuntu 26.04 with T3 Code, Claude Code, Codex and a screen per
+    /// agent; no version; 8 GB; the first one builds the image, ~15 min). Optional with from_checkpoint; if given there, it (and version)
     /// must name the source VM's image.
     os: Option<OsArg>,
     /// Default: ubuntu 24.04, windows 11, macos this Mac's own release (15 on Linux), arch rolling. Ubuntu: any release, e.g. "22.04", "26.04";
@@ -552,7 +558,7 @@ enum CreatePlan {
 }
 
 fn create_plan(os: Option<OsArg>, version: Option<&str>, from: Option<&str>) -> Result<CreatePlan> {
-    let image = match (os.map(Os::from), version) {
+    let image = match (os.map(OsArg::image), version) {
         (Some(os), Some(v)) => Some(format!("{os}-{v}")),
         (Some(os), None) => Some(os.to_string()),
         (None, Some(_)) => bail!("version needs os"),
@@ -565,7 +571,9 @@ fn create_plan(os: Option<OsArg>, version: Option<&str>, from: Option<&str>) -> 
         }),
         (None, Some(image)) => Ok(CreatePlan::Image(image)),
         (None, None) => {
-            bail!("os is required (ubuntu, windows, macos or arch) unless from_checkpoint is given")
+            bail!(
+                "os is required (ubuntu, windows, macos, arch or t3os) unless from_checkpoint is given"
+            )
         }
     }
 }
@@ -3028,6 +3036,10 @@ mod tests {
             create_plan(Some(OsArg::Ubuntu), Some("22.04"), None).unwrap(),
             CreatePlan::Image("ubuntu-22.04".into())
         );
+        let CreatePlan::Image(t3os) = create_plan(Some(OsArg::T3os), None, None).unwrap() else {
+            panic!("not an image");
+        };
+        assert!(t3os.parse::<crate::instance::Image>().unwrap().t3os());
         assert_eq!(
             create_plan(None, None, Some("src/clean")).unwrap(),
             CreatePlan::Checkpoint {

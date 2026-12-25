@@ -229,6 +229,7 @@ const ARCH_PREPARE: &str = include_str!("../guests/arch/prepare.sh");
 const ARCH_BUILD: &str = include_str!("../guests/arch/build.sh");
 const UBUNTU_X86_APPS: &str = include_str!("../guests/ubuntu/x86apps.sh");
 const ARCH_X86_APPS: &str = include_str!("../guests/arch/x86apps.sh");
+const UBUNTU_T3OS: &str = include_str!("../guests/ubuntu/t3os.sh");
 const FEX_PATCH: &str = include_str!("../guests/ubuntu/fex.patch");
 const WIN_PREPARE: &str = include_str!("../guests/windows/prepare.ps1");
 /// Helpers the Linux guest scripts install (`guests/helpers/`), uploaded to
@@ -375,6 +376,7 @@ pub(crate) fn build_locked(image: &Image, iso: Option<PathBuf>) -> Result<()> {
         Os::Macos if os.in_vz() => crate::macos::BUILD_GB,
         Os::Macos => crate::macos_x86::BUILD_GB,
         Os::Ubuntu | Os::Arch if image.x86_apps() => 16,
+        Os::Ubuntu if image.t3os() => 40,
         Os::Ubuntu | Os::Arch => 12,
     };
     crate::ops::ensure_free_space(need_gb, &format!("build {image}"))?;
@@ -1015,7 +1017,8 @@ fn run_arch_build(inst: &Instance) -> Result<Option<String>> {
 }
 
 /// Apply the agent-friendly defaults in `guests/<os>/prepare.*` to a running guest, after
-/// `guests/<os>/x86apps.sh` on an x86apps image (prepare.sh's cleanup then shrinks both).
+/// `guests/<os>/x86apps.sh` on an x86apps image (prepare.sh's cleanup then shrinks both), and
+/// before `guests/ubuntu/t3os.sh` on a t3os one.
 /// It runs at every snapshot, so existing and pulled images get it too.
 fn prepare_guest(inst: &Instance) -> Result<()> {
     if inst.os.is_linux() {
@@ -1048,7 +1051,12 @@ fn prepare_scripts(inst: &Instance) -> Result<()> {
         run_guest_script(inst, script, "x86apps")?;
     }
     log!("applying agent defaults to {}", inst.os);
-    run_guest_script(inst, &prepare_script(inst.os), "prepare")
+    run_guest_script(inst, &prepare_script(inst.os), "prepare")?;
+    if inst.image.t3os() {
+        log!("setting up t3os (the first time it downloads its tools: 10+ min)");
+        run_guest_script(inst, UBUNTU_T3OS, "t3os")?;
+    }
+    Ok(())
 }
 
 /// `guests/<os>/prepare.*`, for this computer's processor type.
@@ -1133,8 +1141,8 @@ pub struct ImageInfo {
     pub base_guest_scripts: String,
 }
 
-/// A fingerprint of the scripts a snapshot runs in an image's guest (`prepare.*`, and
-/// `x86apps.sh` with its FEX patch on x86apps images), as embedded in this binary. Each
+/// A fingerprint of the scripts a snapshot runs in an image's guest (`prepare.*`, `x86apps.sh`
+/// with its FEX patch on x86apps images and `t3os.sh` on t3os ones), as embedded in this binary. Each
 /// snapshot records it, so an image whose guest fixes predate this agentpc can say so.
 pub fn guest_scripts_id(image: &Image) -> String {
     use sha2::{Digest, Sha256};
@@ -1153,6 +1161,9 @@ pub fn guest_scripts_id(image: &Image) -> String {
         }
     }
     h.update(prepare_script(image.os));
+    if image.t3os() {
+        h.update(UBUNTU_T3OS);
+    }
     h.finalize()[..8]
         .iter()
         .map(|b| format!("{b:02x}"))
@@ -1325,7 +1336,8 @@ fn guest_info(inst: &Instance) -> Result<ImageInfo> {
     let script = match inst.os {
         Os::Ubuntu => {
             r#". /etc/os-release
-echo "version=$PRETTY_NAME"
+t3os=$(/usr/local/lib/t3os/release 2>/dev/null)
+echo "version=$PRETTY_NAME${t3os:+, t3os $t3os}"
 echo "version_id=$VERSION_ID"
 echo "arch=$(dpkg --print-architecture)"
 echo "serial=$(sed -n 's/^serial: *//p' /etc/cloud/build.info 2>/dev/null)"
@@ -2281,7 +2293,8 @@ fn build_ubuntu(inst: &Instance) -> Result<()> {
             "-F",
             "qcow2",
             &inst.disk().to_string_lossy(),
-            "40G",
+            // The disk size t3os asks for.
+            if inst.image.t3os() { "64G" } else { "40G" },
         ],
     )?;
     qemu::create_vars(&inst.vars())?;
