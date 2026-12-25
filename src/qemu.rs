@@ -857,7 +857,7 @@ fn wait_until(running: &impl Fn() -> bool, deadline: Instant) -> bool {
         if remaining.is_zero() {
             return false;
         }
-        std::thread::sleep(remaining.min(Duration::from_millis(20)));
+        std::thread::sleep(remaining.min(Duration::from_millis(5)));
     }
     true
 }

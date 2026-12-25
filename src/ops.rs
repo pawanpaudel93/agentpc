@@ -2417,19 +2417,47 @@ fn vm_state(i: &Instance, running: bool) -> String {
     qemu::status(i).map_or_else(|| "running".to_string(), |s| s.as_str().to_string())
 }
 
-/// `f` for every VM, in order, on a thread each: a check may wait on a `ps` or QEMU's monitor,
-/// a stop on the guest. At most 16 at once, since each takes a few open files, of which a Mac program
+/// `op` on every item, at most `at_once` at a time; `done` gets the results in the items' order,
+/// each as soon as it and those before it are there.
+pub fn side_by_side<T: Sync, R: Send>(
+    items: &[T],
+    at_once: usize,
+    op: impl Fn(&T) -> R + Sync,
+    mut done: impl FnMut(R),
+) {
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::scope(|s| {
+        for _ in 0..at_once.min(items.len()) {
+            let (tx, next, op) = (tx.clone(), &next, &op);
+            s.spawn(move || {
+                loop {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(item) = items.get(i) else { break };
+                    let _ = tx.send((i, op(item)));
+                }
+            });
+        }
+        drop(tx);
+        let mut early = std::collections::BTreeMap::new();
+        let mut told = 0;
+        for (i, r) in rx {
+            early.insert(i, r);
+            while let Some(r) = early.remove(&told) {
+                done(r);
+                told += 1;
+            }
+        }
+    });
+}
+
+/// `f` for every VM, in order and side by side: a check may wait on a `ps` or QEMU's monitor, a
+/// stop on the guest. At most 16 at once, since each takes a few open files, of which a Mac program
 /// gets 256 by default, and a `ps` that can't start makes a VM's live owner look gone.
 fn for_each_vm<V: Sync, T: Send>(vms: &[V], f: impl Fn(&V) -> T + Sync) -> Vec<T> {
-    let some = |vms: &[V]| -> Vec<T> {
-        std::thread::scope(|s| {
-            let all: Vec<_> = vms.iter().map(|i| s.spawn(|| f(i))).collect();
-            all.into_iter()
-                .map(|t| t.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
-                .collect()
-        })
-    };
-    vms.chunks(16).flat_map(some).collect()
+    let mut all = Vec::with_capacity(vms.len());
+    side_by_side(vms, 16, f, |r| all.push(r));
+    all
 }
 
 /// VMs and images as JSON: `agentpc list --json` and the MCP `list_vms` tool.
@@ -3022,6 +3050,29 @@ mod tests {
         for os in [Os::Ubuntu, Os::Arch, Os::Windows] {
             assert_eq!(tunnel_host(os), "127.0.0.1");
         }
+    }
+
+    #[test]
+    fn several_vms_are_worked_on_at_once_and_told_in_order() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        let (now, most) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let items: Vec<u64> = (0..9).collect();
+        let mut got = vec![];
+        super::side_by_side(
+            &items,
+            3,
+            |i| {
+                most.fetch_max(now.fetch_add(1, SeqCst) + 1, SeqCst);
+                // The first of each three takes longest.
+                std::thread::sleep(std::time::Duration::from_millis(60 - 20 * (i % 3)));
+                now.fetch_sub(1, SeqCst);
+                *i
+            },
+            |r| got.push(r),
+        );
+        assert_eq!(got, items);
+        assert_eq!(most.load(SeqCst), 3);
+        super::side_by_side(&[] as &[u8], 3, |_| (), |()| panic!("nothing to do"));
     }
 
     #[test]

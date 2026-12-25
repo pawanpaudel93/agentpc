@@ -397,10 +397,14 @@ fn run(cli: Cli) -> Result<()> {
             ops::list_table()
         }),
         Cmd::Info { name } => out(Ok(ops::info(&Instance::load(&name)?))),
-        Cmd::Start { names, all } => for_each_vm(&names, all.then_some(false), ops::boot),
-        Cmd::Stop { names, all } => for_each_vm(&names, all.then_some(true), ops::stop),
-        Cmd::Reset { names } => for_each_vm(&names, None, ops::reset),
-        Cmd::Rm { names } => for_each_vm(&names, None, ops::delete),
+        Cmd::Start { names, all } => {
+            for_each_vm(&names, all.then_some(false), STARTS_AT_ONCE, ops::boot)
+        }
+        Cmd::Stop { names, all } => {
+            for_each_vm(&names, all.then_some(true), STOPS_AT_ONCE, ops::stop)
+        }
+        Cmd::Reset { names } => for_each_vm(&names, None, STARTS_AT_ONCE, ops::reset),
+        Cmd::Rm { names } => for_each_vm(&names, None, STOPS_AT_ONCE, ops::delete),
         Cmd::Checkpoint {
             name,
             label,
@@ -574,11 +578,13 @@ fn copy(src: &str, dst: &str) -> Result<String> {
     }
 }
 
-/// Run `op` on the named VMs, or with `all = Some(running)` on every VM in that state.
-/// Names are checked before anything runs; one failure doesn't stop the rest.
+/// Run `op` on the named VMs, or with `all = Some(running)` on every VM in that state, up to
+/// `at_once` of them side by side: each waits mostly on its own guest. Names are checked before
+/// anything runs; one failure doesn't stop the rest.
 fn for_each_vm(
     names: &[String],
     all: Option<bool>,
+    at_once: usize,
     op: fn(&Instance) -> Result<String>,
 ) -> Result<()> {
     let targets: Vec<Instance> = match all {
@@ -595,20 +601,35 @@ fn for_each_vm(
         println!("no VMs to act on");
         return Ok(());
     }
-    each(targets, |i| op(&i))
+    let mut failed = 0;
+    ops::side_by_side(&targets, at_once, op, |r| failed += usize::from(!told(r)));
+    // Of several stops, each may have found another VM still running.
+    viewer::stop_if_idle();
+    all_worked(failed)
 }
+
+/// VMs stopped or deleted at once, and VMs started at once, which takes the computer's processors.
+const STOPS_AT_ONCE: usize = 16;
+const STARTS_AT_ONCE: usize = 4;
 
 fn each<T>(items: Vec<T>, op: impl Fn(T) -> Result<String>) -> Result<()> {
     let mut failed = 0;
     for item in items {
-        match op(item) {
-            Ok(s) => println!("{}", s.trim_end()),
-            Err(e) => {
-                log!("FAIL: {e:#}");
-                failed += 1;
-            }
-        }
+        failed += usize::from(!told(op(item)));
     }
+    all_worked(failed)
+}
+
+/// Print one of several results; false if it is a failure.
+fn told(r: Result<String>) -> bool {
+    match &r {
+        Ok(s) => println!("{}", s.trim_end()),
+        Err(e) => log!("FAIL: {e:#}"),
+    }
+    r.is_ok()
+}
+
+fn all_worked(failed: usize) -> Result<()> {
     if failed > 0 {
         anyhow::bail!("{failed} of them failed");
     }
