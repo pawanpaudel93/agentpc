@@ -17,7 +17,7 @@
 
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Write};
-use std::os::unix::fs::{FileExt, MetadataExt};
+use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -269,14 +269,20 @@ fn derive(source: &Source, locked: bool) -> Result<()> {
     if pair(&source.state, source.memory_gb).is_some() {
         return Ok(());
     }
+    let own = || match locked {
+        true => Ok(None),
+        false => crate::instance::lock(&source.owner, None).map(Some),
+    };
+    // Files appear and go only under the owner's lock: one made while the VM is being deleted
+    // would keep its directory there.
+    let owner = own()?;
     let before = stamp(&source.state)?;
     ensure!(has_room(&source.state), "not enough disk space");
-    let made = split(&source.state, source.memory_gb, &new_ram, &new_device);
-    let _owner = if locked {
-        None
-    } else {
-        Some(crate::instance::lock(&source.owner, None)?)
-    };
+    let state = File::open(&source.state)?;
+    let (to, rest) = (create(&new_ram)?, create(&new_device)?);
+    drop(owner);
+    let made = split(&state, source.memory_gb, &to, &rest);
+    let _owner = own()?;
     let publish = || -> Result<()> {
         // Replaced or deleted meanwhile: what was made is of the old one.
         ensure!(
@@ -301,32 +307,31 @@ fn derive(source: &Source, locked: bool) -> Result<()> {
     made.and(published)
 }
 
-/// Split the stream `state` of a VM with `memory_gb` into `ram` and `device`, read-only and safely
+/// A new file that is only read once it is written.
+fn create(path: &Path) -> Result<File> {
+    // Of an interrupted one.
+    let _ = std::fs::remove_file(path);
+    let mut new = File::options();
+    new.write(true).create_new(true).mode(0o400);
+    new.open(path)
+        .with_context(|| format!("create {}", path.display()))
+}
+
+/// Split the stream `state` of a VM with `memory_gb` into `ram` and `device`, and see them safely
 /// on the disk: after a power cut the memory must not come back with holes in it.
-fn split(state: &Path, memory_gb: u32, ram: &Path, device: &Path) -> Result<()> {
-    let from = File::open(state).with_context(|| format!("open {}", state.display()))?;
-    for f in [ram, device] {
-        // Of an interrupted one, perhaps read-only.
-        let _ = std::fs::remove_file(f);
-    }
+fn split(state: &File, memory_gb: u32, ram: &File, device: &File) -> Result<()> {
     let size = u64::from(memory_gb) << 30;
-    let to = File::create(ram)?;
-    to.set_len(size)?;
-    let rest = File::create(device)?;
+    ram.set_len(size)?;
     split_stream(
-        BufReader::with_capacity(BLOCK, from),
+        BufReader::with_capacity(BLOCK, state),
         memory_name(Arch::HOST),
-        &to,
+        ram,
         size,
-        BufWriter::with_capacity(BLOCK, &rest),
+        BufWriter::with_capacity(BLOCK, device),
     )
     .context("this QEMU's way of saving memory isn't known")?;
-    for (file, path) in [(&to, ram), (&rest, device)] {
-        file.sync_all()?;
-        let mut perm = file.metadata()?.permissions();
-        perm.set_readonly(true);
-        std::fs::set_permissions(path, perm)?;
-    }
+    ram.sync_all()?;
+    device.sync_all()?;
     Ok(())
 }
 
@@ -972,23 +977,31 @@ mod tests {
 
     #[test]
     fn a_pair_of_a_state_replaced_meanwhile_is_dropped() {
-        let (dir, source) = source("replaced");
-        let owner = crate::instance::try_lock(&source.owner).unwrap();
-        let state = source.state.clone();
-        std::thread::scope(|s| {
-            let deriving = s.spawn(|| derive(&source, false));
-            // It is made, and waits for whoever replaces the state.
-            let made = beside(&files(&state)[2], ".tmp");
-            while !made.metadata().is_ok_and(|m| m.permissions().readonly()) {
-                std::thread::sleep(Duration::from_millis(5));
+        // Replaced while the stream is split, which on a busy computer can be over too soon.
+        let replaced = (0..20).any(|n| {
+            let (dir, source) = source(&format!("replaced-{n}"));
+            let state = source.state.clone();
+            let made = beside(&files(&state)[1], ".tmp");
+            let in_time = std::thread::scope(|s| {
+                let deriving = s.spawn(|| derive(&source, false));
+                while !made.exists() && !deriving.is_finished() {
+                    std::thread::yield_now();
+                }
+                let owner = crate::instance::lock(&source.owner, None).unwrap();
+                std::fs::remove_file(&state).unwrap();
+                std::fs::write(&state, "a new snapshot").unwrap();
+                drop(owner);
+                deriving.join().unwrap().is_err()
+            });
+            if in_time {
+                assert!(files(&state).iter().all(|f| !f.exists()) && !made.exists());
+                assert!(!failed_lately(&state), "it was no failure of this state");
             }
-            std::fs::write(&state, "a new snapshot").unwrap();
-            drop(owner);
-            assert!(deriving.join().unwrap().is_err());
+            assert!(pair(&state, 2).is_none());
+            std::fs::remove_dir_all(dir).unwrap();
+            in_time
         });
-        assert!(files(&state).iter().all(|f| !f.exists()));
-        assert!(!failed_lately(&state), "it was no failure of this state");
-        std::fs::remove_dir_all(dir).unwrap();
+        assert!(replaced);
     }
 
     #[test]

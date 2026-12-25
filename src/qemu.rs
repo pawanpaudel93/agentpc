@@ -287,26 +287,30 @@ pub fn start_windows_installer(inst: &Instance, extra: &[String]) -> Result<()> 
 /// Resume a clone from a saved RAM snapshot instead of booting it.
 pub fn start_resumed(inst: &Instance, state: &Path) -> Result<()> {
     check_same_cpu(state, crate::host::cpu_model().as_deref())?;
-    // Either way the snapshot was taken paused, so the restored VM stays paused until told: one
-    // that failed to load has run nothing, and the other way is still open.
-    let mapped = crate::mapped::enabled(inst.os)
+    // Either way the restored VM stays paused until told: one that failed to load has run nothing,
+    // and the other way is still open.
+    let pair = crate::mapped::enabled(inst.os)
         .then(|| crate::mapped::pair(state, inst.size().0))
-        .flatten()
-        .and_then(|pair| match load(inst, state, Some(&pair)) {
-            Ok(q) => Some(q),
-            Err(e) => {
-                log!(
-                    "{}: mapping its saved memory failed ({e:#}); reading it instead",
-                    inst.name
-                );
-                quit(inst);
-                crate::mapped::refuse(state, &e);
-                None
-            }
-        });
+        .flatten();
+    let mapped = pair.map(|pair| load(inst, state, Some(&pair)));
     let mut q = match mapped {
-        Some(q) => q,
+        Some(Ok(q)) => q,
         None => load(inst, state, None)?,
+        Some(Err(e)) => {
+            // QEMU ends when it can't load something.
+            let ended = !inst.running();
+            log!(
+                "{}: mapping its saved memory failed ({e:#}); reading it instead",
+                inst.name
+            );
+            quit(inst);
+            let q = load(inst, state, None)?;
+            // It wasn't QEMU, then, nor the VM: the pair is no good.
+            if ended {
+                crate::mapped::refuse(state, &e);
+            }
+            q
+        }
     };
     q.execute("cont", None)?;
     Ok(())
@@ -577,7 +581,9 @@ fn launch(
     }
     if let Some(i) = incoming {
         let from = i.pair.map_or(i.state, |p| &p.device);
-        args.extend(["-incoming".into(), file_uri(from)]);
+        // -S: whatever the state says, the guest waits for `start_resumed`. One that ran on a pair
+        // couldn't go back to its state: the disk would have moved on.
+        args.extend(["-S".into(), "-incoming".into(), file_uri(from)]);
         if let Some(p) = i.pair {
             args.extend(crate::mapped::memory_args(Arch::HOST, mem, &p.ram));
         }
