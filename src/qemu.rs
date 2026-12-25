@@ -221,17 +221,62 @@ pub fn launch_macos(inst: &Instance, incoming: Option<&Path>, boot: crate::vz::B
 }
 
 /// The `-drive` option that has QEMU read and write `disk` through io_uring on Linux, without
-/// handing each request to another thread. Tried first: QEMU doesn't start with it where the
-/// kernel, its settings or QEMU's build leave it out.
+/// handing each request to another thread. QEMU doesn't start with it where the kernel, its
+/// settings or QEMU's build leave it out, so it is tried first, once for as long as those stay.
 fn disk_aio(disk: &Path) -> &'static str {
+    let tried = aio_record();
+    let key = aio_key();
     let works = !crate::host::MACOS
-        && Command::new("qemu-img")
-            .args(["bench", "-c", "1", "-s", "512", "-i", "io_uring"])
-            .args(["-t", "writeback", "-f", "qcow2"])
-            .arg(disk)
-            .output()
-            .is_ok_and(|o| o.status.success());
-    if works { ",aio=io_uring" } else { "" }
+        && (key.is_some() && std::fs::read_to_string(&tried).ok() == key || {
+            let works = Command::new("qemu-img")
+                .args(["bench", "-c", "1", "-s", "512", "-i", "io_uring"])
+                .args(["-t", "writeback", "-f", "qcow2"])
+                .arg(disk)
+                .output()
+                .is_ok_and(|o| o.status.success());
+            if let (true, Some(key)) = (works, key) {
+                let _ = std::fs::create_dir_all(crate::instance::cache_dir());
+                let _ = std::fs::write(&tried, key);
+            }
+            works
+        });
+    if works { AIO } else { "" }
+}
+
+const AIO: &str = ",aio=io_uring";
+
+/// Says that io_uring worked, with what (`aio_key`). Removed when a QEMU failed to start with it.
+fn aio_record() -> PathBuf {
+    crate::instance::cache_dir().join("io-uring")
+}
+
+/// Try io_uring again, whatever is remembered. Another start may have removed the record already.
+fn aio_still_works(disk: &Path) -> bool {
+    let _ = std::fs::remove_file(aio_record());
+    !disk_aio(disk).is_empty()
+}
+
+/// What decides whether io_uring works: this run of the kernel and its switch, and the QEMU build.
+fn aio_key() -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    let read = |f: &str| std::fs::read_to_string(f).map(|s| s.trim().to_string());
+    let build = |bin: PathBuf| {
+        let m = std::fs::metadata(&bin).ok()?;
+        Some(format!(
+            "{} {} {} {}",
+            bin.display(),
+            m.ino(),
+            m.len(),
+            m.mtime()
+        ))
+    };
+    Some(format!(
+        "{}\n{}\n{}\n{}\n",
+        read("/proc/sys/kernel/random/boot_id").ok()?,
+        read("/proc/sys/kernel/io_uring_disabled").unwrap_or_default(),
+        build(which("qemu-img")?)?,
+        build(qemu_bin().ok()?)?,
+    ))
 }
 
 /// Boot the Windows installer. WinPE has no virtio-gpu driver, so it gets ramfb.
@@ -555,6 +600,10 @@ fn launch(
         .arg(inst.pid_file())
         .args(extra);
     let started = spawn(inst, cmd, Duration::from_secs(30));
+    // What is remembered about io_uring may not hold in this process's sandbox.
+    if started.is_err() && args.iter().any(|a| a.ends_with(AIO)) && !aio_still_works(&inst.disk()) {
+        return launch(inst, extra, incoming, installer);
+    }
     if inst.os == Os::Macos {
         // QEMU has read it.
         let _ = std::fs::remove_file(crate::macos_x86::smc_config(inst));
@@ -1032,6 +1081,15 @@ impl Qmp {
 
 #[cfg(test)]
 mod tests {
+
+    /// Of several starts that fail together, only one finds a record to remove.
+    #[test]
+    fn io_uring_is_tried_again_even_if_another_start_removed_the_record() {
+        let disk = std::env::temp_dir().join(format!("agentpc-no-disk-{}", std::process::id()));
+        for _ in 0..2 {
+            assert!(!super::aio_still_works(&disk));
+        }
+    }
 
     #[test]
     fn migration_status_maps_to_wait_or_stop() {
