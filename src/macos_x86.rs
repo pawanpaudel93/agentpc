@@ -200,7 +200,7 @@ pub fn qemu_args(inst: &Instance) -> Result<Vec<String>> {
         "-drive".into(),
         format!(
             "file={},if=none,id=disk,format=qcow2,discard=unmap,cache=writeback",
-            inst.disk().display()
+            crate::layers::disk_path(inst).display()
         ),
         "-device".into(),
         "virtio-blk-pci,drive=disk,bootindex=9".into(),

@@ -248,15 +248,12 @@ fn has_armv8_4(cpuinfo: &str) -> bool {
 }
 
 /// Whether copying a file in `dir` takes no space, as `std::fs::copy` shares its blocks: on APFS,
-/// and on Linux's Btrfs and XFS but not ext4.
+/// and on Linux's Btrfs and XFS but not ext4 (see `layers`).
 pub fn copies_are_free(dir: &Path) -> bool {
     if MACOS {
         return true;
     }
-    // One of its own for each call: calls that overlap would delete each other's.
-    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let probe = dir.join(format!(".clone-probe-{}-{n}", std::process::id()));
+    let probe = probe_name(dir, ".clone-probe");
     let copy = probe.with_extension("copy");
     let cloned = std::fs::write(&probe, [1; 4096]).is_ok()
         && std::process::Command::new("cp")
@@ -318,6 +315,24 @@ fn copy_small(from: &Path, to: &Path) -> std::io::Result<()> {
         at = hole;
     }
     copy.set_len(size as u64)
+}
+
+/// Whether files in `dir` can have several names, which some file systems (exFAT, network ones)
+/// don't know.
+pub fn has_hard_links(dir: &Path) -> bool {
+    let probe = probe_name(dir, ".link-probe");
+    let link = probe.with_extension("link");
+    let linked = std::fs::write(&probe, "").is_ok() && std::fs::hard_link(&probe, &link).is_ok();
+    let _ = std::fs::remove_file(&probe);
+    let _ = std::fs::remove_file(&link);
+    linked
+}
+
+/// A name in `dir` of its own for each call: calls that overlap would delete each other's.
+fn probe_name(dir: &Path, kind: &str) -> PathBuf {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    dir.join(format!("{kind}-{}-{n}", std::process::id()))
 }
 
 /// `std::fs::copy`, but a file's holes stay holes on Linux too: written out as zeros, those of a

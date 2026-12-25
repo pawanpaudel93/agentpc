@@ -577,19 +577,32 @@ pub fn parse_cursor(s: &str, vm: &str, job: u64) -> Result<Resume, String> {
     }))
 }
 
+/// The instance file that says which disk this is, once its file no longer does (`layers`).
+pub const DISK_ID: &str = "disk-id";
+
 /// What identifies this incarnation of a VM's disk: its slot, when its directory was created,
 /// and the disk file's inode and creation time. `reset_vm` and `restore_vm` replace the disk
 /// file, and a deleted and recreated VM has a new directory, so a cursor from before either
-/// no longer matches. Not secret, and nothing is stored: it is read from the file system.
+/// no longer matches. A checkpoint can move the VM to another file too, which keeps the first
+/// one's identity (`DISK_ID`). Not secret.
 pub fn vm_generation(dir: &Path, slot: u16) -> String {
+    let disk = std::fs::read_to_string(dir.join(DISK_ID)).unwrap_or_else(|_| disk_id(dir));
+    format!("{slot}:{}:{disk}", birth(dir))
+}
+
+/// When a file was created, in seconds.
+fn birth(p: &Path) -> u64 {
+    std::fs::metadata(p)
+        .ok()
+        .and_then(|m| m.created().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_secs())
+}
+
+/// What tells the disk in the instance directory `dir` from others by its file, for one that
+/// has no `DISK_ID`.
+pub fn disk_id(dir: &Path) -> String {
     use std::os::unix::fs::MetadataExt;
-    let birth = |p: &Path| {
-        std::fs::metadata(p)
-            .ok()
-            .and_then(|m| m.created().ok())
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map_or(0, |d| d.as_secs())
-    };
     // A macOS VM's disk is a raw image.
     let disk = ["disk.qcow2", "disk.img"]
         .map(|n| dir.join(n))
@@ -597,7 +610,7 @@ pub fn vm_generation(dir: &Path, slot: u16) -> String {
         .find(|p| p.exists())
         .unwrap_or_else(|| dir.join("disk.qcow2"));
     let ino = std::fs::metadata(&disk).map_or(0, |m| m.ino());
-    format!("{slot}:{}:{ino}:{}", birth(dir), birth(&disk))
+    format!("{ino}:{}", birth(&disk))
 }
 
 // ---------------------------------------------------------------------------------------------

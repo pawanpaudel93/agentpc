@@ -248,7 +248,7 @@ mod tests {
 
         // A checkpoint: pause, save, copy the disk while paused, run on.
         let (state, seen) = (dir.join("state"), AtomicBool::new(false));
-        qemu::checkpoint(&inst, &state, || {
+        qemu::checkpoint(&inst, &mut q, &state, |_| {
             seen.store(fake.paused.load(Ordering::SeqCst), Ordering::SeqCst);
             Ok(())
         })
@@ -262,7 +262,7 @@ mod tests {
 
         // A save that fails is reported, and the machine still runs on.
         let bad = dir.join("no/such/dir/state");
-        let err = qemu::checkpoint(&inst, &bad, || Ok(())).unwrap_err();
+        let err = qemu::checkpoint(&inst, &mut q, &bad, |_| Ok(())).unwrap_err();
         assert!(format!("{err:#}").contains("saving vm failed"), "{err:#}");
         assert_eq!(qemu::status(&inst), Some(qemu::RunState::Running));
 
@@ -271,7 +271,7 @@ mod tests {
         // Where memory can't be saved at all, the disk still is, paused.
         fake.cant_save.store(true, Ordering::SeqCst);
         let (none, seen) = (dir.join("none"), AtomicBool::new(false));
-        qemu::checkpoint(&inst, &none, || {
+        qemu::checkpoint(&inst, &mut q, &none, |_| {
             seen.store(fake.paused.load(Ordering::SeqCst), Ordering::SeqCst);
             Ok(())
         })
@@ -288,7 +288,7 @@ mod tests {
             inst.image = "macos-26".parse().unwrap();
             inst.os = inst.image.os;
             let seen = AtomicBool::new(false);
-            qemu::checkpoint(&inst, &none, || {
+            qemu::checkpoint(&inst, &mut q, &none, |_| {
                 seen.store(fake.paused.load(Ordering::SeqCst), Ordering::SeqCst);
                 Ok(())
             })

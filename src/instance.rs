@@ -1005,7 +1005,7 @@ pub fn migrate_legacy_images() -> Result<()> {
             );
             let st = std::process::Command::new("qemu-img")
                 .args(["rebase", "-u", "-F", "qcow2", "-b", &base])
-                .arg(inst.disk())
+                .arg(crate::layers::lowest(&inst)?)
                 .status()
                 .context("run qemu-img")?;
             if !st.success() {

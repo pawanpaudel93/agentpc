@@ -909,6 +909,9 @@ pub fn clean(dry_run: bool) -> Result<String> {
                 targets.push((cp.path(), "unfinished checkpoint"));
             }
         }
+        for layer in inst.iter().filter_map(|i| crate::layers::unused(i).ok()) {
+            targets.extend(layer.into_iter().map(|l| (l, "unused disk layer")));
+        }
     }
 
     // Half-written image files from a crashed build, pull or snapshot (`.qcow2.tmp`,

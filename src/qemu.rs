@@ -399,33 +399,68 @@ pub fn save_state(inst: &Instance, out: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Like `save_state`, but the VM runs on: `copy_disk` runs while it is still paused, so
-/// the disk it copies matches the saved RAM. Where this computer can't save a macOS VM's memory
-/// at all, only the disk is copied and `out` isn't written. Returns how long the VM was paused.
+/// Like `save_state`, but the VM runs on: `save_disk` runs while it is still paused, so the disk
+/// it saves matches the saved RAM. Where this computer can't save a macOS VM's memory at all,
+/// only the disk is saved and `out` isn't written. Returns how long the VM was paused.
 pub fn checkpoint(
     inst: &Instance,
+    q: &mut Qmp,
     out: &Path,
-    copy_disk: impl FnOnce() -> Result<()>,
+    save_disk: impl FnOnce(&mut Qmp) -> Result<()>,
 ) -> Result<Duration> {
-    let mut q = Qmp::connect(inst)?;
     let paused = Instant::now();
     if !can_save_memory(inst) {
         // Pausing also writes what QEMU still holds of the disk.
         q.execute("stop", None)?;
-        let saved = copy_disk();
+        let saved = save_disk(q);
         q.execute("cont", None)?;
         return saved.map(|()| paused.elapsed());
     }
-    let saved = match pause_and_save(inst, &mut q, out) {
+    let saved = match pause_and_save(inst, q, out) {
         // Refused before anything was saved, so the VM is still paused.
         Err(e) if crate::vz::cant_save(&e) => {
             log!("{}: {e:#}; saving its disk only", inst.name);
-            copy_disk()
+            save_disk(q)
         }
-        saved => saved.and_then(|()| copy_disk()),
+        saved => saved.and_then(|()| save_disk(q)),
     };
     q.execute("cont", None)?;
     saved.map(|()| paused.elapsed())
+}
+
+/// End what an interrupted checkpoint left: a save that still runs, which would refuse another and
+/// pause the VM in the end, or a VM that one paused.
+pub fn end_interrupted_save(inst: &Instance) -> Result<()> {
+    if inst.os.in_vz() {
+        return Ok(());
+    }
+    let mut q = Qmp::connect(inst)?;
+    stop_migrating(inst, &mut q)?;
+    if q.execute("query-status", None)?["status"] == "postmigrate" {
+        q.execute("cont", None)?;
+    }
+    Ok(())
+}
+
+/// Cancel a migration that still runs.
+fn stop_migrating(inst: &Instance, q: &mut Qmp) -> Result<()> {
+    let status = q.execute("query-migrate", None)?;
+    if matches!(
+        status["status"].as_str(),
+        None | Some("none" | "completed" | "failed" | "cancelled")
+    ) {
+        return Ok(());
+    }
+    q.execute("migrate_cancel", None)?;
+    // An error is the word for `cancelled`.
+    let _ = wait_for_migration(
+        inst,
+        q,
+        "stopping the save of",
+        Duration::from_secs(30),
+        Duration::from_millis(10),
+    );
+    Ok(())
 }
 
 /// Whether saved memory brings this VM back. For macOS in QEMU that is only known once an image's
@@ -544,6 +579,8 @@ fn launch(
     }
     let d = &inst.dir;
     ensure_down(inst)?;
+    crate::layers::adopt(inst);
+    let disk = crate::layers::disk_path(inst);
     // Held until this VM counts as running.
     let _claim = match inst.os {
         Os::Macos => Some(crate::macos_x86::claim_run(inst)?),
@@ -598,8 +635,8 @@ fn launch(
             args.push("-drive".into());
             args.push(format!(
                 "file={},id=data,format=qcow2,if=none,discard=unmap,cache=writeback{}",
-                inst.disk().display(),
-                disk_aio(&inst.disk())
+                disk.display(),
+                disk_aio(&disk)
             ));
             args.extend(
                 ["-device", "scsi-hd,drive=data,bus=scsi0.0,bootindex=3"].map(String::from),
@@ -620,8 +657,8 @@ fn launch(
             args.push("-drive".into());
             args.push(format!(
                 "file={},if=virtio,format=qcow2,discard=unmap,cache=writeback{}",
-                inst.disk().display(),
-                disk_aio(&inst.disk())
+                disk.display(),
+                disk_aio(&disk)
             ));
         }
         Os::Macos => args.extend(crate::macos_x86::qemu_args(inst)?),
@@ -1015,6 +1052,7 @@ fn status_within(inst: &Instance, limit: Duration) -> Option<RunState> {
 /// interrupted checkpoint. Best-effort.
 pub fn resume_if_paused(inst: &Instance) {
     if let Some(RunState::Halted(_)) = status_within(inst, Duration::from_secs(60)) {
+        let _ = end_interrupted_save(inst);
         let _ = Qmp::connect(inst).and_then(|mut q| q.execute("cont", None));
     }
 }

@@ -9,6 +9,7 @@ mod host;
 mod image;
 mod instance;
 mod jobs;
+mod layers;
 mod macos;
 mod macos_x86;
 mod mapped;
@@ -243,6 +244,9 @@ enum Cmd {
     /// Prepare a snapshot's or checkpoint's memory for faster starts (see `mapped`)
     #[command(name = mapped::COMMAND, hide = true)]
     MapRam { name: String },
+    /// Delete the disk layers that QEMU is merging, once it has (see `layers`)
+    #[command(name = layers::SWEEP_COMMAND, hide = true)]
+    SweepMerged { name: String },
     /// Run a macOS VM (its background process, see `vz`)
     #[command(name = vz::RUN_COMMAND, hide = true)]
     VzRun {
@@ -526,6 +530,7 @@ fn run(cli: Cli) -> Result<()> {
         }
         Cmd::Viewer => viewer::serve(),
         Cmd::MapRam { name } => mapped::run(&name),
+        Cmd::SweepMerged { name } => layers::sweep_merged(&name),
         Cmd::VzRun {
             dir,
             state,

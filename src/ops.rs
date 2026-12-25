@@ -13,7 +13,7 @@ use anyhow::{Context, Result, bail};
 
 use crate::host::{Arch, copy_file};
 use crate::instance::{Image, Instance, Os, pid_alive, ssh_key};
-use crate::{log, qemu, viewer};
+use crate::{jobs, layers, log, qemu, viewer};
 
 /// Session env for cua-driver: the Linux guests' autologin X session (the `agent` user,
 /// uid 1000) and its AT-SPI bus.
@@ -1109,6 +1109,7 @@ pub fn clone_disk(inst: &Instance) -> Result<()> {
     };
     let base_name = base.file_name().unwrap();
     let _ = std::fs::remove_file(inst.disk());
+    let _ = std::fs::remove_file(inst.dir.join(jobs::DISK_ID));
     let _ = std::fs::remove_file(inst.dir.join(ZONE_MARKER));
     forget_checkpoint_origin(inst);
     if inst.os.in_vz() {
@@ -1403,7 +1404,7 @@ const RECORDS_ATTEMPTS: u32 = 4;
 /// The pause between those attempts.
 const RECORDS_RETRY_PAUSE: Duration = Duration::from_secs(3);
 
-/// A new VM whose disk and firmware vars are APFS clones of checkpoint `from`. The checkpoint's
+/// A new VM whose disk and firmware vars are clones of checkpoint `from`'s. The checkpoint's
 /// memory is never used: the VM boots cold, so its size is free, and offline, size and owner
 /// come from this call. It depends on the image only: deleting the source VM or the
 /// checkpoint later doesn't affect it. Its guest's agentpc job records (which came with the
@@ -1428,14 +1429,19 @@ pub fn create_from_checkpoint(
     })?;
     let cp = validate_source(&source, &from.label, want_image)?;
     precheck(&source.image, name, memory, cpus)?;
-    ensure_space_to_copy(&cp.join(source.os.disk_name()), 4, "create a VM")?;
+    let layered = layers::wanted(&source);
+    if layered {
+        ensure_free_space(4, "create a VM")?;
+    } else {
+        ensure_space_to_copy(&cp.join(source.os.disk_name()), 4, "create a VM")?;
+    }
     let (inst, _instance_lock) = reserve(&source.image, name, memory, cpus, offline)?;
     fill_or_discard(&inst, || {
         copy_checkpoint_locked(
             &source.lock_path(),
             &crate::instance::image_lock_path(&inst.image),
             || source.dir.is_dir(),
-            || clone_checkpoint_files(&cp, &inst),
+            || clone_checkpoint_files(&cp, &inst, layered),
         )?;
         record_checkpoint_origin(&inst, from)?;
         // Before the first boot, as in `create`.
@@ -1804,6 +1810,10 @@ fn boot_from(inst: &Instance, state: Option<&Path>) -> Result<String> {
     }
     let took = took?;
     log!("{} ready in {:.1}s", inst.name, took.as_secs_f32());
+    if !running {
+        // What the last disk left, after a reset or restore.
+        layers::tidy(inst);
+    }
     if let Some(state) = state.filter(|_| warm && !running) {
         crate::mapped::derive_later(inst, state);
     }
@@ -2016,20 +2026,31 @@ fn validate_source(source: &Instance, label: &str, want_image: Option<&str>) -> 
     Ok(dir)
 }
 
-/// Clone checkpoint `cp`'s disk and firmware vars into a new instance (`fs::copy` is an APFS
-/// clone here), owner-writable. The disk keeps its relative backing path
+/// Clone checkpoint `cp`'s disk and firmware vars into a new instance, owner-writable. The disk is
+/// an overlay on the checkpoint's own if `layered`, else a copy. The disk keeps its relative backing path
 /// (`../../images/<base>`), which resolves from the instance directory; that base stays, since
 /// the source VM still uses it and images aren't replaced while VMs use them. No resume
 /// marker: a VM made from a checkpoint always boots cold.
-fn clone_checkpoint_files(cp: &Path, inst: &Instance) -> Result<()> {
+fn clone_checkpoint_files(cp: &Path, inst: &Instance, layered: bool) -> Result<()> {
     let (disk, vars) = (cp.join(inst.os.disk_name()), cp.join("vars.fd"));
     if !(disk.is_file() && vars.is_file()) {
         bail!("no_such_checkpoint: the checkpoint was deleted before it could be copied");
     }
     let _ = std::fs::remove_file(inst.resume_marker());
     let _ = std::fs::remove_file(inst.dir.join(ZONE_MARKER));
-    copy_file(&disk, &inst.disk()).context("copy the checkpoint's disk")?;
-    set_writable(&inst.disk())?;
+    let source = cp
+        .parent()
+        .and_then(Path::parent)
+        .context("a checkpoint's directory")?;
+    if layered {
+        layers::share(source, &disk, inst).context("share the checkpoint's disk")?;
+    } else {
+        copy_file(&disk, &inst.disk()).context("copy the checkpoint's disk")?;
+        set_writable(&inst.disk())?;
+        if !inst.os.in_vz() {
+            layers::share_below(source, &disk, inst).context("copy the checkpoint's disk")?;
+        }
+    }
     copy_file(&vars, &inst.vars()).context("copy the checkpoint's firmware vars")?;
     set_writable(&inst.vars())?;
     if inst.os.in_vz() {
@@ -2165,8 +2186,8 @@ fn checkpoint_saved_text(label: &str, name: &str, memory: bool, flush: &Flush) -
 /// older checkpoint of that name). A running VM first writes its pending data to disk (bounded
 /// by FLUSH_LIMIT; a failure is reported, not fatal), then pauses while its memory and
 /// disk are saved (seconds), and carries on. Disk copies are clones on APFS, Btrfs and XFS, so they
-/// take no space until the VM writes more; on other file systems they are whole, and the pause
-/// lasts as long as they take. Where this Mac can't save a macOS VM's memory, the checkpoint has only its disk, and the reply says so.
+/// take no space until the VM writes more; elsewhere the disk is frozen instead (`layers`), or
+/// copied whole in the pause if the file system has no hard links. Where this Mac can't save a macOS VM's memory, the checkpoint has only its disk, and the reply says so.
 pub fn checkpoint(inst: &Instance, label: &str) -> Result<String> {
     let _lock = inst.lock()?;
     let dir = checkpoint_dir(inst, label)?;
@@ -2176,10 +2197,22 @@ pub fn checkpoint(inst: &Instance, label: &str) -> Result<String> {
         .dir
         .join("checkpoints")
         .join(format!(".partial-{label}"));
-    let _ = std::fs::remove_dir_all(&tmp); // before the space check: it can be large
-    // A checkpoint clones the disk and, for a running VM, writes a RAM-sized state file.
-    let (mem_gb, _) = inst.size();
-    ensure_space_to_copy(&inst.disk(), u64::from(mem_gb) + 2, "checkpoint")?;
+    // What the one it replaces is called until it is deleted, which takes a while.
+    let old = tmp.with_file_name(format!(".partial-.{label}"));
+    // Before the space check: they can be large.
+    let _ = std::fs::remove_dir_all(&tmp);
+    let _ = std::fs::remove_dir_all(&old);
+    // A checkpoint copies or freezes the disk and, for a running VM, writes a RAM-sized state file.
+    let mem_gb = u64::from(inst.size().0);
+    let layered = layers::wanted(inst);
+    if layered {
+        ensure_free_space(mem_gb + 2, "checkpoint")?;
+    } else {
+        ensure_space_to_copy(&inst.disk(), mem_gb + 2, "checkpoint")?;
+    }
+    if inst.running() {
+        qemu::end_interrupted_save(inst)?;
+    }
     // Before the pause: a VM made from this checkpoint (create_vm from_checkpoint) boots cold
     // from its disk, which then has to hold what the guest still kept in its page cache.
     let flush = flush_step(inst.running(), || flush_guest(inst, FLUSH_LIMIT));
@@ -2190,18 +2223,52 @@ pub fn checkpoint(inst: &Instance, label: &str) -> Result<String> {
         );
     }
     std::fs::create_dir_all(&tmp)?;
-    let copy = || -> Result<()> {
+    let copy = |disk: &Path| -> Result<()> {
         if inst.os.in_vz() && !inst.running() {
             crate::vz::wait_released(inst)?;
         }
-        copy_file(&inst.disk(), &tmp.join(inst.os.disk_name()))?;
-        copy_file(&inst.vars(), &tmp.join("vars.fd"))?;
+        copy_file(disk, &tmp.join(inst.os.disk_name()))?;
         Ok(())
     };
+    let copy_vars = || copy_file(&inst.vars(), &tmp.join("vars.fd")).map_err(anyhow::Error::from);
     let saved = if inst.running() {
-        qemu::checkpoint(inst, &tmp.join("state"), copy)
+        qemu::Qmp::connect(inst).and_then(|mut q| {
+            let frozen = if layered {
+                layers::freeze(inst, Some(&mut q))?
+            } else {
+                None
+            };
+            if layered && frozen.is_none() {
+                // Started by an agentpc without layers.
+                ensure_space_to_copy(&inst.disk(), mem_gb + 2, "checkpoint")?;
+            }
+            qemu::checkpoint(inst, &mut q, &tmp.join("state"), |q| {
+                match &frozen {
+                    Some(f) => match f.switch(inst, q) {
+                        Ok(()) => f.save_in(inst, &tmp)?,
+                        Err(e) => {
+                            log!("{}: copying its disk ({e:#})", inst.name);
+                            copy(&f.file(inst))?;
+                        }
+                    },
+                    None => copy(&layers::disk_path(inst))?,
+                }
+                copy_vars()
+            })
+        })
     } else {
-        copy().map(|()| Duration::ZERO)
+        let frozen = if layered {
+            layers::freeze(inst, None)
+        } else {
+            Ok(None)
+        };
+        frozen
+            .and_then(|frozen| match frozen {
+                Some(f) => f.save_in(inst, &tmp),
+                None => copy(&inst.disk()),
+            })
+            .and_then(|()| copy_vars())
+            .map(|()| Duration::ZERO)
     };
     let paused = match saved {
         Ok(paused) => paused,
@@ -2214,10 +2281,14 @@ pub fn checkpoint(inst: &Instance, label: &str) -> Result<String> {
             });
         }
     };
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::rename(&tmp, &dir)?;
-    // The guest's clock stood still during the pause, which lasts as long as a full copy of the
-    // disk takes where the file system can't share it. It is moved on by that much rather than
+    let _ = std::fs::rename(&dir, &old);
+    if let Err(e) = std::fs::rename(&tmp, &dir) {
+        let _ = std::fs::rename(&old, &dir);
+        return Err(e).with_context(|| format!("save {}", dir.display()));
+    }
+    let _ = std::fs::remove_dir_all(&old);
+    // The guest's clock stood still during the pause, which lasts as long as saving the memory
+    // takes, and a copy of the disk if that is needed. It is moved on by that much rather than
     // set, as the guest may have been given another date on purpose. Best-effort, and only for a
     // guest that answered the flush.
     if flush == Flush::Flushed
@@ -2230,6 +2301,7 @@ pub fn checkpoint(inst: &Instance, label: &str) -> Result<String> {
             inst.name
         );
     }
+    layers::tidy(inst);
     let memory = dir.join("state").is_file();
     Ok(checkpoint_saved_text(label, &inst.name, memory, &flush))
 }
@@ -2262,25 +2334,43 @@ pub fn restore(inst: &Instance, label: &str) -> Result<String> {
     // An interrupted restore of agentpc 0.1.12 and older left this one.
     let _ = std::fs::remove_file(inst.dir.join(".disk.restore.qcow2"));
     let _ = std::fs::remove_file(&vars_tmp);
-    // No more than the copy: going back to a checkpoint is also a way to free space.
-    ensure_space_to_copy(&dir.join(inst.os.disk_name()), 0, "restore")?;
+    let cp_disk = dir.join(inst.os.disk_name());
+    let layered = layers::wanted(inst);
+    if !layered {
+        // No more than the copy: going back to a checkpoint is also a way to free space.
+        ensure_space_to_copy(&cp_disk, 0, "restore")?;
+    }
     // Copy into a temp in the same dir (a clone on APFS), then rename over the live files, so an
     // interrupted restore can't leave a half-written disk. The VM runs on until the copies are
     // whole: one that fails must not cost the user what was running.
-    let copied = (|| -> Result<()> {
-        copy_file(&dir.join(inst.os.disk_name()), &disk_tmp)?;
+    let copied = (|| -> Result<Option<String>> {
         copy_file(&dir.join("vars.fd"), &vars_tmp)?;
+        set_writable(&vars_tmp)?;
+        if layered {
+            return layers::restored(inst, &cp_disk).map(Some);
+        }
+        copy_file(&cp_disk, &disk_tmp)?;
         set_writable(&disk_tmp)?;
-        set_writable(&vars_tmp)
+        Ok(None)
     })();
-    if let Err(e) = copied {
-        let _ = std::fs::remove_file(&disk_tmp);
-        let _ = std::fs::remove_file(&vars_tmp);
-        return Err(e.context(format!("restore {label}; {} is as it was", inst.name)));
-    }
+    let overlay = match copied {
+        Ok(overlay) => overlay,
+        Err(e) => {
+            let _ = std::fs::remove_file(&disk_tmp);
+            let _ = std::fs::remove_file(&vars_tmp);
+            layers::sweep(inst);
+            return Err(e.context(format!("restore {label}; {} is as it was", inst.name)));
+        }
+    };
     stop_forwards(inst);
     qemu::quit(inst);
-    std::fs::rename(&disk_tmp, inst.disk())?;
+    match overlay {
+        Some(overlay) => layers::use_restored(inst, &overlay)?,
+        None => {
+            std::fs::rename(&disk_tmp, inst.disk())?;
+            let _ = std::fs::remove_file(inst.dir.join(jobs::DISK_ID));
+        }
+    }
     std::fs::rename(&vars_tmp, inst.vars())?;
     let _ = std::fs::remove_file(inst.resume_marker());
     let state = Some(dir.join("state")).filter(|p| p.is_file());
@@ -2296,6 +2386,7 @@ pub fn delete_checkpoint(inst: &Instance, label: &str) -> Result<String> {
         bail!("{} has no checkpoint '{label}'", inst.name);
     }
     std::fs::remove_dir_all(&dir)?;
+    layers::tidy(inst);
     Ok(format!("deleted checkpoint {label} of {}", inst.name))
 }
 
@@ -4283,7 +4374,7 @@ mod tests {
         // Left by nothing in practice; a cold boot must not find them.
         std::fs::write(new.resume_marker(), "").unwrap();
         std::fs::write(new.dir.join("tz"), "Europe/Berlin").unwrap();
-        clone_checkpoint_files(&cp, &new).unwrap();
+        clone_checkpoint_files(&cp, &new, false).unwrap();
         assert_eq!(
             std::fs::read(new.disk()).unwrap(),
             std::fs::read(cp.join("disk.qcow2")).unwrap()
@@ -4311,7 +4402,7 @@ mod tests {
     fn a_vanished_checkpoint_leaves_no_half_made_instance() {
         let (root, _source, new, cp) = checkpoint_fixture();
         std::fs::remove_dir_all(&cp).unwrap();
-        let e = fill_or_discard(&new, || clone_checkpoint_files(&cp, &new)).unwrap_err();
+        let e = fill_or_discard(&new, || clone_checkpoint_files(&cp, &new, false)).unwrap_err();
         assert!(format!("{e:#}").starts_with("no_such_checkpoint"), "{e:#}");
         assert!(!new.dir.exists(), "the new instance directory is removed");
         std::fs::remove_dir_all(root).unwrap();

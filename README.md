@@ -115,8 +115,9 @@ doesn't depend on the distribution.
   x86_64 image instead (Arch is then Arch Linux itself, not Arch Linux ARM). Those run x86
   programs directly, so they have no `x86apps` variants. On ARM64 those need an ARMv8.4 processor,
   which a Raspberry Pi or an Ampere Altra isn't.
-- **Disk.** Checkpoints, restores and VMs made from a checkpoint copy the VM's disk. On Btrfs and XFS
-  that is instant and free; on ext4 it takes the disk's size, and a running VM is paused meanwhile.
+- **Disk.** Checkpoints, restores and VMs made from a checkpoint don't copy the VM's disk: on Btrfs and
+  XFS files share their blocks, and on ext4 a checkpoint freezes the disk's file and the VM goes on in a
+  new one on top of it. File systems without either (and without hard links, such as exFAT) copy it whole.
 - Windows images are built from the ISO for the computer's processor type: `agentpc image build
   windows` downloads Microsoft's x64 or ARM64 one. On x86_64 only 25H2 has a download; other
   releases need `--iso <path>`. Unpacking the drivers needs `xz`.
@@ -560,13 +561,19 @@ The guest login is `agent` / `agent` for the desktop and `sudo`; SSH takes only 
   the disk that holds `~/.agentpc` has to stay there. `AGENTPC_MAPPED_RAM=0` turns this off. On a Mac it is off, as it hasn't been tried there; `AGENTPC_MAPPED_RAM=1` turns it on.
 - **Checkpoints.** A checkpoint pauses the VM for a few seconds, writes its memory to a file
   and clones its disk (a copy-on-write clone on APFS, Btrfs and XFS, so it costs nothing until the
-  VM writes more; on ext4 a full copy, during which the VM is paused). Restoring resumes from them like a new VM does. Each checkpoint of a running VM
+  VM writes more). On ext4, which can't share blocks between files, the disk file is frozen as a
+  layer instead (`layer-<id>.qcow2` in the VM's directory) and the VM goes on in an empty overlay on
+  it; QEMU merges layers in the background, while the VM runs, once there are 8 or no checkpoint
+  needs them. A checkpoint made during such a merge waits for it (up to 2 minutes, with the VM
+  running), and the first write to each 64 KB after a checkpoint is slower. Restoring resumes from
+  checkpoints like a new VM does. Each checkpoint of a running VM
   takes disk space about equal to the memory in use (3–4 GB for Windows); `agentpc checkpoint
   <name> <label> --delete` removes one, and deleting the VM removes all of them. The memory of one
   that the running VM was restored from takes its space until that VM stops.
 - **VMs from a checkpoint.** `create --from <vm>/<label>` (MCP `from_checkpoint`) clones the
-  checkpoint's disk and firmware vars (APFS clones) into a new VM, under the source VM's lock
-  and the image lock, and boots it cold; the new disk is backed by the image only. Before it
+  checkpoint's disk and firmware vars into a new VM (copy-on-write clones, or on ext4 hard links to
+  the disk's layers), under the source VM's lock and the image lock, and boots it cold; the new disk
+  needs the image only, whatever happens to the source. Before it
   returns, agentpc deletes its own job records in the guest (`~/agentpc-bg`; on Windows also its
   `agentpc-bg-<id>` scheduled tasks), so `list_jobs` starts empty. A checkpoint of a running VM
   first has the guest flush its writes, so the copied disk holds them.
