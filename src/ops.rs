@@ -114,7 +114,11 @@ pub fn upload(inst: &Instance, host: &Path, guest: &str) -> Result<String> {
 fn upload_new_folder(inst: &Instance, host: &Path, guest: &str) -> Result<bool> {
     // `~name`, another user's home folder, is scp's to find.
     let other_home = guest.starts_with('~') && guest != "~" && !guest.starts_with("~/");
-    if inst.os == Os::Windows || other_home || !host.is_dir() || !Path::new("/usr/bin/tar").exists()
+    if inst.os == Os::Windows
+        || other_home
+        || !host.is_dir()
+        || !Path::new("/usr/bin/tar").exists()
+        || links_loop(host, &[])
     {
         return Ok(false);
     }
@@ -124,6 +128,22 @@ fn upload_new_folder(inst: &Instance, host: &Path, guest: &str) -> Result<bool> 
         Err(e) if e.to_string().contains(crate::guest::FOLDER_EXISTS) => Ok(false),
         copied => copied.map(|()| true),
     }
+}
+
+/// Whether following the links in `dir` leads back into a folder being read (packages that link to
+/// each other, say). scp gives up on those 64 folders deep; GNU tar goes on until it crashes.
+fn links_loop(dir: &Path, above: &[(u64, u64)]) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(id) = dir.metadata().map(|m| (m.dev(), m.ino())) else {
+        return false;
+    };
+    let within = [above, &[id]].concat();
+    let mut entries = std::fs::read_dir(dir).into_iter().flatten().flatten();
+    above.contains(&id)
+        || entries.any(|e| {
+            let path = e.path();
+            path.is_dir() && links_loop(&path, &within)
+        })
 }
 
 /// A tar of what is in the folder `host`, with what its links lead to in their place.
@@ -2826,6 +2846,13 @@ mod tests {
         pipe(pack_followed(&from), unpack()).unwrap();
         assert!(!to.join("link").is_symlink());
         assert_eq!(std::fs::read_to_string(to.join("link")).unwrap(), "text");
+        // Two folders linking to each other: not one for tar, which would never end.
+        std::fs::create_dir_all(from.join("a/b")).unwrap();
+        std::os::unix::fs::symlink("a", from.join("again")).unwrap();
+        assert!(!links_loop(&from, &[]));
+        std::os::unix::fs::symlink("../..", from.join("a/b/up")).unwrap();
+        assert!(links_loop(&from, &[]));
+        std::fs::remove_file(from.join("a/b/up")).unwrap();
         if !crate::host::MACOS {
             // As scp does, it says so rather than leave one out.
             std::os::unix::fs::symlink("nowhere", from.join("dangling")).unwrap();
