@@ -460,6 +460,32 @@ pub fn snapshot(image: &Image) -> Result<()> {
     snapshot_locked(image)
 }
 
+/// The snapshot of an image just downloaded, in one boot. Its disk needs no `bake_base`: what
+/// this agentpc's guest setup changes goes into the snapshot, which VMs of other sizes then boot
+/// from too (see `boots_from_snapshot`). An image that doesn't say what it was baked with gets
+/// one.
+pub(crate) fn snapshot_downloaded(image: &Image) -> Result<()> {
+    if read_info(image).is_some_and(|i| !i.base_guest_scripts.is_empty()) {
+        prepare_snapshot(image)?;
+        capture(image)
+    } else {
+        snapshot_locked(image)
+    }
+}
+
+/// Whether VMs that can't resume `image`'s snapshot, being of another size, boot from its disk
+/// rather than the image's, whose guest setup is older than this one.
+pub(crate) fn boots_from_snapshot(image: &Image) -> bool {
+    image.os.is_linux()
+        && image.has_snapshot()
+        && read_info(image).is_some_and(|i| newer_in_snapshot(&i))
+}
+
+fn newer_in_snapshot(info: &ImageInfo) -> bool {
+    // One baked before that was recorded (empty) has what its snapshot has.
+    !info.base_guest_scripts.is_empty() && info.base_guest_scripts != info.guest_scripts
+}
+
 /// The hidden VM a build uses, as a fresh clone of the image (replacing an interrupted run's).
 fn scratch_clone(image: &Image) -> Result<BuildGuard> {
     let name = format!("_build-{image}");
@@ -588,7 +614,17 @@ fn lacks_setup(image: &Image, info: Option<&ImageInfo>) -> bool {
 
 /// `snapshot`, for a caller already holding the image lock.
 pub(crate) fn snapshot_locked(image: &Image) -> Result<()> {
-    let os = image.os;
+    prepare_snapshot(image)?;
+    if base_is_baked(image) {
+        log!("{image}'s base disk already has this agentpc's guest setup");
+    } else {
+        bake_base(image)?;
+    }
+    capture(image)
+}
+
+/// Whether `image`'s snapshot can be taken now.
+fn prepare_snapshot(image: &Image) -> Result<()> {
     if !image.exists() {
         bail!(
             "no {image} image; run: {} image build {image}",
@@ -604,11 +640,12 @@ pub(crate) fn snapshot_locked(image: &Image) -> Result<()> {
             names.join(", ")
         );
     }
-    if base_is_baked(image) {
-        log!("{image}'s base disk already has this agentpc's guest setup");
-    } else {
-        bake_base(image)?;
-    }
+    Ok(())
+}
+
+/// Boot the image and save its snapshot.
+fn capture(image: &Image) -> Result<()> {
+    let os = image.os;
     let name = format!("_snap-{image}");
     if instances_dir().join(&name).is_dir() {
         if let Ok(old) = Instance::load(&name) {
@@ -621,6 +658,17 @@ pub(crate) fn snapshot_locked(image: &Image) -> Result<()> {
     clone_image(inst, image)?;
 
     log!("booting {image} to capture its snapshot");
+    // The same disk uncompressed: VMs would decompress it on every read. Written while the VM
+    // boots from the compressed one and settles, most of which is waiting.
+    let mem = u64::from(inst.size().0) << 30;
+    let save = format!("save the {} snapshot", inst.image);
+    if !os.in_vz() && has_compressed_clusters(&image.disk()) {
+        // All that this will write, before it begins.
+        wait_for_space(unpacked_size(&image.disk()) + mem + (1 << 30), &save)?;
+    }
+    let mut unpacked = (!os.in_vz())
+        .then(|| Unpacking::of(&image.disk()))
+        .flatten();
     qemu::start(inst, &[])?;
     let took = wait_ready(inst, Duration::from_secs(os.boot_timeout()))?;
     prepare_guest(inst)?;
@@ -645,7 +693,6 @@ pub(crate) fn snapshot_locked(image: &Image) -> Result<()> {
     info.agentpc = fresh.agentpc;
     info.desktop_server = fresh.desktop_server;
     info.guest_scripts = guest_scripts_id(image);
-    write_info(image, &info)?;
     std::thread::sleep(Duration::from_secs(settle));
     if os == Os::Macos && crate::macos::setup_assistant_runs(inst)? {
         bail!(
@@ -661,23 +708,28 @@ pub(crate) fn snapshot_locked(image: &Image) -> Result<()> {
         image.snapshot_vars(),
         image.snapshot_state(),
     );
+    if newer_in_snapshot(&info) {
+        // VMs boot from this disk too, not only resume with it. The guest writes faster once the
+        // other disk is done, which is waited for anyway.
+        if let Some(u) = &mut unpacked {
+            let _ = u.qemu_img.wait();
+        }
+        crate::ops::flush_guest(inst, Duration::from_secs(120))?;
+    }
     // On macOS the old one goes only once the new memory is saved: its disk is an APFS clone, so
     // keeping both takes little space.
     if !os.in_vz() {
         image.remove_snapshot();
     }
     let state_tmp = state.with_extension("state.tmp");
-    let mem = u64::from(inst.size().0) << 30;
-    // A whole snapshot disk is the image's data plus the overlay's; a difference, the overlay's.
-    let whole = !os.in_vz() && has_compressed_clusters(&image.disk());
-    let base = if whole {
-        copy_size(os, &image.disk())
-    } else {
-        0
-    };
     wait_for_space(
-        base + copy_size(os, &inst.disk()) + mem + (1 << 30),
-        &format!("save the {} snapshot", inst.image),
+        unpacked
+            .as_ref()
+            .map_or(0, |u| u.still_needs(&image.disk()))
+            + copy_size(os, &inst.disk())
+            + mem
+            + (1 << 30),
+        &save,
     )?;
     match qemu::save_state(inst, &state_tmp) {
         // Apple's framework refuses to save some Macs' VMs (nor could it restore an older
@@ -686,6 +738,7 @@ pub(crate) fn snapshot_locked(image: &Image) -> Result<()> {
             let _ = std::fs::remove_file(&state_tmp);
             image.remove_snapshot();
             qemu::quit(inst);
+            write_info(image, &info)?;
             std::fs::remove_dir_all(&inst.dir)?;
             guard.keep();
             log!("no snapshot for {image} ({e:#}); its VMs will boot instead of resuming");
@@ -702,37 +755,35 @@ pub(crate) fn snapshot_locked(image: &Image) -> Result<()> {
         saved => saved?,
     }
     image.remove_snapshot();
+    // Nothing has the compressed disk open any more.
+    if unpacked.is_some_and(|u| !u.finish(&image.disk())) {
+        log!("the {image} image's disk stays compressed; its VMs read it more slowly");
+    }
     let disk_tmp = disk.with_extension(format!("{}.tmp", image.os.disk_ext()));
     if os.in_vz() {
         flatten(inst, &disk_tmp)?;
     } else {
-        write_snapshot_disk(&inst.disk(), &image.disk(), whole, &disk_tmp)?;
+        write_snapshot_disk(&inst.disk(), &image.disk(), &disk_tmp)?;
     }
     std::fs::rename(&disk_tmp, &disk)?;
     std::fs::copy(inst.vars(), &vars)?;
-    // Move the machine-type sidecar save_state wrote next to the temp state alongside it.
-    let sidecar = |p: &std::path::Path| {
-        let mut s = p.as_os_str().to_owned();
-        s.push(".machine");
-        PathBuf::from(s)
-    };
     // Before the state has its name: without one, no VM uses a snapshot whose trial was cut off.
     if os == Os::Macos && !os.in_vz() && !resumes(inst, &state_tmp) {
-        let _ = std::fs::remove_file(sidecar(&state_tmp));
+        let _ = std::fs::remove_file(machine_file(&state_tmp));
         let _ = std::fs::remove_file(&state_tmp);
         image.remove_snapshot();
+        write_info(image, &info)?;
         std::fs::remove_dir_all(&inst.dir)?;
         guard.keep();
         log!("no snapshot for {image}; its VMs will boot instead of resuming");
         return Ok(());
     }
-    let _ = std::fs::rename(sidecar(&state_tmp), sidecar(&state));
-    std::fs::rename(&state_tmp, &state)?;
-    for p in [&disk, &vars, &state] {
-        let mut perm = std::fs::metadata(p)?.permissions();
-        perm.set_readonly(true);
-        std::fs::set_permissions(p, perm)?;
-    }
+    finish_snapshot(
+        &state_tmp,
+        [&disk, &vars, &state],
+        &image.info_file(),
+        &info,
+    )?;
     std::fs::remove_dir_all(&inst.dir)?;
     // Snapshot artifacts are in place and the VM is gone; nothing left to clean up.
     guard.keep();
@@ -748,6 +799,86 @@ pub(crate) fn snapshot_locked(image: &Image) -> Result<()> {
     );
     crate::mapped::derive_for_image(image);
     Ok(())
+}
+
+/// The machine-type sidecar `qemu::save_state` writes next to its state.
+fn machine_file(state: &Path) -> PathBuf {
+    let mut s = state.as_os_str().to_owned();
+    s.push(".machine");
+    s.into()
+}
+
+/// Put the saved memory in its place beside the disk and vars, which completes the snapshot, and
+/// only then record what is in it: one that failed must not make the image look up to date.
+fn finish_snapshot(
+    state_tmp: &Path,
+    [disk, vars, state]: [&Path; 3],
+    info_file: &Path,
+    info: &ImageInfo,
+) -> Result<()> {
+    let _ = std::fs::rename(machine_file(state_tmp), machine_file(state));
+    std::fs::rename(state_tmp, state)?;
+    for p in [disk, vars, state] {
+        let mut perm = std::fs::metadata(p)?.permissions();
+        perm.set_readonly(true);
+        std::fs::set_permissions(p, perm)?;
+    }
+    std::fs::write(info_file, serde_json::to_vec_pretty(info)?)?;
+    Ok(())
+}
+
+/// About what the compressed disk at `p` takes uncompressed: images shrink to a third or so.
+fn unpacked_size(p: &Path) -> u64 {
+    3 * allocated(p)
+}
+
+/// A downloaded image's disk being written uncompressed, in the background.
+struct Unpacking {
+    qemu_img: std::process::Child,
+    out: PathBuf,
+}
+
+impl Unpacking {
+    /// None if the disk isn't compressed, or this can't be started.
+    fn of(disk: &Path) -> Option<Self> {
+        if !has_compressed_clusters(disk) {
+            return None;
+        }
+        let out = disk.with_extension("qcow2.tmp");
+        let qemu_img = Command::new("qemu-img")
+            .args(["convert", "-f", "qcow2", "-O", "qcow2"])
+            .args([disk, &out])
+            .spawn()
+            .ok()?;
+        Some(Self { qemu_img, out })
+    }
+
+    /// About how much more it will write.
+    fn still_needs(&self, disk: &Path) -> u64 {
+        unpacked_size(disk).saturating_sub(allocated(&self.out))
+    }
+
+    /// Wait for it and put it in the compressed disk's place. To the guests it's the same disk,
+    /// so an interruption leaves a whole one either way. False if the compressed one stays.
+    fn finish(mut self, disk: &Path) -> bool {
+        self.qemu_img.wait().is_ok_and(|st| st.success())
+            && std::fs::metadata(&self.out)
+                .map(|m| m.permissions())
+                .and_then(|mut perm| {
+                    perm.set_readonly(true);
+                    std::fs::set_permissions(&self.out, perm)
+                })
+                .and_then(|()| std::fs::rename(&self.out, disk))
+                .is_ok()
+    }
+}
+
+impl Drop for Unpacking {
+    fn drop(&mut self) {
+        let _ = self.qemu_img.kill();
+        let _ = self.qemu_img.wait();
+        let _ = std::fs::remove_file(&self.out);
+    }
 }
 
 /// Whether the saved VM comes back from `state`. QEMU keeps nothing of the SMC it gives macOS, so
@@ -787,22 +918,20 @@ fn flatten(inst: &Instance, to: &Path) -> Result<()> {
     )
 }
 
-/// Write a scratch VM's disk, an overlay on the image disk `base`, to `out` beside `base`.
-/// Normally only what differs from `base`, which stays its backing file: a whole copy would
-/// take the image's space twice, on disk and in the Mac's file cache. `whole` copies
-/// everything, for a compressed base (a pulled image's), whose data VMs would otherwise
-/// decompress on every read.
-fn write_snapshot_disk(overlay: &Path, base: &Path, whole: bool, out: &Path) -> Result<()> {
+/// Write a scratch VM's disk, an overlay on the image disk `base`, to `out` beside `base`: only
+/// what differs from `base`, which stays its backing file. A whole copy would take the image's
+/// space twice, on disk and in the Mac's file cache.
+fn write_snapshot_disk(overlay: &Path, base: &Path, out: &Path) -> Result<()> {
     // By name, resolved beside `out`, so $AGENTPC_HOME can move.
     let name = base.file_name().context("image disk has no name")?;
     let name = name.to_string_lossy();
     let (overlay, out) = (overlay.to_string_lossy(), out.to_string_lossy());
-    let mut args = vec!["convert", "-O", "qcow2"];
-    if !whole {
-        args.extend(["-B", &*name, "-F", "qcow2"]);
-    }
-    args.extend([&*overlay, &*out]);
-    run("qemu-img", &args)
+    run(
+        "qemu-img",
+        &[
+            "convert", "-O", "qcow2", "-B", &name, "-F", "qcow2", &overlay, &out,
+        ],
+    )
 }
 
 /// Whether a qcow2 stores any data compressed. True when that can't be told, for the caller's
@@ -2461,6 +2590,35 @@ fn promote_image(inst: &Instance) -> Result<()> {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn an_image_is_up_to_date_only_once_its_snapshot_is_whole() {
+        let dir = std::env::temp_dir().join(format!("agentpc-finish-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let [tmp, disk, vars, state, info_file] =
+            ["tmp", "disk", "vars", "state", "info"].map(|f| dir.join(f));
+        let info = super::ImageInfo {
+            guest_scripts: "new".into(),
+            ..Default::default()
+        };
+        let finish = || super::finish_snapshot(&tmp, [&disk, &vars, &state], &info_file, &info);
+        std::fs::write(&disk, "").unwrap();
+        std::fs::write(&info_file, "old").unwrap();
+        // The memory was never saved, then the disk's vars are missing.
+        assert!(finish().is_err());
+        std::fs::write(&tmp, "memory").unwrap();
+        assert!(finish().is_err());
+        assert_eq!(std::fs::read_to_string(&info_file).unwrap(), "old");
+        std::fs::write(&tmp, "memory").unwrap();
+        std::fs::write(super::machine_file(&tmp), "pc").unwrap();
+        std::fs::write(&vars, "").unwrap();
+        finish().unwrap();
+        let info = std::fs::read_to_string(&info_file).unwrap();
+        assert!(info.contains(r#""guest_scripts": "new""#), "{info}");
+        assert_eq!(std::fs::read_to_string(&state).unwrap(), "memory");
+        assert!(super::machine_file(&state).exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn only_copies_that_take_space_are_counted() {
         use super::{Os, allocated, copy_size};
         let file = std::env::temp_dir().join(format!("agentpc-space-{}", std::process::id()));
@@ -2476,8 +2634,8 @@ mod tests {
     }
 
     #[test]
-    fn a_snapshot_disk_holds_only_what_differs_from_an_uncompressed_image() {
-        use super::{allocated, has_compressed_clusters, write_snapshot_disk};
+    fn a_snapshot_disk_holds_only_what_differs_from_the_image() {
+        use super::{Unpacking, allocated, has_compressed_clusters, write_snapshot_disk};
         let tool = |cmd: &str, args: &[&str]| {
             let out = std::process::Command::new(cmd).args(args).output().ok()?;
             assert!(out.status.success(), "{cmd} {args:?}: {out:?}");
@@ -2529,24 +2687,44 @@ mod tests {
             // New data, and zeros where the image has data: both must carry over.
             let io = ["-c", "write -P 9 1M 2M", "-c", "write -z 8M 1M"];
             tool("qemu-io", &[&io[..], &[&at(&overlay)]].concat());
-            let whole = has_compressed_clusters(base);
-            write_snapshot_disk(&overlay, base, whole, &out).unwrap();
+            // A compressed one is replaced first, by the same disk uncompressed.
+            tool("qemu-img", &["compare", &at(&plain), &at(base)]);
+            let unpacking = Unpacking::of(base);
+            assert_eq!(unpacking.is_some(), base == &packed);
+            assert!(unpacking.is_none_or(|u| u.finish(base)));
+            assert!(!has_compressed_clusters(base), "VMs read it uncompressed");
+            assert!(base.metadata().unwrap().permissions().readonly() == (base == &packed));
+            write_snapshot_disk(&overlay, base, &out).unwrap();
             tool("qemu-img", &["compare", &at(&overlay), &at(&out)]);
             let info = tool("qemu-img", &["info", "--output=json", &at(&out)]).unwrap();
             let info: serde_json::Value = serde_json::from_str(&info).unwrap();
-            if whole {
-                assert!(info["backing-filename"].is_null());
-                assert!(!has_compressed_clusters(&out), "VMs read it uncompressed");
-            } else {
-                assert_eq!(
-                    info["backing-filename"],
-                    name.as_str(),
-                    "relative, so it can move"
-                );
-                assert!(allocated(&out) < 8 << 20, "{}", allocated(&out));
-            }
+            assert_eq!(
+                info["backing-filename"],
+                name.as_str(),
+                "relative, so it can move"
+            );
+            assert!(allocated(&out) < 8 << 20, "{}", allocated(&out));
         }
         std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn other_sizes_boot_from_the_snapshot_only_when_its_guest_setup_is_newer() {
+        use super::{ImageInfo, newer_in_snapshot};
+        for (base, snapshot, newer) in [
+            ("aa", "bb", true),
+            ("bb", "bb", false),
+            // Baked before that was recorded, or never captured with it.
+            ("", "bb", false),
+            ("", "", false),
+        ] {
+            let info = ImageInfo {
+                base_guest_scripts: base.into(),
+                guest_scripts: snapshot.into(),
+                ..Default::default()
+            };
+            assert_eq!(newer_in_snapshot(&info), newer, "{base:?} {snapshot:?}");
+        }
     }
 
     #[test]

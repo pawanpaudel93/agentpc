@@ -1102,7 +1102,7 @@ pub fn clone_disk(inst: &Instance) -> Result<()> {
     let image = &inst.image;
     // A RAM snapshot only restores into a VM of the size it was captured at.
     let live = image.has_snapshot() && inst.size() == image.default_size();
-    let (base, vars) = if live {
+    let (base, vars) = if live || crate::image::boots_from_snapshot(image) {
         (image.snapshot_disk(), image.snapshot_vars())
     } else {
         (image.disk(), image.vars())
@@ -1292,6 +1292,11 @@ pub fn create(
     precheck(image, name, memory, cpus)?;
     if !image.exists() || crate::image::unfinished(image) {
         provision_image(image)?;
+    } else if image.os.is_linux() && !image.has_snapshot() {
+        let size = image.default_size();
+        if (memory.unwrap_or(size.0), cpus.unwrap_or(size.1)) == size {
+            capture_missing_snapshot(image);
+        }
     }
     let (inst, _instance_lock) = reserve(image, name, memory, cpus, offline)?;
     fill_or_discard(&inst, || {
@@ -1646,6 +1651,45 @@ fn provision_image(image: &Image) -> Result<()> {
             crate::setup::cmd_name()
         ),
     }
+}
+
+/// Take the snapshot an image lacks because its download was cut short after the disk: without
+/// one, every VM of it would boot. One that can't be taken now is left for the next create.
+fn capture_missing_snapshot(image: &Image) {
+    let note = crate::instance::cache_dir().join(format!("{image}.no-snapshot"));
+    if failed_lately(&note) {
+        return;
+    }
+    let take = || {
+        let _lock = crate::instance::image_lock(image)?;
+        // Another create may have taken it by now, or failed to, or made a VM the disk can't change under.
+        if image.has_snapshot() || failed_lately(&note) || !image.instances()?.is_empty() {
+            return Ok(());
+        }
+        // The disk uncompressed and the memory. Taking it would wait for this much.
+        ensure_free_space(u64::from(image.default_size().0) + 6, "take a snapshot")?;
+        log!("{image} has no snapshot yet; taking it");
+        let taken = crate::image::snapshot_downloaded(image);
+        if taken.is_err() {
+            std::fs::create_dir_all(crate::instance::cache_dir())?;
+            std::fs::write(&note, env!("CARGO_PKG_VERSION"))?;
+        }
+        taken
+    };
+    if let Err(e) = take() {
+        log!("no snapshot of {image} ({e:#}); its VMs boot instead of resuming");
+    }
+}
+
+/// Whether this agentpc wrote `note` in the last hours: a try takes minutes where a VM can't be
+/// ready in time.
+fn failed_lately(note: &Path) -> bool {
+    const FOR: Duration = Duration::from_secs(6 * 3600);
+    std::fs::read_to_string(note).is_ok_and(|v| v == env!("CARGO_PKG_VERSION"))
+        && note
+            .metadata()
+            .and_then(|m| m.modified())
+            .is_ok_and(|t| t.elapsed().is_ok_and(|age| age < FOR))
 }
 
 /// Get a missing Linux image, for a caller holding its image lock: pull it, else build it
@@ -2082,14 +2126,10 @@ fn flush_command(os: Os) -> String {
     }
 }
 
-/// Ask the guest over SSH to write its pending data to disk, within FLUSH_LIMIT.
-fn flush_guest(inst: &Instance) -> Result<()> {
-    let out = ssh_within(inst, &flush_command(inst.os), FLUSH_LIMIT).with_context(|| {
-        format!(
-            "the guest did not finish within {} s",
-            FLUSH_LIMIT.as_secs()
-        )
-    })?;
+/// Ask the guest over SSH to write its pending data to disk, within `limit`.
+pub(crate) fn flush_guest(inst: &Instance, limit: Duration) -> Result<()> {
+    let out = ssh_within(inst, &flush_command(inst.os), limit)
+        .with_context(|| format!("the guest did not finish within {} s", limit.as_secs()))?;
     if !out.status.success() {
         bail!("the guest's flush failed ({})", out.status);
     }
@@ -2142,7 +2182,7 @@ pub fn checkpoint(inst: &Instance, label: &str) -> Result<String> {
     ensure_space_to_copy(&inst.disk(), u64::from(mem_gb) + 2, "checkpoint")?;
     // Before the pause: a VM made from this checkpoint (create_vm from_checkpoint) boots cold
     // from its disk, which then has to hold what the guest still kept in its page cache.
-    let flush = flush_step(inst.running(), || flush_guest(inst));
+    let flush = flush_step(inst.running(), || flush_guest(inst, FLUSH_LIMIT));
     if let Flush::NotFlushed(why) = &flush {
         log!(
             "{}: the guest did not flush its writes ({why}); checkpointing anyway",
@@ -3163,6 +3203,23 @@ mod tests {
             assert!(e.contains("shrank"), "{e}");
         }
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_snapshot_that_failed_is_left_alone_for_hours() {
+        let note = std::env::temp_dir().join(format!("agentpc-note-{}", std::process::id()));
+        let _ = std::fs::remove_file(&note);
+        assert!(!failed_lately(&note));
+        std::fs::write(&note, env!("CARGO_PKG_VERSION")).unwrap();
+        assert!(failed_lately(&note));
+        let old = std::time::SystemTime::now() - Duration::from_secs(7 * 3600);
+        let file = std::fs::File::options().write(true).open(&note).unwrap();
+        file.set_modified(old).unwrap();
+        assert!(!failed_lately(&note));
+        // Another version may manage.
+        std::fs::write(&note, "0.0.1").unwrap();
+        assert!(!failed_lately(&note));
+        std::fs::remove_file(note).unwrap();
     }
 
     /// `guest::send`, run by a local bash in place of the VM's.

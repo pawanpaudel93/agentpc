@@ -297,7 +297,7 @@ pub(crate) fn pull_locked(image: &Image) -> Result<()> {
         }
     }
     got?;
-    image::snapshot_locked(image)
+    image::snapshot_downloaded(image)
 }
 
 struct Ref {

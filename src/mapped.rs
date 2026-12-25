@@ -157,7 +157,7 @@ impl Source {
     fn image(image: &Image) -> Self {
         Self {
             state: image.snapshot_state(),
-            memory_gb: image.os.default_size().0,
+            memory_gb: image.default_size().0,
             owner: crate::instance::image_lock_path(image),
             lock: lock_of(&image.to_string()),
         }

@@ -571,11 +571,13 @@ The guest login is `agent` / `agent` for the desktop and `sudo`; SSH takes only 
   `agentpc-bg-<id>` scheduled tasks), so `list_jobs` starts empty. A checkpoint of a running VM
   first has the guest flush its writes, so the copied disk holds them.
 - **Snapshots stay local.** A memory snapshot depends on the Mac's chip and QEMU version, so
-  only the disk is published; the snapshot is recaptured after each pull (about a minute). Each
+  only the disk is published; the snapshot is recaptured after each pull, which takes one boot. A `create`
+  that finds an image without one, because its pull was cut short, takes it first (after a failed try, not for six hours). Each
   snapshot records the QEMU machine type, so it still resumes after a QEMU upgrade. The snapshot's
-  disk holds only what differs from the image's. While the image's own disk is compressed, as a
-  download is, it's a full, uncompressed copy instead, which VMs read faster. A snapshot from an
-  older agentpc is a full copy until `agentpc image snapshot <image>` takes it again.
+  disk holds only what differs from the image's, which is written uncompressed (VMs read it faster)
+  while that boot runs. An image published with an older guest setup gets this agentpc's in its
+  snapshot, which VMs of another size then boot from. A snapshot from an older agentpc is a full
+  copy until `agentpc image snapshot <image>` takes it again.
 - **Robustness.** `create` checks free disk and RAM up front and `checkpoint` checks disk;
   restore is atomic (a failed one leaves the VM as it was) and resumes a VM that was left paused;
   operations on one VM are serialized, and a stale pid file from a crash is detected rather than
