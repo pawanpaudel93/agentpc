@@ -681,7 +681,7 @@ fn scratch_image(name: &str) -> Option<Image> {
 }
 
 /// The image a half-written file in `images/` belongs to: `<image>.qcow2.tmp`,
-/// `<image>.snapshot.qcow2.tmp`, `<image>.snapshot.state.tmp` (and its `.machine` sidecar),
+/// `<image>.snapshot.qcow2.tmp`, `<image>.snapshot.state.tmp` (and its `.machine` sidecar), `<image>.snapshot.state.ram.tmp`,
 /// `<image>.vars.fd.tmp`; a macOS image's disks end in `.img`.
 fn tmp_image(name: &str) -> Option<Image> {
     let s = name.strip_suffix(".machine").unwrap_or(name);
@@ -690,6 +690,9 @@ fn tmp_image(name: &str) -> Option<Image> {
         .strip_suffix(".qcow2")
         .or_else(|| s.strip_suffix(".img"))
         .or_else(|| s.strip_suffix(".state"))
+        .or_else(|| s.strip_suffix(".state.mapped"))
+        .or_else(|| s.strip_suffix(".state.ram"))
+        .or_else(|| s.strip_suffix(".state.device"))
         .or_else(|| s.strip_suffix(".vars.fd"))?;
     s.strip_suffix(".snapshot").unwrap_or(s).parse().ok()
 }
@@ -702,6 +705,9 @@ fn image_of_file(name: &str) -> Option<Image> {
     }
     [
         ".snapshot.state.machine",
+        ".snapshot.state.mapped",
+        ".snapshot.state.ram",
+        ".snapshot.state.device",
         ".snapshot.state",
         ".snapshot.vars.fd",
         ".snapshot.qcow2",
@@ -1033,7 +1039,11 @@ pub fn clean(dry_run: bool) -> Result<String> {
                 disk_use(&image.disk().with_file_name(name))
             })
             .sum::<u64>()
-            + disk_use(&image.snapshot_state());
+            + disk_use(&image.snapshot_state())
+            + crate::mapped::files(&image.snapshot_state())
+                .iter()
+                .map(|f| disk_use(f))
+                .sum::<u64>();
         out += &format!(
             "kept: {image} ({:.1} GB) has no VMs; remove it with: {cmd} image rm {image}\n",
             gb(size)
@@ -1439,6 +1449,7 @@ mod tests {
             ("ubuntu-24.04.qcow2.tmp", "ubuntu-24.04"),
             ("ubuntu-24.04.snapshot.qcow2.tmp", "ubuntu-24.04"),
             ("arch-rolling.snapshot.state.tmp", "arch-rolling"),
+            ("arch-rolling.snapshot.state.ram.tmp", "arch-rolling"),
             ("ubuntu-24.04-x86apps.vars.fd.tmp", "ubuntu-24.04-x86apps"),
             ("macos-26.snapshot.img.tmp", "macos-26"),
             (
@@ -1454,6 +1465,9 @@ mod tests {
             (".ubuntu-x86apps.lock", "ubuntu-24.04-x86apps"),
             ("ubuntu-26.04.snapshot.state.machine", "ubuntu-26.04"),
             ("arch-rolling.snapshot.vars.fd", "arch-rolling"),
+            ("arch-rolling.snapshot.state.mapped", "arch-rolling"),
+            ("arch-rolling.snapshot.state.ram", "arch-rolling"),
+            ("arch-rolling.snapshot.state.device", "arch-rolling"),
             ("windows-11-25h2.qcow2", "windows-11-25h2"),
             ("macos-26.img", "macos-26"),
             ("macos-26.snapshot.img", "macos-26"),

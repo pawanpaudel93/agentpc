@@ -10,6 +10,7 @@ mod instance;
 mod jobs;
 mod macos;
 mod macos_x86;
+mod mapped;
 mod mcp;
 mod ops;
 mod poll_ssh;
@@ -236,6 +237,9 @@ enum Cmd {
     },
     #[command(name = "__viewer", hide = true)]
     Viewer,
+    /// Prepare a snapshot's or checkpoint's memory for faster starts (see `mapped`)
+    #[command(name = mapped::COMMAND, hide = true)]
+    MapRam { name: String },
     /// Run a macOS VM (its background process, see `vz`)
     #[command(name = vz::RUN_COMMAND, hide = true)]
     VzRun {
@@ -518,6 +522,7 @@ fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Cmd::Viewer => viewer::serve(),
+        Cmd::MapRam { name } => mapped::run(&name),
         Cmd::VzRun {
             dir,
             state,

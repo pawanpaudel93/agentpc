@@ -1688,6 +1688,9 @@ fn boot_from(inst: &Instance, state: Option<&Path>) -> Result<String> {
     }
     let took = took?;
     log!("{} ready in {:.1}s", inst.name, took.as_secs_f32());
+    if let Some(state) = state.filter(|_| warm && !running) {
+        crate::mapped::derive_later(inst, state);
+    }
     Ok(info(inst) + &note + &macos_notes(inst))
 }
 

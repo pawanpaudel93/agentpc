@@ -287,18 +287,49 @@ pub fn start_windows_installer(inst: &Instance, extra: &[String]) -> Result<()> 
 /// Resume a clone from a saved RAM snapshot instead of booting it.
 pub fn start_resumed(inst: &Instance, state: &Path) -> Result<()> {
     check_same_cpu(state, crate::host::cpu_model().as_deref())?;
-    launch(inst, &[], Some(state), false)?;
+    // Either way the snapshot was taken paused, so the restored VM stays paused until told: one
+    // that failed to load has run nothing, and the other way is still open.
+    let mapped = crate::mapped::enabled(inst.os)
+        .then(|| crate::mapped::pair(state, inst.size().0))
+        .flatten()
+        .and_then(|pair| match load(inst, state, Some(&pair)) {
+            Ok(q) => Some(q),
+            Err(e) => {
+                log!(
+                    "{}: mapping its saved memory failed ({e:#}); reading it instead",
+                    inst.name
+                );
+                quit(inst);
+                crate::mapped::refuse(state, &e);
+                None
+            }
+        });
+    let mut q = match mapped {
+        Some(q) => q,
+        None => load(inst, state, None)?,
+    };
+    q.execute("cont", None)?;
+    Ok(())
+}
+
+/// Start `inst`, paused, with what `state` holds, or the pair derived from it.
+fn load(inst: &Instance, state: &Path, pair: Option<&crate::mapped::Pair>) -> Result<Qmp> {
+    launch(inst, &[], Some(Incoming { state, pair }), false)?;
     let mut q = Qmp::connect(inst)?;
     wait_for_migration(
         inst,
         &mut q,
         "restoring",
         Duration::from_secs(120),
-        Duration::from_millis(20),
+        // A pair takes a few milliseconds, a state about a second.
+        Duration::from_millis(if pair.is_some() { 2 } else { 20 }),
     )?;
-    // The snapshot was taken paused, so the restored VM stays paused until told.
-    q.execute("cont", None)?;
-    Ok(())
+    Ok(q)
+}
+
+/// QEMU's name for a file to save to or load from.
+fn file_uri(file: &Path) -> String {
+    format!("file:{}", file.display())
 }
 
 /// Pause the VM, write its RAM and device state to `out`, then quit QEMU.
@@ -354,23 +385,7 @@ fn can_save_memory(inst: &Instance) -> bool {
 
 fn pause_and_save(inst: &Instance, q: &mut Qmp, out: &Path) -> Result<()> {
     q.execute("stop", None)?;
-    // QEMU caps migration at 128 MiB/s, meant for networks; a local file needs no cap.
-    q.execute(
-        "migrate-set-parameters",
-        Some(json!({ "max-bandwidth": 1u64 << 40 })),
-    )?;
-    q.execute(
-        "migrate",
-        Some(json!({ "uri": format!("file:{}", out.display()) })),
-    )?;
-    wait_for_migration(
-        inst,
-        q,
-        "saving",
-        Duration::from_secs(600),
-        // The guest is paused until this notices the end.
-        Duration::from_millis(10),
-    )?;
+    write_state(inst, q, out)?;
     // Record the machine type so this state resumes on the same machine: the one this VM
     // runs on, not the current default.
     let machine = std::fs::read_to_string(inst.dir.join("machine"))
@@ -381,6 +396,24 @@ fn pause_and_save(inst: &Instance, q: &mut Qmp, out: &Path) -> Result<()> {
     let cpu = crate::host::cpu_model();
     std::fs::write(machine_sidecar(out), sidecar_text(&machine, cpu.as_deref()))?;
     Ok(())
+}
+
+/// Write the paused VM's memory and devices to `out`.
+fn write_state(inst: &Instance, q: &mut Qmp, out: &Path) -> Result<()> {
+    // QEMU caps migration at 128 MiB/s, meant for networks; a local file needs no cap.
+    q.execute(
+        "migrate-set-parameters",
+        Some(json!({ "max-bandwidth": 1u64 << 40 })),
+    )?;
+    q.execute("migrate", Some(json!({ "uri": file_uri(out) })))?;
+    wait_for_migration(
+        inst,
+        q,
+        "saving",
+        Duration::from_secs(600),
+        // The guest is paused until this notices the end.
+        Duration::from_millis(10),
+    )
 }
 
 /// Where a QEMU migration (`query-migrate`) stands. QEMU has many in-flight statuses
@@ -441,14 +474,22 @@ fn ensure_down(inst: &Instance) -> Result<()> {
     Ok(())
 }
 
+/// Saved memory a VM starts from.
+#[derive(Clone, Copy)]
+struct Incoming<'a> {
+    state: &'a Path,
+    /// What was derived from it, to start from instead.
+    pair: Option<&'a crate::mapped::Pair>,
+}
+
 fn launch(
     inst: &Instance,
     extra: &[String],
-    incoming: Option<&Path>,
+    incoming: Option<Incoming>,
     installer: bool,
 ) -> Result<()> {
     if inst.os.in_vz() {
-        return launch_macos(inst, incoming, crate::vz::Boot::Normal);
+        return launch_macos(inst, incoming.map(|i| i.state), crate::vz::Boot::Normal);
     }
     let d = &inst.dir;
     ensure_down(inst)?;
@@ -458,7 +499,7 @@ fn launch(
         _ => None,
     };
     let machine = match incoming {
-        Some(state) => resume_machine(state),
+        Some(i) => resume_machine(i.state),
         None => machine_type(),
     };
     // What this run is on: a checkpoint of it must resume on the same machine, which after a
@@ -534,8 +575,12 @@ fn launch(
         }
         Os::Macos => args.extend(crate::macos_x86::qemu_args(inst)?),
     }
-    if let Some(state) = incoming {
-        args.extend(["-incoming".into(), format!("file:{}", state.display())]);
+    if let Some(i) = incoming {
+        let from = i.pair.map_or(i.state, |p| &p.device);
+        args.extend(["-incoming".into(), file_uri(from)]);
+        if let Some(p) = i.pair {
+            args.extend(crate::mapped::memory_args(Arch::HOST, mem, &p.ram));
+        }
     }
     let mut cmd = Command::new(qemu);
     if crate::host::MACOS && inst.image.x86_apps() {

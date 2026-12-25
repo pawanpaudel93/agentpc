@@ -379,9 +379,13 @@ impl Image {
     }
 
     /// The snapshot's files, the machine-type sidecar `qemu::save_state` writes next to its
-    /// state included.
-    pub fn snapshot_files(&self) -> [PathBuf; 4] {
+    /// state and what `mapped` derives from that included.
+    pub fn snapshot_files(&self) -> [PathBuf; 7] {
+        let [mapped, ram, device] = crate::mapped::files(&self.snapshot_state());
         [
+            mapped,
+            ram,
+            device,
             self.snapshot_disk(),
             self.snapshot_vars(),
             self.snapshot_state(),
@@ -1438,6 +1442,9 @@ mod tests {
         assert_eq!(
             names,
             [
+                "ubuntu-24.04.snapshot.state.mapped",
+                "ubuntu-24.04.snapshot.state.ram",
+                "ubuntu-24.04.snapshot.state.device",
                 "ubuntu-24.04.snapshot.qcow2",
                 "ubuntu-24.04.snapshot.vars.fd",
                 "ubuntu-24.04.snapshot.state",

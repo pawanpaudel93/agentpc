@@ -746,6 +746,7 @@ pub(crate) fn snapshot_locked(image: &Image) -> Result<()> {
         gb(&disk),
         gb(&state)
     );
+    crate::mapped::derive_for_image(image);
     Ok(())
 }
 
