@@ -39,14 +39,15 @@ if [ "$(cat "$stamp" 2>/dev/null)" != "$want" ]; then
     chmod 755 "$work"
     mkdir "$work/bin" "$work/keys"
 
-    # Tools that t3os downloads as x86_64 programs if they are missing. Ubuntu has them for ARM64 too.
     apt-get -o DPkg::Lock::Timeout=300 update -q >/dev/null
-    apt-get -o DPkg::Lock::Timeout=300 install -y -q nftables xfsprogs \
-        git-delta lazygit just tokei yt-dlp cloc tig >/dev/null
+    apt-get -o DPkg::Lock::Timeout=300 install -y -q nftables xfsprogs >/dev/null
 
     curl -fsSL --retry 5 "$releases/t3os.tar.gz" | tar -xz -C "$work"
     src=$work/t3os
+    # t3os downloads these tools as x86_64 programs if they are missing, and takes no other
+    # processor. For ARM64, Ubuntu has them.
     if [ "$(uname -m)" != x86_64 ]; then
+        apt-get -o DPkg::Lock::Timeout=300 install -y -q git-delta lazygit just tokei yt-dlp cloc tig >/dev/null
         sed -i 's/"$(uname -m)" != "x86_64"/1 == 0/' "$src/stick/install-linux-user.sh"
     fi
     # The virtual machine's kernel stays; t3os takes one for new PCs from the next Ubuntu.
