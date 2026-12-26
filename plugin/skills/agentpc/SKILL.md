@@ -25,8 +25,10 @@ curl -fsSL https://agentpc.pawanpaudel.com.np/install.sh | sh
 computer guests are x86_64 too: x64 Windows and x86 Linux programs run directly, so ignore what is
 said about `x86apps`, FEX and Prism, and Ubuntu and Arch images are built on first use, not downloaded.
 i386 programs on Ubuntu first need `sudo dpkg --add-architecture i386 && sudo apt update`, then their
-libraries (`libc6:i386`). On ext4 a checkpoint or restore copies the VM's whole disk, so it takes longer
-and that much space, and a running VM is paused meanwhile by `checkpoint_vm`.
+libraries (`libc6:i386`). A checkpoint pauses a running VM while its memory is saved, on ext4 too: its
+disk is not copied. Space a deleted checkpoint held there can be freed a while later, as the VM runs.
+Rarely (a slow disk, much data) `checkpoint_vm` is refused after 2 minutes because the VM's disk files are
+being merged: the VM runs on, so try again in a few minutes.
 
 | Tool | Use |
 | --- | --- |
@@ -88,7 +90,7 @@ copy, so a client that joins text blocks sees the same text as ever. Read the ty
   background start. Foreground exit codes are the low 8 bits SSH reports (Windows `exit -1` reads 255).
 - At `timeout`, agentpc attempts to stop the command and what it started, and keeps the partial output.
   `termination_confirmed: true` means it verified that none of the processes it identified is left: on
-  Linux the command's transient systemd user scope when the guest's user manager is available, the
+  Linux the command's own systemd cgroup (a transient user scope, or a group in that of the login it shares) when the guest's user manager is available, the
   processes marked with its execution id and their descendants (all that is checked without a user
   manager, where a process that clears its environment and detaches can be missed), and its verified
   root; on Windows its verified process tree (best effort: a process whose launcher had exited can be

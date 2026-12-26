@@ -22,6 +22,7 @@ dependencies = [
  "fatfs",
  "futures",
  "hmac",
+ "libc",
  "nix",
  "objc2",
  "objc2-app-kit",

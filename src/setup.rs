@@ -681,7 +681,7 @@ fn scratch_image(name: &str) -> Option<Image> {
 }
 
 /// The image a half-written file in `images/` belongs to: `<image>.qcow2.tmp`,
-/// `<image>.snapshot.qcow2.tmp`, `<image>.snapshot.state.tmp` (and its `.machine` sidecar),
+/// `<image>.snapshot.qcow2.tmp`, `<image>.snapshot.state.tmp` (and its `.machine` sidecar), `<image>.snapshot.state.ram.tmp`,
 /// `<image>.vars.fd.tmp`; a macOS image's disks end in `.img`.
 fn tmp_image(name: &str) -> Option<Image> {
     let s = name.strip_suffix(".machine").unwrap_or(name);
@@ -690,6 +690,9 @@ fn tmp_image(name: &str) -> Option<Image> {
         .strip_suffix(".qcow2")
         .or_else(|| s.strip_suffix(".img"))
         .or_else(|| s.strip_suffix(".state"))
+        .or_else(|| s.strip_suffix(".state.mapped"))
+        .or_else(|| s.strip_suffix(".state.ram"))
+        .or_else(|| s.strip_suffix(".state.device"))
         .or_else(|| s.strip_suffix(".vars.fd"))?;
     s.strip_suffix(".snapshot").unwrap_or(s).parse().ok()
 }
@@ -702,6 +705,9 @@ fn image_of_file(name: &str) -> Option<Image> {
     }
     [
         ".snapshot.state.machine",
+        ".snapshot.state.mapped",
+        ".snapshot.state.ram",
+        ".snapshot.state.device",
         ".snapshot.state",
         ".snapshot.vars.fd",
         ".snapshot.qcow2",
@@ -724,6 +730,14 @@ fn canonical_image_lock(name: &str) -> bool {
     image_of_file(name).is_some_and(|image| name == format!(".{image}.lock"))
 }
 
+/// A file in `~/.agentpc/lib` that `clean` may remove: another build's `hugemem-*.so`, which a
+/// running QEMU keeps even when it is deleted, or a leftover from writing one.
+fn stale_hugemem_lib(name: &str, current: &str) -> bool {
+    name.starts_with("hugemem-")
+        && name != current
+        && (name.ends_with(".so") || name.ends_with(".tmp"))
+}
+
 /// A file in `~/.agentpc/lib` that `clean` may remove: another build's `hvf-tso-*.dylib`
 /// or a leftover `hvf-tso-*.tmp` from writing one, never this build's `current` library.
 fn stale_tso_lib(name: &str, current: &str) -> bool {
@@ -738,7 +752,7 @@ fn stale_tso_lib(name: &str, current: &str) -> bool {
 #[derive(Default)]
 struct Held {
     images: std::collections::HashMap<String, std::fs::File>,
-    other: Vec<std::fs::File>,
+    other: std::collections::HashMap<PathBuf, std::fs::File>,
 }
 
 impl Held {
@@ -759,9 +773,12 @@ impl Held {
 
     /// Whether someone else holds the lock at `path` (else it is now ours).
     fn busy(&mut self, path: &Path) -> bool {
+        if self.other.contains_key(path) {
+            return false;
+        }
         match crate::instance::try_lock(path) {
             Some(f) => {
-                self.other.push(f);
+                self.other.insert(path.into(), f);
                 false
             }
             None => true,
@@ -827,7 +844,7 @@ pub fn clean(dry_run: bool) -> Result<String> {
             "leftover from an interrupted pull or push"
         } else if copy.is_some() {
             "leftover from an interrupted download from a VM"
-        } else if [".iso", ".img", ".ipsw", ".ipsw.part"]
+        } else if [".iso", ".img", ".ipsw", ".ipsw.part", ".pieces"]
             .iter()
             .any(|e| name.ends_with(e))
         {
@@ -892,6 +909,9 @@ pub fn clean(dry_run: bool) -> Result<String> {
                 targets.push((cp.path(), "unfinished checkpoint"));
             }
         }
+        for layer in inst.iter().filter_map(|i| crate::layers::unused(i).ok()) {
+            targets.extend(layer.into_iter().map(|l| (l, "unused disk layer")));
+        }
     }
 
     // Half-written image files from a crashed build, pull or snapshot (`.qcow2.tmp`,
@@ -904,7 +924,10 @@ pub fn clean(dry_run: bool) -> Result<String> {
         let name = e.file_name().to_string_lossy().into_owned();
         if name.ends_with(".tmp") || name.ends_with(".tmp.machine") {
             let live = match tmp_image(&name) {
-                Some(i) => held.image_busy(&i),
+                // Making a snapshot's memory pair holds only a lock of its own meanwhile.
+                Some(i) => {
+                    held.image_busy(&i) || held.busy(&crate::mapped::lock_of(&i.to_string()))
+                }
                 None => building,
             };
             if live {
@@ -959,11 +982,13 @@ pub fn clean(dry_run: bool) -> Result<String> {
         .ok()
         .and_then(|p| Some(p.file_name()?.to_string_lossy().into_owned()))
         .unwrap_or_default();
-    let current_tso = crate::qemu::hvf_tso_path();
-    let current_tso = current_tso
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
+    let named = |p: PathBuf| {
+        p.file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    };
+    let current_tso = named(crate::qemu::hvf_tso_path());
+    let current_hugemem = named(crate::qemu::hugemem_path());
     for e in std::fs::read_dir(home().join("lib"))
         .into_iter()
         .flatten()
@@ -976,6 +1001,10 @@ pub fn clean(dry_run: bool) -> Result<String> {
             } else {
                 targets.push((e.path(), "macOS VM helper of another agentpc version"));
             }
+            continue;
+        }
+        if stale_hugemem_lib(&name, &current_hugemem) {
+            targets.push((e.path(), "huge page library of another agentpc version"));
             continue;
         }
         if !stale_tso_lib(&name, &current_tso) {
@@ -1033,7 +1062,11 @@ pub fn clean(dry_run: bool) -> Result<String> {
                 disk_use(&image.disk().with_file_name(name))
             })
             .sum::<u64>()
-            + disk_use(&image.snapshot_state());
+            + disk_use(&image.snapshot_state())
+            + crate::mapped::files(&image.snapshot_state())
+                .iter()
+                .map(|f| disk_use(f))
+                .sum::<u64>();
         out += &format!(
             "kept: {image} ({:.1} GB) has no VMs; remove it with: {cmd} image rm {image}\n",
             gb(size)
@@ -1439,6 +1472,7 @@ mod tests {
             ("ubuntu-24.04.qcow2.tmp", "ubuntu-24.04"),
             ("ubuntu-24.04.snapshot.qcow2.tmp", "ubuntu-24.04"),
             ("arch-rolling.snapshot.state.tmp", "arch-rolling"),
+            ("arch-rolling.snapshot.state.ram.tmp", "arch-rolling"),
             ("ubuntu-24.04-x86apps.vars.fd.tmp", "ubuntu-24.04-x86apps"),
             ("macos-26.snapshot.img.tmp", "macos-26"),
             (
@@ -1454,6 +1488,9 @@ mod tests {
             (".ubuntu-x86apps.lock", "ubuntu-24.04-x86apps"),
             ("ubuntu-26.04.snapshot.state.machine", "ubuntu-26.04"),
             ("arch-rolling.snapshot.vars.fd", "arch-rolling"),
+            ("arch-rolling.snapshot.state.mapped", "arch-rolling"),
+            ("arch-rolling.snapshot.state.ram", "arch-rolling"),
+            ("arch-rolling.snapshot.state.device", "arch-rolling"),
             ("windows-11-25h2.qcow2", "windows-11-25h2"),
             ("macos-26.img", "macos-26"),
             ("macos-26.snapshot.img", "macos-26"),
@@ -1477,6 +1514,11 @@ mod tests {
         assert!(!stale_tso_lib(cur, cur));
         assert!(!stale_tso_lib("other.dylib", cur));
         assert!(!stale_tso_lib("hvf-tso-notes.txt", cur));
+        let cur = "hugemem-1a2b3c4d.so";
+        assert!(stale_hugemem_lib("hugemem-deadbeef.so", cur));
+        assert!(stale_hugemem_lib("hugemem-deadbeef.4242.tmp", cur));
+        assert!(!stale_hugemem_lib(cur, cur));
+        assert!(!stale_hugemem_lib("hvf-tso-deadbeef.dylib", cur));
     }
 
     #[test]

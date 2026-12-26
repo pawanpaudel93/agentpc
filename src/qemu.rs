@@ -1,5 +1,6 @@
 //! Launching QEMU (HVF on macOS, KVM on Linux) and driving it over QMP.
 
+use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
@@ -165,30 +166,72 @@ const HVF_TSO: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/hvf-tso.dylib")
 #[cfg(not(target_os = "macos"))]
 const HVF_TSO: &[u8] = &[];
 
-/// Where this build's TSO library lives, named by its hash so an upgrade never rewrites one
-/// a running QEMU has loaded (`clean` removes the other builds' copies).
-pub fn hvf_tso_path() -> PathBuf {
+/// Where a library this build injects into QEMU lives, named by its hash so an upgrade never
+/// rewrites one a running QEMU has loaded (`clean` removes the other builds' copies).
+fn library_path(name: &str, extension: &str, library: &[u8]) -> PathBuf {
     use sha2::{Digest, Sha256};
-    let hash = Sha256::digest(HVF_TSO);
+    let hash = Sha256::digest(library);
     let name = format!(
-        "hvf-tso-{:x}.dylib",
+        "{name}-{:x}.{extension}",
         u32::from_be_bytes([hash[0], hash[1], hash[2], hash[3]])
     );
     crate::instance::home().join("lib").join(name)
 }
 
-/// The TSO library on disk, written on first use.
+/// See `library_path`.
+pub fn hvf_tso_path() -> PathBuf {
+    library_path("hvf-tso", "dylib", HVF_TSO)
+}
+
+/// The TSO library on disk.
 fn hvf_tso() -> Result<PathBuf> {
-    let path = hvf_tso_path();
-    let dir = path.parent().context("TSO library path has no parent")?;
-    if !path.is_file() {
+    write_library(hvf_tso_path(), HVF_TSO)
+}
+
+/// Written on first use, and again if the file isn't whole: that would crash each QEMU it is
+/// loaded into.
+fn write_library(path: PathBuf, library: &[u8]) -> Result<PathBuf> {
+    let dir = path.parent().context("library path has no parent")?;
+    if !std::fs::read(&path).is_ok_and(|there| there == library) {
         std::fs::create_dir_all(dir)?;
         // Per-process temp: parallel launches must not write into each other's file.
         let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
-        std::fs::write(&tmp, HVF_TSO)?;
+        std::fs::write(&tmp, library)?;
         std::fs::rename(&tmp, &path)?;
     }
     Ok(path)
+}
+
+/// Tells `HUGEMEM` to copy the file, and with how many threads.
+const COPY_MEMORY: &str = "AGENTPC_COPY_MEMORY";
+
+/// src/hugemem.c, built by build.rs: injected into a QEMU that maps the VM's memory from a file,
+/// it copies that file into huge pages, or has them at least where it is empty.
+#[cfg(target_os = "linux")]
+const HUGEMEM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/hugemem.so"));
+/// macOS gives QEMU no huge pages, so there are none to lose.
+#[cfg(not(target_os = "linux"))]
+const HUGEMEM: &[u8] = &[];
+
+/// See `library_path`.
+pub fn hugemem_path() -> PathBuf {
+    library_path("hugemem", "so", HUGEMEM)
+}
+
+/// `LD_PRELOAD` with the huge page library added to what it `was`. The loader can't be given a
+/// path with a space, a colon or a `$` in it. Where it ignores the library (it says so in
+/// `qemu.log`), all of the VM's memory is the file's, with small pages.
+fn preload(library: &Path, was: Option<OsString>) -> Option<OsString> {
+    let odd = |b: &u8| b.is_ascii_whitespace() || b":;$".contains(b);
+    if library.as_os_str().as_encoded_bytes().iter().any(odd) {
+        return None;
+    }
+    let mut all = library.as_os_str().to_owned();
+    if let Some(was) = was.filter(|w| !w.is_empty()) {
+        all.push(":");
+        all.push(was);
+    }
+    Some(all)
 }
 
 /// Whether QEMU turned on TSO for every vCPU of this run (hvf_tso.c logs each one).
@@ -221,17 +264,62 @@ pub fn launch_macos(inst: &Instance, incoming: Option<&Path>, boot: crate::vz::B
 }
 
 /// The `-drive` option that has QEMU read and write `disk` through io_uring on Linux, without
-/// handing each request to another thread. Tried first: QEMU doesn't start with it where the
-/// kernel, its settings or QEMU's build leave it out.
+/// handing each request to another thread. QEMU doesn't start with it where the kernel, its
+/// settings or QEMU's build leave it out, so it is tried first, once for as long as those stay.
 fn disk_aio(disk: &Path) -> &'static str {
+    let tried = aio_record();
+    let key = aio_key();
     let works = !crate::host::MACOS
-        && Command::new("qemu-img")
-            .args(["bench", "-c", "1", "-s", "512", "-i", "io_uring"])
-            .args(["-t", "writeback", "-f", "qcow2"])
-            .arg(disk)
-            .output()
-            .is_ok_and(|o| o.status.success());
-    if works { ",aio=io_uring" } else { "" }
+        && (key.is_some() && std::fs::read_to_string(&tried).ok() == key || {
+            let works = Command::new("qemu-img")
+                .args(["bench", "-c", "1", "-s", "512", "-i", "io_uring"])
+                .args(["-t", "writeback", "-f", "qcow2"])
+                .arg(disk)
+                .output()
+                .is_ok_and(|o| o.status.success());
+            if let (true, Some(key)) = (works, key) {
+                let _ = std::fs::create_dir_all(crate::instance::cache_dir());
+                let _ = std::fs::write(&tried, key);
+            }
+            works
+        });
+    if works { AIO } else { "" }
+}
+
+const AIO: &str = ",aio=io_uring";
+
+/// Says that io_uring worked, with what (`aio_key`). Removed when a QEMU failed to start with it.
+fn aio_record() -> PathBuf {
+    crate::instance::cache_dir().join("io-uring")
+}
+
+/// Try io_uring again, whatever is remembered. Another start may have removed the record already.
+fn aio_still_works(disk: &Path) -> bool {
+    let _ = std::fs::remove_file(aio_record());
+    !disk_aio(disk).is_empty()
+}
+
+/// What decides whether io_uring works: this run of the kernel and its switch, and the QEMU build.
+fn aio_key() -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    let read = |f: &str| std::fs::read_to_string(f).map(|s| s.trim().to_string());
+    let build = |bin: PathBuf| {
+        let m = std::fs::metadata(&bin).ok()?;
+        Some(format!(
+            "{} {} {} {}",
+            bin.display(),
+            m.ino(),
+            m.len(),
+            m.mtime()
+        ))
+    };
+    Some(format!(
+        "{}\n{}\n{}\n{}\n",
+        read("/proc/sys/kernel/random/boot_id").ok()?,
+        read("/proc/sys/kernel/io_uring_disabled").unwrap_or_default(),
+        build(which("qemu-img")?)?,
+        build(qemu_bin().ok()?)?,
+    ))
 }
 
 /// Boot the Windows installer. WinPE has no virtio-gpu driver, so it gets ramfb.
@@ -242,18 +330,68 @@ pub fn start_windows_installer(inst: &Instance, extra: &[String]) -> Result<()> 
 /// Resume a clone from a saved RAM snapshot instead of booting it.
 pub fn start_resumed(inst: &Instance, state: &Path) -> Result<()> {
     check_same_cpu(state, crate::host::cpu_model().as_deref())?;
-    launch(inst, &[], Some(state), false)?;
+    // Either way the restored VM stays paused until told: one that failed to load has run nothing,
+    // and the other way is still open.
+    let pair = crate::mapped::enabled(inst.os)
+        .then(|| crate::mapped::pair(state, inst.size().0))
+        .flatten()
+        // Without the library, reading the state is faster than running on the mapped file.
+        .filter(|p| {
+            crate::host::MACOS
+                || preload(&hugemem_path(), None).is_some()
+                || crate::mapped::copy_threads(&p.ram).is_none()
+        });
+    // A start can fail for reasons of its own (a port taken, say), which say nothing of the pair.
+    let mut started = false;
+    let mapped = pair.map(|pair| load(inst, state, Some(&pair), &mut started));
+    let mut q = match mapped {
+        Some(Ok(q)) => q,
+        None => load(inst, state, None, &mut false)?,
+        Some(Err(e)) => {
+            // QEMU ends when it can't load something, just after its last word.
+            let soon = Instant::now() + Duration::from_secs(1);
+            let ended = started && wait_until(&|| inst.running(), soon);
+            log!(
+                "{}: mapping its saved memory failed ({e:#}); reading it instead",
+                inst.name
+            );
+            quit(inst);
+            let q = load(inst, state, None, &mut false)?;
+            // It wasn't QEMU, then, nor the VM: the pair is no good.
+            if ended {
+                crate::mapped::refuse(state, &e);
+            }
+            q
+        }
+    };
+    q.execute("cont", None)?;
+    Ok(())
+}
+
+/// Start `inst`, paused, with what `state` holds, or the pair derived from it.
+fn load(
+    inst: &Instance,
+    state: &Path,
+    pair: Option<&crate::mapped::Pair>,
+    started: &mut bool,
+) -> Result<Qmp> {
+    launch(inst, &[], Some(Incoming { state, pair }), false)?;
+    *started = true;
     let mut q = Qmp::connect(inst)?;
     wait_for_migration(
         inst,
         &mut q,
         "restoring",
         Duration::from_secs(120),
-        Duration::from_millis(20),
+        // A pair takes a few milliseconds, a state about a second.
+        Duration::from_millis(if pair.is_some() { 2 } else { 20 }),
     )?;
-    // The snapshot was taken paused, so the restored VM stays paused until told.
-    q.execute("cont", None)?;
-    Ok(())
+    Ok(q)
+}
+
+/// QEMU's name for a file to save to or load from.
+fn file_uri(file: &Path) -> String {
+    format!("file:{}", file.display())
 }
 
 /// Pause the VM, write its RAM and device state to `out`, then quit QEMU.
@@ -272,33 +410,68 @@ pub fn save_state(inst: &Instance, out: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Like `save_state`, but the VM runs on: `copy_disk` runs while it is still paused, so
-/// the disk it copies matches the saved RAM. Where this computer can't save a macOS VM's memory
-/// at all, only the disk is copied and `out` isn't written. Returns how long the VM was paused.
+/// Like `save_state`, but the VM runs on: `save_disk` runs while it is still paused, so the disk
+/// it saves matches the saved RAM. Where this computer can't save a macOS VM's memory at all,
+/// only the disk is saved and `out` isn't written. Returns how long the VM was paused.
 pub fn checkpoint(
     inst: &Instance,
+    q: &mut Qmp,
     out: &Path,
-    copy_disk: impl FnOnce() -> Result<()>,
+    save_disk: impl FnOnce(&mut Qmp) -> Result<()>,
 ) -> Result<Duration> {
-    let mut q = Qmp::connect(inst)?;
     let paused = Instant::now();
     if !can_save_memory(inst) {
         // Pausing also writes what QEMU still holds of the disk.
         q.execute("stop", None)?;
-        let saved = copy_disk();
+        let saved = save_disk(q);
         q.execute("cont", None)?;
         return saved.map(|()| paused.elapsed());
     }
-    let saved = match pause_and_save(inst, &mut q, out) {
+    let saved = match pause_and_save(inst, q, out) {
         // Refused before anything was saved, so the VM is still paused.
         Err(e) if crate::vz::cant_save(&e) => {
             log!("{}: {e:#}; saving its disk only", inst.name);
-            copy_disk()
+            save_disk(q)
         }
-        saved => saved.and_then(|()| copy_disk()),
+        saved => saved.and_then(|()| save_disk(q)),
     };
     q.execute("cont", None)?;
     saved.map(|()| paused.elapsed())
+}
+
+/// End what an interrupted checkpoint left: a save that still runs, which would refuse another and
+/// pause the VM in the end, or a VM that one paused.
+pub fn end_interrupted_save(inst: &Instance) -> Result<()> {
+    if inst.os.in_vz() {
+        return Ok(());
+    }
+    let mut q = Qmp::connect(inst)?;
+    stop_migrating(inst, &mut q)?;
+    if q.execute("query-status", None)?["status"] == "postmigrate" {
+        q.execute("cont", None)?;
+    }
+    Ok(())
+}
+
+/// Cancel a migration that still runs.
+fn stop_migrating(inst: &Instance, q: &mut Qmp) -> Result<()> {
+    let status = q.execute("query-migrate", None)?;
+    if matches!(
+        status["status"].as_str(),
+        None | Some("none" | "completed" | "failed" | "cancelled")
+    ) {
+        return Ok(());
+    }
+    q.execute("migrate_cancel", None)?;
+    // An error is the word for `cancelled`.
+    let _ = wait_for_migration(
+        inst,
+        q,
+        "stopping the save of",
+        Duration::from_secs(30),
+        Duration::from_millis(10),
+    );
+    Ok(())
 }
 
 /// Whether saved memory brings this VM back. For macOS in QEMU that is only known once an image's
@@ -309,23 +482,7 @@ fn can_save_memory(inst: &Instance) -> bool {
 
 fn pause_and_save(inst: &Instance, q: &mut Qmp, out: &Path) -> Result<()> {
     q.execute("stop", None)?;
-    // QEMU caps migration at 128 MiB/s, meant for networks; a local file needs no cap.
-    q.execute(
-        "migrate-set-parameters",
-        Some(json!({ "max-bandwidth": 1u64 << 40 })),
-    )?;
-    q.execute(
-        "migrate",
-        Some(json!({ "uri": format!("file:{}", out.display()) })),
-    )?;
-    wait_for_migration(
-        inst,
-        q,
-        "saving",
-        Duration::from_secs(600),
-        // The guest is paused until this notices the end.
-        Duration::from_millis(10),
-    )?;
+    write_state(inst, q, out)?;
     // Record the machine type so this state resumes on the same machine: the one this VM
     // runs on, not the current default.
     let machine = std::fs::read_to_string(inst.dir.join("machine"))
@@ -336,6 +493,24 @@ fn pause_and_save(inst: &Instance, q: &mut Qmp, out: &Path) -> Result<()> {
     let cpu = crate::host::cpu_model();
     std::fs::write(machine_sidecar(out), sidecar_text(&machine, cpu.as_deref()))?;
     Ok(())
+}
+
+/// Write the paused VM's memory and devices to `out`.
+fn write_state(inst: &Instance, q: &mut Qmp, out: &Path) -> Result<()> {
+    // QEMU caps migration at 128 MiB/s, meant for networks; a local file needs no cap.
+    q.execute(
+        "migrate-set-parameters",
+        Some(json!({ "max-bandwidth": 1u64 << 40 })),
+    )?;
+    q.execute("migrate", Some(json!({ "uri": file_uri(out) })))?;
+    wait_for_migration(
+        inst,
+        q,
+        "saving",
+        Duration::from_secs(600),
+        // The guest is paused until this notices the end.
+        Duration::from_millis(10),
+    )
 }
 
 /// Where a QEMU migration (`query-migrate`) stands. QEMU has many in-flight statuses
@@ -396,24 +571,34 @@ fn ensure_down(inst: &Instance) -> Result<()> {
     Ok(())
 }
 
+/// Saved memory a VM starts from.
+#[derive(Clone, Copy)]
+struct Incoming<'a> {
+    state: &'a Path,
+    /// What was derived from it, to start from instead.
+    pair: Option<&'a crate::mapped::Pair>,
+}
+
 fn launch(
     inst: &Instance,
     extra: &[String],
-    incoming: Option<&Path>,
+    incoming: Option<Incoming>,
     installer: bool,
 ) -> Result<()> {
     if inst.os.in_vz() {
-        return launch_macos(inst, incoming, crate::vz::Boot::Normal);
+        return launch_macos(inst, incoming.map(|i| i.state), crate::vz::Boot::Normal);
     }
     let d = &inst.dir;
     ensure_down(inst)?;
+    crate::layers::adopt(inst);
+    let disk = crate::layers::disk_path(inst);
     // Held until this VM counts as running.
     let _claim = match inst.os {
         Os::Macos => Some(crate::macos_x86::claim_run(inst)?),
         _ => None,
     };
     let machine = match incoming {
-        Some(state) => resume_machine(state),
+        Some(i) => resume_machine(i.state),
         None => machine_type(),
     };
     // What this run is on: a checkpoint of it must resume on the same machine, which after a
@@ -460,9 +645,10 @@ fn launch(
             );
             args.push("-drive".into());
             args.push(format!(
-                "file={},id=data,format=qcow2,if=none,discard=unmap,cache=writeback{}",
-                inst.disk().display(),
-                disk_aio(&inst.disk())
+                "file={},id=data,format=qcow2,if=none,discard=unmap,cache=writeback{}{}",
+                disk.display(),
+                crate::layers::node_option(&disk),
+                disk_aio(&disk)
             ));
             args.extend(
                 ["-device", "scsi-hd,drive=data,bus=scsi0.0,bootindex=3"].map(String::from),
@@ -482,15 +668,22 @@ fn launch(
             args.extend(["-device", DISPLAY_DEVICE].map(String::from));
             args.push("-drive".into());
             args.push(format!(
-                "file={},if=virtio,format=qcow2,discard=unmap,cache=writeback{}",
-                inst.disk().display(),
-                disk_aio(&inst.disk())
+                "file={},if=virtio,format=qcow2,discard=unmap,cache=writeback{}{}",
+                disk.display(),
+                crate::layers::node_option(&disk),
+                disk_aio(&disk)
             ));
         }
         Os::Macos => args.extend(crate::macos_x86::qemu_args(inst)?),
     }
-    if let Some(state) = incoming {
-        args.extend(["-incoming".into(), format!("file:{}", state.display())]);
+    if let Some(i) = incoming {
+        let from = i.pair.map_or(i.state, |p| &p.device);
+        // -S: whatever the state says, the guest waits for `start_resumed`. One that ran on a pair
+        // couldn't go back to its state: the disk would have moved on.
+        args.extend(["-S".into(), "-incoming".into(), file_uri(from)]);
+        if let Some(p) = i.pair {
+            args.extend(crate::mapped::memory_args(Arch::HOST, mem, &p.ram));
+        }
     }
     let mut cmd = Command::new(qemu);
     if crate::host::MACOS && inst.image.x86_apps() {
@@ -499,6 +692,22 @@ fn launch(
                 cmd.env("DYLD_INSERT_LIBRARIES", lib);
             }
             Err(e) => log!("{}: no hardware TSO ({e:#})", inst.name),
+        }
+    }
+    if let Some(pair) = incoming
+        .and_then(|i| i.pair)
+        .filter(|_| !crate::host::MACOS)
+    {
+        match write_library(hugemem_path(), HUGEMEM) {
+            Ok(lib) => {
+                if let Some(all) = preload(&lib, std::env::var_os("LD_PRELOAD")) {
+                    cmd.env("LD_PRELOAD", all);
+                }
+                if let Some(threads) = crate::mapped::copy_threads(&pair.ram) {
+                    cmd.env(COPY_MEMORY, threads.to_string());
+                }
+            }
+            Err(e) => log!("{}: small memory pages only ({e:#})", inst.name),
         }
     }
     let host_args = crate::host::machine_args(Arch::HOST, crate::host::MACOS, &machine, &cpu);
@@ -555,6 +764,10 @@ fn launch(
         .arg(inst.pid_file())
         .args(extra);
     let started = spawn(inst, cmd, Duration::from_secs(30));
+    // What is remembered about io_uring may not hold in this process's sandbox.
+    if started.is_err() && args.iter().any(|a| a.ends_with(AIO)) && !aio_still_works(&inst.disk()) {
+        return launch(inst, extra, incoming, installer);
+    }
     if inst.os == Os::Macos {
         // QEMU has read it.
         let _ = std::fs::remove_file(crate::macos_x86::smc_config(inst));
@@ -580,8 +793,12 @@ fn spawn(inst: &Instance, mut cmd: Command, limit: Duration) -> Result<()> {
     // Spawned detached rather than with -daemonize: QEMU's fork-based daemonizing
     // crashes during RAM snapshot save/restore under HVF.
     let mut child = cmd.spawn().with_context(|| format!("spawn {program}"))?;
-    let deadline = Instant::now() + limit;
-    while !inst.qmp_socket().exists() {
+    let start = Instant::now();
+    // The socket file is there a moment before QEMU listens on it.
+    let socket = loop {
+        if let Ok(socket) = UnixStream::connect(inst.qmp_socket()) {
+            break socket;
+        }
         if let Some(st) = child.try_wait()? {
             let log = std::fs::read_to_string(&log_path).unwrap_or_default();
             bail!(
@@ -590,7 +807,7 @@ fn spawn(inst: &Instance, mut cmd: Command, limit: Duration) -> Result<()> {
                 log.trim()
             );
         }
-        if Instant::now() > deadline {
+        if start.elapsed() > limit {
             // Don't leave a wedged QEMU holding the slot's ports and the disk.
             let _ = child.kill();
             let _ = child.wait();
@@ -599,19 +816,23 @@ fn spawn(inst: &Instance, mut cmd: Command, limit: Duration) -> Result<()> {
                 inst.name
             );
         }
-        std::thread::sleep(Duration::from_millis(20));
-    }
+        std::thread::sleep(
+            (start.elapsed() / 10).clamp(Duration::from_millis(2), Duration::from_millis(20)),
+        );
+    };
     // Reap it when it exits so a long-lived parent (the MCP server) keeps no zombie,
     // which would still look alive to kill(pid, 0).
     std::thread::spawn(move || child.wait());
-    set_vnc_password(inst);
+    let copies = cmd.get_envs().any(|(name, _)| name == COPY_MEMORY);
+    let greeting = if copies { COPY_LIMIT } else { QMP_LIMIT };
+    set_vnc_password(inst, socket, greeting);
     Ok(())
 }
 
 /// Apply this VM's stored VNC password over QMP (VNC was started with password=on, so it
 /// rejects connections until this runs). Best-effort: a failure only affects the viewer,
 /// and the password never reaches the log.
-fn set_vnc_password(inst: &Instance) {
+fn set_vnc_password(inst: &Instance, socket: UnixStream, greeting: Duration) {
     let Ok(pass) = inst.ensure_vnc_password() else {
         log!(
             "{}: could not set a VNC password; viewer may be unavailable",
@@ -619,7 +840,7 @@ fn set_vnc_password(inst: &Instance) {
         );
         return;
     };
-    if Qmp::connect(inst)
+    if Qmp::over(socket, greeting)
         .and_then(|mut q| {
             q.execute(
                 "set_password",
@@ -802,7 +1023,7 @@ fn wait_until(running: &impl Fn() -> bool, deadline: Instant) -> bool {
         if remaining.is_zero() {
             return false;
         }
-        std::thread::sleep(remaining.min(Duration::from_millis(20)));
+        std::thread::sleep(remaining.min(Duration::from_millis(5)));
     }
     true
 }
@@ -833,9 +1054,17 @@ impl RunState {
     }
 }
 
+/// How long a QEMU gets to say what its VM does. A busy one (it is loading saved memory, or hangs)
+/// must not hold up everyone who lists the VMs.
+const STATUS_LIMIT: Duration = Duration::from_secs(2);
+
 /// The VM's QMP run state, or `None` if the VM isn't up (or QMP didn't answer).
 pub fn status(inst: &Instance) -> Option<RunState> {
-    let mut q = Qmp::connect(inst).ok()?;
+    status_within(inst, STATUS_LIMIT)
+}
+
+fn status_within(inst: &Instance, limit: Duration) -> Option<RunState> {
+    let mut q = Qmp::connect_until(inst, Instant::now() + limit).ok()?;
     let r = q.execute("query-status", None).ok()?;
     r["status"].as_str().map(RunState::parse)
 }
@@ -843,38 +1072,18 @@ pub fn status(inst: &Instance) -> Option<RunState> {
 /// Resume a VM that's up but not running — paused, `postmigrate`, or `io-error` left by an
 /// interrupted checkpoint. Best-effort.
 pub fn resume_if_paused(inst: &Instance) {
-    if let Some(RunState::Halted(_)) = status(inst) {
+    if let Some(RunState::Halted(_)) = status_within(inst, Duration::from_secs(60)) {
+        let _ = end_interrupted_save(inst);
         let _ = Qmp::connect(inst).and_then(|mut q| q.execute("cont", None));
     }
 }
 
-/// Screenshot straight to PNG (QEMU encodes it; no conversion step).
-pub fn screenshot(inst: &Instance, out: &Path) -> Result<Vec<u8>> {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-    if !inst.running() {
-        bail!("{} is not running", inst.name);
-    }
-    // Unique temp so parallel screenshots of one VM don't read each other's half-written PNG.
-    let tmp = out.with_file_name(format!(
-        ".screenshot-{}-{}.png",
-        std::process::id(),
-        SEQ.fetch_add(1, Ordering::Relaxed)
-    ));
-    let r = Qmp::connect(inst).and_then(|mut q| {
-        q.execute(
-            "screendump",
-            Some(json!({"filename": tmp.to_string_lossy(), "format": "png"})),
-        )
-    });
-    if let Err(e) = r {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
-    }
-    let data = std::fs::read(&tmp).context("read screenshot");
-    let _ = std::fs::rename(&tmp, out);
-    data
-}
+/// How long QEMU may take to answer.
+const QMP_LIMIT: Duration = Duration::from_secs(60);
+
+/// The same for its first answer when it copies the VM's memory first: a big one from a slow disk
+/// takes minutes.
+const COPY_LIMIT: Duration = Duration::from_secs(300);
 
 pub struct Qmp {
     reader: BufReader<UnixStream>,
@@ -886,13 +1095,19 @@ impl Qmp {
     pub fn connect(inst: &Instance) -> Result<Self> {
         let stream = UnixStream::connect(inst.qmp_socket())
             .with_context(|| format!("connect QMP for {}", inst.name))?;
-        stream.set_read_timeout(Some(Duration::from_secs(60)))?;
+        Self::over(stream, QMP_LIMIT)
+    }
+
+    /// `greeting`: how long QEMU may take to say its first word.
+    fn over(stream: UnixStream, greeting: Duration) -> Result<Self> {
+        stream.set_read_timeout(Some(greeting))?;
         let mut q = Self {
             reader: BufReader::new(stream.try_clone()?),
             writer: stream,
             deadline: None,
         };
         q.read_msg()?; // greeting
+        q.writer.set_read_timeout(Some(QMP_LIMIT))?;
         q.execute("qmp_capabilities", None)?;
         Ok(q)
     }
@@ -973,9 +1188,10 @@ impl Qmp {
         if let Some(a) = args {
             msg["arguments"] = a;
         }
+        // In one piece: a formatter's write per token is a system call each.
+        let mut bytes = serde_json::to_vec(&msg)?;
+        bytes.push(b'\n');
         if self.deadline.is_some() {
-            let mut bytes = serde_json::to_vec(&msg)?;
-            bytes.push(b'\n');
             let mut written = 0;
             while written < bytes.len() {
                 self.writer.set_write_timeout(self.remaining()?)?;
@@ -986,7 +1202,7 @@ impl Qmp {
                 written += n;
             }
         } else {
-            writeln!(self.writer, "{msg}")?;
+            self.writer.write_all(&bytes)?;
         }
         loop {
             let v = self.read_msg()?;
@@ -1021,42 +1237,22 @@ impl Qmp {
 
 #[cfg(test)]
 mod tests {
-
-    #[test]
-    fn migration_status_maps_to_wait_or_stop() {
-        let m = |v: Value| Migration::from_reply(&v);
-        assert_eq!(m(json!({"status": "completed"})), Migration::Completed);
-        assert_eq!(
-            m(json!({"status": "failed", "error-desc": "disk full"})),
-            Migration::Failed("disk full".into())
-        );
-        assert_eq!(
-            m(json!({"status": "cancelled"})),
-            Migration::Failed("unknown error".into())
-        );
-        for busy in ["setup", "active", "device", "pre-switchover", ""] {
-            assert_eq!(m(json!({"status": busy})), Migration::InProgress, "{busy}");
-        }
-        assert_eq!(m(json!({})), Migration::InProgress);
-    }
-
-    #[test]
-    fn run_state_keeps_qemus_name() {
-        assert_eq!(RunState::parse("running"), RunState::Running);
-        for halted in ["paused", "postmigrate", "io-error", "inmigrate"] {
-            let st = RunState::parse(halted);
-            assert!(matches!(st, RunState::Halted(_)), "{halted}");
-            assert_eq!(st.as_str(), halted);
-        }
-        assert_eq!(RunState::Running.as_str(), "running");
-    }
     use super::{
-        Command, Migration, RunState, check_same_cpu, machine_sidecar, resume_machine,
-        sidecar_text, stop_before, tso_on_every_vcpu, wait_until, watch,
+        Command, Migration, Path, RunState, check_same_cpu, machine_sidecar, preload,
+        resume_machine, sidecar_text, stop_before, tso_on_every_vcpu, wait_until, watch,
     };
     use serde_json::{Value, json};
     use std::cell::{Cell, RefCell};
     use std::time::{Duration, Instant};
+
+    /// Of several starts that fail together, only one finds a record to remove.
+    #[test]
+    fn io_uring_is_tried_again_even_if_another_start_removed_the_record() {
+        let disk = std::env::temp_dir().join(format!("agentpc-no-disk-{}", std::process::id()));
+        for _ in 0..2 {
+            assert!(!super::aio_still_works(&disk));
+        }
+    }
 
     /// Runs `stop_before` against a fake VM; returns (stopped, commands sent, forced).
     fn stop_with(
@@ -1088,6 +1284,158 @@ mod tests {
         (stopped, sent.into_inner(), forced.get())
     }
 
+    #[test]
+    fn preloads_only_what_the_loader_can_take() {
+        let lib = Path::new("/h/lib/a.so");
+        assert_eq!(preload(lib, None).unwrap(), "/h/lib/a.so");
+        assert_eq!(preload(lib, Some("".into())).unwrap(), "/h/lib/a.so");
+        assert_eq!(
+            preload(lib, Some("b.so c.so".into())).unwrap(),
+            "/h/lib/a.so:b.so c.so"
+        );
+        for odd in ["/my home/a.so", "/a:b/a.so", "/$x/a.so"] {
+            assert_eq!(preload(Path::new(odd), None), None);
+        }
+    }
+
+    #[test]
+    fn a_damaged_library_is_written_again() {
+        let dir = std::env::temp_dir().join(format!("agentpc-library-{}", std::process::id()));
+        let path = dir.join("lib/a.so");
+        for there in [None, Some(&b"who"[..]), Some(b"wrong")] {
+            if let Some(there) = there {
+                std::fs::write(&path, there).unwrap();
+            }
+            super::write_library(path.clone(), b"whole").unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), b"whole");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// `hugemem.c` in a process of its own: this one again, running only `hugemem_covers_holes`.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    const PRELOADED: &str = "AGENTPC_TEST_PRELOADED";
+
+    /// A static (musl) test has no loader to preload with.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[test]
+    fn hugemem_covers_holes() {
+        use std::os::unix::fs::FileExt;
+        if let Ok(file) = std::env::var(PRELOADED) {
+            return map_with_holes(Path::new(&file));
+        }
+        let dir = std::env::temp_dir().join(format!("agentpc-hugemem-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        use super::{HUGEMEM, write_library};
+        let (lib, ram) = (dir.join("hugemem.so"), dir.join("ram"));
+        write_library(lib.clone(), HUGEMEM).unwrap();
+        let file = std::fs::File::create(&ram).unwrap();
+        file.set_len(1 << 30).unwrap();
+        for at in [0, (6 << 20) + 4096, (1 << 30) - 4096] {
+            file.write_all_at(&[7; 4096], at).unwrap();
+        }
+        drop(file);
+        let run = |lib: &Path, threads: &str| {
+            let out = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "qemu::tests::hugemem_covers_holes",
+                    "--nocapture",
+                ])
+                .env(PRELOADED, &ram)
+                .env("LD_PRELOAD", preload(lib, None).unwrap())
+                .env(super::COPY_MEMORY, threads)
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&out.stdout).into_owned();
+            assert!(out.status.success(), "{said}");
+            said
+        };
+        // 2 to 6 MiB, and 8 MiB to the last huge page. None in a file opened for writing.
+        assert!(run(&lib, "").contains("anonymous: [4, 1014] then []"));
+        // Copied: nothing is the file's any more.
+        for threads in ["1", "3", "99"] {
+            assert!(run(&lib, threads).contains("anonymous: [1024] then []"));
+        }
+        // A loader that can't load it goes on without: all is the file's.
+        assert!(run(&dir.join("none.so"), "2").contains("anonymous: [] then []"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    fn map_with_holes(ram: &Path) {
+        use std::os::fd::AsRawFd;
+        unsafe extern "C" {
+            fn mmap(at: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, from: i64) -> *mut u8;
+            fn munmap(at: *mut u8, len: usize) -> i32;
+        }
+        const LEN: usize = 1 << 30;
+        const HUGE: usize = 2 << 20;
+        let map = |file: &std::fs::File| {
+            // As QEMU does it: room first, then the file into it.
+            // SAFETY: only memory reserved here is mapped over, read, written and unmapped.
+            unsafe {
+                let room = mmap(std::ptr::null_mut(), LEN + HUGE, 0, 0x22, -1, 0);
+                let at = room.add(room.align_offset(HUGE));
+                assert_eq!(mmap(at, LEN, 3, 0x12, file.as_raw_fd(), 0), at);
+                let memory = std::slice::from_raw_parts_mut(at, LEN);
+                for n in [0, HUGE, 3 * HUGE, 3 * HUGE + 4096, LEN - 4096] {
+                    let data = [0, 3 * HUGE + 4096, LEN - 4096].contains(&n);
+                    assert_eq!(memory[n], if data { 7 } else { 0 }, "at {n}");
+                    memory[n] = 9;
+                }
+                let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
+                let anonymous: Vec<usize> = maps
+                    .lines()
+                    .filter_map(|l| {
+                        let (from, to) = l.split_once(' ')?.0.split_once('-')?;
+                        let from = usize::from_str_radix(from, 16).ok()?;
+                        let to = usize::from_str_radix(to, 16).ok()?;
+                        let ours = from >= at as usize && to <= at as usize + LEN;
+                        (ours && !l.contains('/')).then_some((to - from) >> 20)
+                    })
+                    .collect();
+                munmap(room, LEN + HUGE);
+                anonymous
+            }
+        };
+        let read = map(&std::fs::File::open(ram).unwrap());
+        let written = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .open(ram)
+            .unwrap();
+        println!("anonymous: {read:?} then {:?}", map(&written));
+    }
+
+    #[test]
+    fn migration_status_maps_to_wait_or_stop() {
+        let m = |v: Value| Migration::from_reply(&v);
+        assert_eq!(m(json!({"status": "completed"})), Migration::Completed);
+        assert_eq!(
+            m(json!({"status": "failed", "error-desc": "disk full"})),
+            Migration::Failed("disk full".into())
+        );
+        assert_eq!(
+            m(json!({"status": "cancelled"})),
+            Migration::Failed("unknown error".into())
+        );
+        for busy in ["setup", "active", "device", "pre-switchover", ""] {
+            assert_eq!(m(json!({"status": busy})), Migration::InProgress, "{busy}");
+        }
+        assert_eq!(m(json!({})), Migration::InProgress);
+    }
+
+    #[test]
+    fn run_state_keeps_qemus_name() {
+        assert_eq!(RunState::parse("running"), RunState::Running);
+        for halted in ["paused", "postmigrate", "io-error", "inmigrate"] {
+            let st = RunState::parse(halted);
+            assert!(matches!(st, RunState::Halted(_)), "{halted}");
+            assert_eq!(st.as_str(), halted);
+        }
+        assert_eq!(RunState::Running.as_str(), "running");
+    }
     #[test]
     fn stop_asks_for_a_powerdown_first_and_forces_only_last() {
         // Time to spare: a guest that powers off is never sent anything else.

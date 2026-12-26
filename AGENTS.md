@@ -13,8 +13,10 @@ can run `agentpc mcp-install` (or install first: see README.md).
 computer guests are x86_64 too: x64 Windows and x86 Linux programs run directly, so ignore what is
 said about `x86apps`, FEX and Prism, and Ubuntu and Arch images are built on first use, not downloaded.
 i386 programs on Ubuntu first need `sudo dpkg --add-architecture i386 && sudo apt update`, then their
-libraries (`libc6:i386`). On ext4 a checkpoint or restore copies the VM's whole disk, so it takes longer
-and that much space, and a running VM is paused meanwhile by `checkpoint_vm`.
+libraries (`libc6:i386`). A checkpoint pauses a running VM while its memory is saved, on ext4 too: its
+disk is not copied. Space a deleted checkpoint held there can be freed a while later, as the VM runs.
+Rarely (a slow disk, much data) `checkpoint_vm` is refused after 2 minutes because the VM's disk files are
+being merged: the VM runs on, so try again in a few minutes.
 
 | Tool | Use |
 | --- | --- |
@@ -105,11 +107,15 @@ the command's own exit code is known to be 0.
 Foreground exit codes are what SSH sees, the low 8 bits (on Windows `exit -1` and `exit 511` read 255).
 Background jobs keep the code their wrapper recorded.
 
+On Linux, commands share an SSH login while a new one would give them the same: a changed group,
+`/etc/environment`, limit or PAM or sshd setting counts for the very next command. Only a PAM or sshd
+setup file edited in place with its old date kept goes unnoticed, until the next login.
+
 **Timeouts.** At `timeout`, agentpc tries to stop the command and what it started, and keeps the
 partial stdout and stderr:
 
 - `termination_confirmed: true` means agentpc verified that none of the processes it identified is
-  left. On Linux those are the command's transient systemd user scope when the guest's user manager is
+  left. On Linux those are the command's own systemd cgroup (a transient user scope, or a group in that of the login it shares) when the guest's user manager is
   available, the processes marked with its execution id and their descendants (all that is checked when
   there is no user manager, where a process that clears its environment and detaches can be missed), and
   its verified root. On Windows it is the verified process tree, best effort: a process whose launcher had
@@ -400,12 +406,16 @@ that act, it is marked destructive, and driver updates inside a VM stay blocked.
 - Commits follow Conventional Commits: `feat:`, `fix:`, `docs:`, `refactor:`, `test:`,
   `ci:` or `chore:`, then a short imperative subject; add a brief bullet body only if needed.
 - Rust, single binary `agentpc` (CLI + MCP server). `src/main.rs` is the CLI; modules:
-  `instance` (VMs, images, on-disk layout), `qemu`, `vz` (macOS VMs, see below), `ops` (lifecycle),
+  `instance` (VMs, images, on-disk layout), `qemu`, `mapped` (a saved VM's memory as a file; `src/hugemem.c`, built by `build.rs`, is loaded into QEMU to copy it into huge pages, or to map it when memory is short), `vz` (macOS VMs, see below), `ops` (lifecycle),
   `guest` (guest scripts for the checkpoint flush, job-record cleanup and each start's settings),
-  `poll_ssh` (the SSH connection a wait's repeated polls share; user commands always get their own,
-  so a group added by one is visible to the next),
+  `shared_ssh` (the SSH connections a Linux VM's commands share: each command first checks in the
+  VM that a new login would be the same, so a group added by one is still visible to the next, and
+  moves to another connection only if it provably never started; it asks ssh's control socket for
+  sessions itself, which saves starting an `ssh` process for each),
+  `poll_ssh` (the same for a wait's repeated polls of a macOS or Windows VM, where user commands
+  always get a connection each),
   `dial` (on Linux, connects `ssh` and `scp` to a VM ~40 ms sooner, as their proxy command),
-  `viewer` (browser viewer), `image` (build/snapshot), `macos` (the macOS build), `registry` (pull/push), `setup` (`doctor`, `mcp-install`, `clean`, `uninstall`), `update` (self-update), `mcp` (the server).
+  `screen` (screenshots), `qcow2` (new VM disks), `viewer` (browser viewer), `image` (build/snapshot), `macos` (the macOS build), `registry` (pull/push), `fetch` (ISOs and other big build downloads), `untar` (folders copied out of a VM), `setup` (`doctor`, `mcp-install`, `clean`, `uninstall`), `update` (self-update), `mcp` (the server).
 - macOS guests run in Apple's Virtualization framework, not QEMU: `qemu::launch` starts a hidden
   helper (`agentpc __vz-run <instance dir>/`, a copy of the binary signed ad hoc with the
   virtualization entitlement) that behaves like QEMU: same pid file, log, QMP socket and ports.

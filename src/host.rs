@@ -248,15 +248,12 @@ fn has_armv8_4(cpuinfo: &str) -> bool {
 }
 
 /// Whether copying a file in `dir` takes no space, as `std::fs::copy` shares its blocks: on APFS,
-/// and on Linux's Btrfs and XFS but not ext4.
+/// and on Linux's Btrfs and XFS but not ext4 (see `layers`).
 pub fn copies_are_free(dir: &Path) -> bool {
     if MACOS {
         return true;
     }
-    // One of its own for each call: calls that overlap would delete each other's.
-    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let probe = dir.join(format!(".clone-probe-{}-{n}", std::process::id()));
+    let probe = probe_name(dir, ".clone-probe");
     let copy = probe.with_extension("copy");
     let cloned = std::fs::write(&probe, [1; 4096]).is_ok()
         && std::process::Command::new("cp")
@@ -269,9 +266,82 @@ pub fn copies_are_free(dir: &Path) -> bool {
     cloned
 }
 
+/// The biggest file `copy_file` copies without a `cp`, which takes longer to start: firmware
+/// variables fit.
+#[cfg(target_os = "linux")]
+const SMALL_COPY: u64 = 64 << 20;
+
+/// `copy_file`: shares the blocks if it can, else copies only the data between the holes.
+#[cfg(target_os = "linux")]
+fn copy_small(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::io::{Read, Seek, SeekFrom};
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::fs::PermissionsExt;
+    let mut source = std::fs::File::open(from)?;
+    let meta = source.metadata()?;
+    let mode = meta.permissions();
+    let mut copy = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(mode.mode())
+        .open(to)?;
+    copy.set_permissions(mode)?;
+    let (src, size) = (source.as_raw_fd(), meta.len() as libc::off_t);
+    // SAFETY: ioctl(2) on two descriptors we own.
+    if unsafe { libc::ioctl(copy.as_raw_fd(), libc::FICLONE, src) } == 0 {
+        return Ok(());
+    }
+    let mut at = 0;
+    while at < size {
+        // SAFETY: lseek(2) on a descriptor we own; -1 past the last data (ENXIO), and where the
+        // file system has no holes it says it is all data.
+        let data = unsafe { libc::lseek(src, at, libc::SEEK_DATA) };
+        if data < 0 {
+            match std::io::Error::last_os_error().raw_os_error() {
+                Some(libc::ENXIO) => break,
+                _ => return std::fs::copy(from, to).map(drop),
+            }
+        }
+        // SAFETY: as above.
+        let hole = match unsafe { libc::lseek(src, data, libc::SEEK_HOLE) } {
+            end if end > data => end,
+            _ => size,
+        };
+        source.seek(SeekFrom::Start(data as u64))?;
+        copy.seek(SeekFrom::Start(data as u64))?;
+        std::io::copy(&mut source.by_ref().take((hole - data) as u64), &mut copy)?;
+        at = hole;
+    }
+    copy.set_len(size as u64)
+}
+
+/// Whether files in `dir` can have several names, which some file systems (exFAT, network ones)
+/// don't know.
+pub fn has_hard_links(dir: &Path) -> bool {
+    let probe = probe_name(dir, ".link-probe");
+    let link = probe.with_extension("link");
+    let linked = std::fs::write(&probe, "").is_ok() && std::fs::hard_link(&probe, &link).is_ok();
+    let _ = std::fs::remove_file(&probe);
+    let _ = std::fs::remove_file(&link);
+    linked
+}
+
+/// A name in `dir` of its own for each call: calls that overlap would delete each other's.
+fn probe_name(dir: &Path, kind: &str) -> PathBuf {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    dir.join(format!("{kind}-{}-{n}", std::process::id()))
+}
+
 /// `std::fs::copy`, but a file's holes stay holes on Linux too: written out as zeros, those of a
 /// VM's disk (what its guest freed) take time and space again in every copy.
 pub fn copy_file(from: &Path, to: &Path) -> std::io::Result<()> {
+    #[cfg(target_os = "linux")]
+    if std::fs::metadata(from)?.len() <= SMALL_COPY {
+        return copy_small(from, to);
+    }
     if !MACOS
         && let Ok(cp) = std::process::Command::new("cp")
             .env("LC_ALL", "C")
@@ -446,17 +516,10 @@ impl Flash {
 
     /// The size of the drive, which for qcow2 isn't the file's.
     pub fn size(&self) -> Result<u64> {
-        use std::io::Read;
         if self.format == "raw" {
             return Ok(std::fs::metadata(&self.path)?.len());
         }
-        // The qcow2 header: magic, version, backing file (offset, size), cluster bits, size.
-        let mut header = [0; 32];
-        std::fs::File::open(&self.path)?.read_exact(&mut header)?;
-        if &header[..4] != b"QFI\xfb" {
-            bail!("{} is not a qcow2 file", self.path.display());
-        }
-        Ok(u64::from_be_bytes(header[24..].try_into()?))
+        crate::qcow2::virtual_size(&self.path)
     }
 }
 
@@ -568,9 +631,19 @@ fn usable_firmware(arch: Arch, d: &Value) -> Option<Firmware> {
 
 /// `MemTotal` in `/proc/meminfo`, in bytes.
 pub fn meminfo_total(meminfo: &str) -> Option<u64> {
+    meminfo_bytes(meminfo, "MemTotal:")
+}
+
+/// Bytes that programs can still get without swapping. None where Linux doesn't say (a Mac).
+pub fn memory_available() -> Option<u64> {
+    let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
+    meminfo_bytes(&meminfo, "MemAvailable:")
+}
+
+fn meminfo_bytes(meminfo: &str, name: &str) -> Option<u64> {
     let kb: u64 = meminfo
         .lines()
-        .find_map(|l| l.strip_prefix("MemTotal:"))?
+        .find_map(|l| l.strip_prefix(name))?
         .trim()
         .strip_suffix("kB")?
         .trim()
@@ -788,6 +861,7 @@ mod tests {
     fn total_memory_is_read_from_meminfo() {
         let text = "MemTotal:       16303428 kB\nMemFree:         8000000 kB\n";
         assert_eq!(meminfo_total(text), Some(16_303_428 * 1024));
+        assert_eq!(meminfo_bytes(text, "MemFree:"), Some(8_000_000 * 1024));
         assert_eq!(meminfo_total("MemFree: 1 kB\n"), None);
     }
 

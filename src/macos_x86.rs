@@ -188,6 +188,7 @@ fn smc_config_text(key: &str) -> String {
 /// QEMU's options for a macOS VM: a processor macOS knows on every host, the SMC, a display its
 /// firmware driver can draw on, and the disk.
 pub fn qemu_args(inst: &Instance) -> Result<Vec<String>> {
+    let disk = crate::layers::disk_path(inst);
     let smc = smc_config(inst);
     crate::instance::write_private(&smc, &smc_config_text(&smc_key()?))?;
     Ok(vec![
@@ -199,8 +200,9 @@ pub fn qemu_args(inst: &Instance) -> Result<Vec<String>> {
         "vmware-svga".into(),
         "-drive".into(),
         format!(
-            "file={},if=none,id=disk,format=qcow2,discard=unmap,cache=writeback",
-            inst.disk().display()
+            "file={},if=none,id=disk,format=qcow2,discard=unmap,cache=writeback{}",
+            disk.display(),
+            crate::layers::node_option(&disk)
         ),
         "-device".into(),
         "virtio-blk-pci,drive=disk,bootindex=9".into(),
@@ -1083,9 +1085,9 @@ fn disk_bytes(stats: &serde_json::Value, id: &str) -> Option<u64> {
 /// Keep a picture of the VM's screen for the user; where it is, in brackets.
 fn shot(inst: &Instance) -> String {
     let file = cache_dir().join("macos-build.png");
-    match qemu::screenshot(inst, &file) {
-        Ok(_) => format!(" (its last screen is in {})", file.display()),
-        Err(_) => String::new(),
+    match crate::screen::screenshot(inst).map(|png| std::fs::write(&file, png)) {
+        Ok(Ok(())) => format!(" (its last screen is in {})", file.display()),
+        _ => String::new(),
     }
 }
 

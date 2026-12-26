@@ -577,19 +577,35 @@ pub fn parse_cursor(s: &str, vm: &str, job: u64) -> Result<Resume, String> {
     }))
 }
 
+/// The instance file that says which disk this is, once its file no longer does (`layers`).
+pub const DISK_ID: &str = "disk-id";
+
 /// What identifies this incarnation of a VM's disk: its slot, when its directory was created,
 /// and the disk file's inode and creation time. `reset_vm` and `restore_vm` replace the disk
 /// file, and a deleted and recreated VM has a new directory, so a cursor from before either
-/// no longer matches. Not secret, and nothing is stored: it is read from the file system.
+/// no longer matches. A checkpoint can move the VM to another file too, which keeps the first
+/// one's identity (`DISK_ID`). Not secret.
 pub fn vm_generation(dir: &Path, slot: u16) -> String {
+    // A disk that is no link is one an agentpc without layers put there: `DISK_ID` is of the last.
+    let disk = std::fs::read_link(dir.join("disk.qcow2"))
+        .and_then(|_| std::fs::read_to_string(dir.join(DISK_ID)))
+        .unwrap_or_else(|_| disk_id(dir));
+    format!("{slot}:{}:{disk}", birth(dir))
+}
+
+/// When a file was created, in seconds.
+fn birth(p: &Path) -> u64 {
+    std::fs::metadata(p)
+        .ok()
+        .and_then(|m| m.created().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_secs())
+}
+
+/// What tells the disk in the instance directory `dir` from others by its file, for one that
+/// has no `DISK_ID`.
+pub fn disk_id(dir: &Path) -> String {
     use std::os::unix::fs::MetadataExt;
-    let birth = |p: &Path| {
-        std::fs::metadata(p)
-            .ok()
-            .and_then(|m| m.created().ok())
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map_or(0, |d| d.as_secs())
-    };
     // A macOS VM's disk is a raw image.
     let disk = ["disk.qcow2", "disk.img"]
         .map(|n| dir.join(n))
@@ -597,7 +613,7 @@ pub fn vm_generation(dir: &Path, slot: u16) -> String {
         .find(|p| p.exists())
         .unwrap_or_else(|| dir.join("disk.qcow2"));
     let ino = std::fs::metadata(&disk).map_or(0, |m| m.ino());
-    format!("{slot}:{}:{ino}:{}", birth(dir), birth(&disk))
+    format!("{ino}:{}", birth(&disk))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1244,9 +1260,10 @@ for e in log fg pid exit stopped; do [ -e $d/__ID__.$e ] && have=1; done
 if [ $have = 0 ]; then emit state missing; emit end ok; exit 0; fi
 fg=0; [ -f $d/__ID__.fg ] && fg=1
 if [ $fg = 1 ]; then emit kind foreground; else emit kind background; fi
-p=$(cat $d/__ID__.pid 2>/dev/null); case $p in ''|*[!0-9]*) p= ;; esac
+slurp() { got=; [ -r "$1" ] && IFS= read -r -d '' got < "$1"; }
+slurp $d/__ID__.pid; p=${got%$'\n'}; case $p in ''|*[!0-9]*) p= ;; esac
 __OWN__
-x=; [ -f $d/__ID__.exit ] && x=$(tr -d ' \r\n\t' < $d/__ID__.exit 2>/dev/null)
+slurp $d/__ID__.exit; x=${got//[[:space:]]/}
 __XCHECK__
 boot=$(__BOOT__)
 emit boot "$boot"
@@ -1255,15 +1272,15 @@ if [ $fg = 1 ]; then emit log none; emit end ok; exit 0; fi
 f=$d/__ID__.log
 if [ -f "$f" ] && [ -r "$f" ] && exec 3< "$f"; then
   fd=__FD__
-  S=$(stat -L -c %s $fd 2>/dev/null); lid=$(stat -L -c %d:%i $fd 2>/dev/null)
+  S=$(stat -L -c %s:%d:%i $fd 2>/dev/null); lid=${S#*:}; S=${S%%:*}
   case $S in ''|*[!0-9]*) S= ;; esac
   if [ -z "$S" ] || [ -z "$lid" ]; then emit log unreadable; emit end ok; exit 0; fi
   hl=$S; [ $hl -gt 64 ] && hl=64
-  hh=; [ $hl -gt 0 ] && hh=$(head -c $hl $fd | sha256sum | cut -c1-16)
+  hh=; [ $hl -gt 0 ] && hh=$(head -c $hl $fd | sha256sum) && hh=${hh:0:16}
   emit log present; emit logid "$lid"; emit size "$S"; emit head "$hl $hh"
 __SECTION__
   emit start $start
-  emit data "$(tail -c +$((start+1)) $fd | head -c $n | base64 -w0)"
+  if [ $n -gt 0 ]; then emit data "$(tail -c +$((start+1)) $fd | head -c $n | base64 -w0)"; else emit data ""; fi
 elif [ -e "$f" ]; then emit log unreadable
 else emit log absent; fi
 emit end ok"#;
@@ -1291,7 +1308,7 @@ pub fn linux_script(id: u64, q: &Query) -> String {
 /// GNU tools the shared scripts call, on top of what macOS has.
 const MACOS_TOOLS: &str = r#"stat() {
   local l= f; if [ "$1" = -L ]; then l=-L; shift; fi
-  case $2 in %s) f=%z ;; %d:%i) f=%d:%i ;; %Y) f=%m ;; *) return 1 ;; esac
+  case $2 in %s:%d:%i) f=%z:%d:%i ;; %Y) f=%m ;; *) return 1 ;; esac
   /usr/bin/stat $l -f "$f" "$3"
 }
 sha256sum() { if [ -x /usr/bin/shasum ]; then /usr/bin/shasum -a 256; else /sbin/sha256sum; fi; }
@@ -2465,6 +2482,7 @@ ids=$(printf '%s\n' "$names" | head -n __SCAN__ | LC_ALL=C awk -F. 'NF == 2 && l
 hi=__HI__; lt=__LT__; limit=__LIMIT__
 cnt=0; more=0; SECONDS=0
 __OWN__
+__MTIME__
 for id in $ids; do
   [ $hi -ne 0 ] && [ $id -gt $hi ] && continue
   [ $lt -ne 0 ] && [ $id -ge $lt ] && continue
@@ -2480,9 +2498,9 @@ for id in $ids; do
   fg=0; [ -f $d/$id.fg ] && fg=1
   p=; x=; xbad=0
   if [ $bad = 0 ]; then
-    [ -f $d/$id.pid ] && { p=$(<$d/$id.pid); } 2>/dev/null
+    [ -f $d/$id.pid ] && { IFS= read -r -d '' p < $d/$id.pid; p=${p%$'\n'}; } 2>/dev/null
     case $p in ''|*[!0-9]*) p= ;; esac
-    [ -f $d/$id.exit ] && { x=$(<$d/$id.exit); } 2>/dev/null
+    [ -f $d/$id.exit ] && IFS= read -r -d '' x < $d/$id.exit 2>/dev/null
     x=${x//[[:space:]]/}
   fi
 __XCHECK__
@@ -2499,31 +2517,45 @@ __STATE__
   elif [ -f $d/$id.log ] && [ -r $d/$id.log ]; then emit log present
   elif [ -f $d/$id.log ]; then emit log unreadable
   else emit log absent; fi
-  t=; for e in fg sh; do if [ -f $d/$id.$e ]; then t=$(stat -c %Y $d/$id.$e 2>/dev/null); break; fi; done
+  t=; for e in fg sh; do if [ -f $d/$id.$e ]; then mtime $id.$e; break; fi; done
   case $t in ''|*[!0-9]*) ;; *) emit at $t ;; esac
   f=; case $jst in exited) f=exit ;; stopped) f=stopped ;; esac
-  if [ -n "$f" ]; then t=$(stat -c %Y $d/$id.$f 2>/dev/null); case $t in ''|*[!0-9]*) ;; *) emit done $t ;; esac; fi
+  if [ -n "$f" ]; then mtime $id.$f; case $t in ''|*[!0-9]*) ;; *) emit done $t ;; esac; fi
 done
 emit count $cnt
 emit more $more
 emit scan $scan $trunc
 emit end ok"#;
 
+/// Sets `$t` to when the file `$1` of the job directory was last written, or to nothing. On Linux
+/// those of a whole page are read at once: a `stat` for each took most of a listing's time.
+const LINUX_MTIME: &str = r#"declare -A mt; n=0; set --
+for id in $ids; do
+  [ $hi -ne 0 ] && [ $id -gt $hi ] && continue
+  [ $lt -ne 0 ] && [ $id -ge $lt ] && continue
+  for e in fg sh exit stopped; do [ -f $d/$id.$e ] && set -- "$@" $d/$id.$e; done
+  n=$((n + 1)); [ $n -ge $limit ] && break
+done
+[ $# -gt 0 ] && while read -r t e; do mt[${e##*/}]=$t; done <<< "$(stat -c '%Y %n' "$@" 2>/dev/null)"
+mtime() { t=${mt[$1]}; [ -n "$t" ] || t=$(stat -c %Y $d/$1 2>/dev/null); }"#;
+const MACOS_MTIME: &str = r#"mtime() { t=$(stat -c %Y $d/$1 2>/dev/null); }"#;
+
 /// list_jobs's bash. It only reads: no file is created, changed or removed, and no launch
 /// script or log is opened.
 pub fn linux_list_script(q: &ListQuery) -> String {
-    list_script(q, &linux_own_by("$id"))
+    list_script(q, &linux_own_by("$id"), LINUX_MTIME)
 }
 
 /// `linux_list_script` for macOS.
 pub fn macos_list_script(q: &ListQuery) -> String {
-    MACOS_TOOLS.to_string() + &list_script(q, &macos_own_by("$id"))
+    MACOS_TOOLS.to_string() + &list_script(q, &macos_own_by("$id"), MACOS_MTIME)
 }
 
-fn list_script(q: &ListQuery, own: &str) -> String {
+fn list_script(q: &ListQuery, own: &str, mtime: &str) -> String {
     fill(
         LINUX_LIST,
         &[
+            ("__MTIME__", mtime),
             ("__OWN__", own),
             ("__XCHECK__", LINUX_XCHECK),
             ("__STATE__", &fill(LINUX_STATE, &[("__ID__", "$id")])),

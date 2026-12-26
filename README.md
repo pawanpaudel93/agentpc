@@ -115,8 +115,10 @@ doesn't depend on the distribution.
   x86_64 image instead (Arch is then Arch Linux itself, not Arch Linux ARM). Those run x86
   programs directly, so they have no `x86apps` variants. On ARM64 those need an ARMv8.4 processor,
   which a Raspberry Pi or an Ampere Altra isn't.
-- **Disk.** Checkpoints, restores and VMs made from a checkpoint copy the VM's disk. On Btrfs and XFS
-  that is instant and free; on ext4 it takes the disk's size, and a running VM is paused meanwhile.
+- **Disk.** Checkpoints, restores and VMs made from a checkpoint don't copy the VM's disk: on Btrfs and
+  XFS files share their blocks, and on ext4 a checkpoint freezes the disk's file and the VM goes on in a
+  new one on top of it. There, many checkpoints or much replaced data are merged in the background later,
+  which does copy ([how](#how-it-works)). File systems without either (and without hard links, such as exFAT) copy it whole.
 - Windows images are built from the ISO for the computer's processor type: `agentpc image build
   windows` downloads Microsoft's x64 or ARM64 one. On x86_64 only 25H2 has a download; other
   releases need `--iso <path>`. Unpacking the drivers needs `xz`.
@@ -273,7 +275,7 @@ blocks see no extra output. Read the typed fields and `isError`; the full contra
   command whose own exit code is known to be 0.
 - **Timeouts:** at `timeout`, agentpc attempts to stop the command and what it started and keeps the
   partial stdout and stderr. `termination_confirmed: true` means it verified that none of the processes
-  it identified is left: on Linux the command's transient systemd user scope when the guest's user
+  it identified is left: on Linux the command's own systemd cgroup (a transient user scope, or a group in that of the login it shares) when the guest's user
   manager is available, the processes marked with its execution id and their descendants (all that is
   checked without a user manager), and its verified root; on Windows its verified process tree, and on
   macOS the marked processes, their descendants and the verified root, both best effort. It is not a sandbox guarantee. System services, other systemd units and Windows services,
@@ -549,23 +551,47 @@ The guest login is `agent` / `agent` for the desktop and `sudo`; SSH takes only 
   until the desktop and its control server are running, and saves the VM's memory. New VMs
   resume from that saved state instead of booting (~1 s / ~4 s instead of ~15 s / ~25 s). A
   `start` after `stop` is a normal boot; `reset` resumes a fresh copy again.
+- **Saved memory as a file (Linux).** The saved memory is also kept as a plain file, which a small
+  library loaded into QEMU (`src/hugemem.c`) copies into the new VM with several threads, where QEMU
+  alone would read it with one. If less memory is free than that takes (plus 1 GB), the VM maps the file
+  copy-on-write instead: it takes only the memory it changes and shares the rest with the other VMs
+  of the image, but it is slower, as each small piece costs a page fault at its first use. The file takes disk
+  space about equal to the memory in use (1–4 GB) per image, and per checkpoint once it has been
+  restored; it is made with the snapshot, or in the background after the first VM that lacks it.
+  Without it (little disk space, a VM of another size, a damaged file) QEMU reads the memory
+  itself. A VM that maps the file needs it for as long as it runs, so the disk that holds
+  `~/.agentpc` has to stay there. `AGENTPC_MAPPED_RAM=0` turns all this off. On a Mac it is off, as it
+  hasn't been tried there; `AGENTPC_MAPPED_RAM=1` turns it on.
 - **Checkpoints.** A checkpoint pauses the VM for a few seconds, writes its memory to a file
   and clones its disk (a copy-on-write clone on APFS, Btrfs and XFS, so it costs nothing until the
-  VM writes more; on ext4 a full copy, during which the VM is paused). Restoring resumes from them like a new VM does. Each checkpoint of a running VM
+  VM writes more). On ext4, which can't share blocks between files, the disk file is frozen as a
+  layer instead (`layer-<id>.qcow2` in the VM's directory) and the VM goes on in an empty overlay on
+  it. The first write to each 64 KB after a checkpoint is slower. QEMU merges layers into the disk in
+  the background, while the VM runs: those nothing needs any more once they aren't much bigger than what was
+  written since, and all but the big ones at the bottom once there are 8 (16 right after a restore).
+  Layers other VMs share (`create --from`) wait for the latter. One VM merges at a time, and only
+  if the disk has room for what is copied and 2 GB more. A checkpoint made during a merge waits for it, with the VM
+  running; after 2 minutes, or if there are 32 layers and never was room for a merge, it is refused, and the VM
+  runs on. Restoring resumes from
+  checkpoints like a new VM does. Each checkpoint of a running VM
   takes disk space about equal to the memory in use (3–4 GB for Windows); `agentpc checkpoint
-  <name> <label> --delete` removes one, and deleting the VM removes all of them.
+  <name> <label> --delete` removes one, and deleting the VM removes all of them. The memory of one
+  that the running VM was restored from takes its space until that VM stops.
 - **VMs from a checkpoint.** `create --from <vm>/<label>` (MCP `from_checkpoint`) clones the
-  checkpoint's disk and firmware vars (APFS clones) into a new VM, under the source VM's lock
-  and the image lock, and boots it cold; the new disk is backed by the image only. Before it
+  checkpoint's disk and firmware vars into a new VM (copy-on-write clones, or on ext4 hard links to
+  the disk's layers), under the source VM's lock and the image lock, and boots it cold; the new disk
+  needs the image only, whatever happens to the source. Before it
   returns, agentpc deletes its own job records in the guest (`~/agentpc-bg`; on Windows also its
   `agentpc-bg-<id>` scheduled tasks), so `list_jobs` starts empty. A checkpoint of a running VM
   first has the guest flush its writes, so the copied disk holds them.
 - **Snapshots stay local.** A memory snapshot depends on the Mac's chip and QEMU version, so
-  only the disk is published; the snapshot is recaptured after each pull (about a minute). Each
+  only the disk is published; the snapshot is recaptured after each pull, which takes one boot. A `create`
+  that finds an image without one, because its pull was cut short, takes it first (after a failed try, not for six hours). Each
   snapshot records the QEMU machine type, so it still resumes after a QEMU upgrade. The snapshot's
-  disk holds only what differs from the image's. While the image's own disk is compressed, as a
-  download is, it's a full, uncompressed copy instead, which VMs read faster. A snapshot from an
-  older agentpc is a full copy until `agentpc image snapshot <image>` takes it again.
+  disk holds only what differs from the image's, which is written uncompressed (VMs read it faster)
+  while that boot runs. An image published with an older guest setup gets this agentpc's in its
+  snapshot, which VMs of another size then boot from. A snapshot from an older agentpc is a full
+  copy until `agentpc image snapshot <image>` takes it again.
 - **Robustness.** `create` checks free disk and RAM up front and `checkpoint` checks disk;
   restore is atomic (a failed one leaves the VM as it was) and resumes a VM that was left paused;
   operations on one VM are serialized, and a stale pid file from a crash is detected rather than

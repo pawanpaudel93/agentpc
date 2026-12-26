@@ -379,12 +379,21 @@ impl Image {
     }
 
     /// The snapshot's files, the machine-type sidecar `qemu::save_state` writes next to its
-    /// state included.
-    pub fn snapshot_files(&self) -> [PathBuf; 4] {
+    /// state and what `mapped` derives from that included.
+    pub fn snapshot_files(&self) -> [PathBuf; 10] {
+        let state = self.snapshot_state();
+        let [mapped, ram, device] = crate::mapped::files(&state);
+        let [a, b, c] = crate::mapped::unfinished(&state);
         [
+            mapped,
+            ram,
+            device,
+            a,
+            b,
+            c,
             self.snapshot_disk(),
             self.snapshot_vars(),
-            self.snapshot_state(),
+            state,
             self.file(".snapshot.state.machine"),
         ]
     }
@@ -996,7 +1005,7 @@ pub fn migrate_legacy_images() -> Result<()> {
             );
             let st = std::process::Command::new("qemu-img")
                 .args(["rebase", "-u", "-F", "qcow2", "-b", &base])
-                .arg(inst.disk())
+                .arg(crate::layers::lowest(&inst)?)
                 .status()
                 .context("run qemu-img")?;
             if !st.success() {
@@ -1161,22 +1170,30 @@ pub fn require_port_free(port: u16) -> Result<()> {
     Ok(())
 }
 
-/// Free space in bytes on the volume holding `path`, via `df -k`. `None` if it can't be read.
+/// Free space in bytes on the volume holding `path`. `None` if it can't be read.
 pub fn free_disk_bytes(path: &Path) -> Option<u64> {
-    let out = std::process::Command::new("df")
-        .args(["-k", &path.to_string_lossy()])
-        .output()
-        .ok()?;
-    // Last line, "Avail" column (4th field), in 1024-byte blocks.
-    let line = String::from_utf8_lossy(&out.stdout);
-    let avail_kb: u64 = line
-        .lines()
-        .nth(1)?
-        .split_whitespace()
-        .nth(3)?
-        .parse()
-        .ok()?;
-    Some(avail_kb * 1024)
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut fs = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: `path` ends in NUL and `fs` is as big as statfs(2) writes, which it does on success.
+    let fs = unsafe {
+        if libc::statfs(path.as_ptr(), fs.as_mut_ptr()) != 0 {
+            return None;
+        }
+        fs.assume_init()
+    };
+    Some(free_bytes(&fs))
+}
+
+/// What this user may still take, as `df` says it.
+fn free_bytes(fs: &libc::statfs) -> u64 {
+    // Linux counts in f_frsize; its f_bsize is the best size for a transfer, on ZFS 256 times that.
+    #[cfg(target_os = "linux")]
+    let unit = fs.f_frsize;
+    #[cfg(not(target_os = "linux"))]
+    let unit = fs.f_bsize;
+    #[allow(clippy::unnecessary_cast)]
+    (fs.f_bavail as u64).saturating_mul(unit as u64)
 }
 
 /// Total physical RAM in bytes (`sysctl hw.memsize`, or `/proc/meminfo` on Linux). `None` if it
@@ -1210,6 +1227,32 @@ mod tests {
             std::env::temp_dir().join(format!("agentpc-{label}-{}-{unique}", std::process::id()));
         std::fs::create_dir_all(&path).unwrap();
         path
+    }
+
+    #[test]
+    fn free_space_is_what_df_says() {
+        let dir = std::env::temp_dir();
+        let out = std::process::Command::new("df")
+            .args(["-Pk", dir.to_str().unwrap()])
+            .output()
+            .unwrap();
+        let out = String::from_utf8_lossy(&out.stdout);
+        let df = out.lines().nth(1).unwrap().split_whitespace().nth(3);
+        let df = df.unwrap().parse::<u64>().unwrap() * 1024;
+        let ours = super::free_disk_bytes(&dir).unwrap();
+        // Others write meanwhile.
+        assert!(ours.abs_diff(df) < (df / 10).max(1 << 30), "{ours} {df}");
+        assert_eq!(super::free_disk_bytes(&dir.join("agentpc-no-dir")), None);
+    }
+
+    /// ZFS: blocks of 512 bytes, best written 128 KiB at a time.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn free_space_is_counted_in_blocks_not_transfers() {
+        // SAFETY: plain numbers, for which zero is a value.
+        let mut fs: libc::statfs = unsafe { std::mem::zeroed() };
+        (fs.f_bavail, fs.f_bsize, fs.f_frsize) = (2048, 128 << 10, 512);
+        assert_eq!(super::free_bytes(&fs), 1 << 20);
     }
 
     #[test]
@@ -1404,6 +1447,12 @@ mod tests {
         assert_eq!(
             names,
             [
+                "ubuntu-24.04.snapshot.state.mapped",
+                "ubuntu-24.04.snapshot.state.ram",
+                "ubuntu-24.04.snapshot.state.device",
+                "ubuntu-24.04.snapshot.state.mapped.tmp",
+                "ubuntu-24.04.snapshot.state.ram.tmp",
+                "ubuntu-24.04.snapshot.state.device.tmp",
                 "ubuntu-24.04.snapshot.qcow2",
                 "ubuntu-24.04.snapshot.vars.fd",
                 "ubuntu-24.04.snapshot.state",

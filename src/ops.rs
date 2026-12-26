@@ -1,8 +1,8 @@
 //! Instance lifecycle shared by the CLI and the MCP gateway.
 
 use crate::guest::{
-    CLOCK_FAILED, FEX_FAILED, ZONE_FAILED, ZONE_NAME, linux_settle, macos_settle, said_lines,
-    windows_settle,
+    CLOCK_FAILED, FEX_FAILED, TIME_WANTED, ZONE_FAILED, ZONE_NAME, linux_settle, macos_settle,
+    said_lines, windows_settle,
 };
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -13,7 +13,7 @@ use anyhow::{Context, Result, bail};
 
 use crate::host::{Arch, copy_file};
 use crate::instance::{Image, Instance, Os, pid_alive, ssh_key};
-use crate::{log, qemu, viewer};
+use crate::{jobs, layers, log, qemu, viewer};
 
 /// Session env for cua-driver: the Linux guests' autologin X session (the `agent` user,
 /// uid 1000) and its AT-SPI bus.
@@ -94,7 +94,7 @@ pub fn upload(inst: &Instance, host: &Path, guest: &str) -> Result<String> {
         let name = last_component(&host.to_string_lossy()).to_string();
         let unpack = guest_command(inst, &crate::guest::unpack_folder(guest, &name));
         pipe(pack, unpack)?;
-    } else if !upload_new_folder(inst, host, guest)? {
+    } else if !upload_folder(inst, host, guest)? {
         scp(
             inst,
             &host.to_string_lossy(),
@@ -109,23 +109,21 @@ pub fn upload(inst: &Instance, host: &Path, guest: &str) -> Result<String> {
 }
 
 /// Upload a folder to a Linux guest as one stream, where `scp -r` waits for the guest several
-/// times per file. Only as a new folder: scp has its own ways with what is there already. Like
-/// scp, it copies what links lead to. False if this copy is one for scp.
-fn upload_new_folder(inst: &Instance, host: &Path, guest: &str) -> Result<bool> {
-    // `~name`, another user's home folder, is scp's to find.
-    let other_home = guest.starts_with('~') && guest != "~" && !guest.starts_with("~/");
+/// times per file. Like scp, it copies what links lead to, and into a folder that is there
+/// already. False if this copy is one for scp.
+fn upload_folder(inst: &Instance, host: &Path, guest: &str) -> Result<bool> {
     if inst.os == Os::Windows
-        || other_home
+        || other_home(guest)
         || !host.is_dir()
-        || !Path::new("/usr/bin/tar").exists()
+        || !have_tar()
         || links_loop(host, &[])
     {
         return Ok(false);
     }
     let name = last_component(&host.to_string_lossy()).to_string();
-    let unpack = guest_command(inst, &crate::guest::unpack_new_folder(guest, &name));
+    let unpack = guest_command(inst, &crate::guest::merge_folder(guest, &name));
     match pipe(pack_followed(host), unpack) {
-        Err(e) if e.to_string().contains(crate::guest::FOLDER_EXISTS) => Ok(false),
+        Err(e) if e.to_string().contains(crate::guest::FOR_SCP) => Ok(false),
         copied => copied.map(|()| true),
     }
 }
@@ -146,16 +144,25 @@ fn links_loop(dir: &Path, above: &[(u64, u64)]) -> bool {
         })
 }
 
+/// Whether `guest` is under `~name`, another user's home folder, which is scp's to find.
+fn other_home(guest: &str) -> bool {
+    guest.starts_with('~') && guest != "~" && !guest.starts_with("~/")
+}
+
+fn have_tar() -> bool {
+    Path::new("/usr/bin/tar").exists()
+}
+
 /// A tar of what is in the folder `host`, with what its links lead to in their place.
 fn pack_followed(host: &Path) -> Command {
     let mut c = if crate::host::MACOS {
         local_tar()
     } else {
         // GNU tar's exit code 1 is for a file that changed while it was read, which scp doesn't
-        // mind, but also for one it left out: a link that leads nowhere.
+        // mind, but also for one it left out, a link that leads nowhere, or filled up with zeros.
         const PACK: &str = r#"exec 3>&1; said=$(LC_ALL=C /usr/bin/tar "$@" 2>&1 >&3); c=$?
             printf '%s\n' "$said" >&2; [ $c = 1 ] || exit $c
-            case $said in *"File removed before"*) exit 1 ;; esac"#;
+            case $said in *"File removed before"*|*"File shrank"*) exit 1 ;; esac"#;
         let mut c = Command::new("sh");
         c.args(["-c", PACK, "tar", "--hard-dereference"]);
         c
@@ -175,7 +182,7 @@ pub fn download(inst: &Instance, guest: &str, host: &Path) -> Result<String> {
             &dest,
             &crate::instance::cache_dir(),
         )?);
-    } else {
+    } else if !receive(inst, guest, host)? {
         scp(
             inst,
             &format!("agent@127.0.0.1:{guest}"),
@@ -187,6 +194,78 @@ pub fn download(inst: &Instance, guest: &str, host: &Path) -> Result<String> {
         inst.name,
         host.display()
     ))
+}
+
+/// Copy a file or folder out of a Linux guest as one stream, where `scp -r` waits for the guest
+/// several times per file, with the result scp has. False if this copy is one for scp.
+fn receive(inst: &Instance, guest: &str, host: &Path) -> Result<bool> {
+    if !inst.os.is_linux() || other_home(guest) {
+        return Ok(false);
+    }
+    receive_from(
+        guest_command(inst, &crate::guest::send(guest)),
+        last_component(guest),
+        host,
+    )
+}
+
+/// `receive`, from the command that runs `guest::send`; `name` is what is copied.
+fn receive_from(mut send: Command, name: &str, host: &Path) -> Result<bool> {
+    let mut child = send
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("start the copy")?;
+    let mut out = child.stdout.take().context("the copy has no output")?;
+    let said = read_aside(child.stderr.take().context("the copy has no errors")?);
+    let written = write_received(&mut out, &folder_target(host, name));
+    // Ends the sender when it isn't done.
+    drop(out);
+    let status = child.wait().context("wait for the copy")?;
+    let said = said.join().unwrap_or_default();
+    let said = String::from_utf8_lossy(&said).trim().to_string();
+    match written {
+        Ok(false) if status.code() == Some(3) => Ok(false),
+        // What stopped it here comes first: the sender only sees its pipe close.
+        Err(e) if !said.is_empty() && !status.success() => bail!("copy failed: {e:#}; {said}"),
+        Err(e) => bail!("copy failed: {e:#}"),
+        Ok(true) if status.success() => Ok(true),
+        Ok(_) => bail!("copy failed: {said}"),
+    }
+}
+
+/// Write what `guest::send` sends to `dest`. False if it sent nothing.
+fn write_received(from: impl std::io::Read, dest: &Path) -> Result<bool> {
+    use std::io::{BufRead, Read};
+    let mut from = std::io::BufReader::with_capacity(1 << 18, from);
+    let mut line = Vec::new();
+    from.by_ref().take(32).read_until(b'\n', &mut line)?;
+    let line = String::from_utf8_lossy(&line);
+    let line = line.trim_end_matches('\n');
+    if line == "folder" {
+        crate::untar::unpack(&mut from, dest)?;
+        return Ok(true);
+    }
+    let Some(mode) = line.strip_prefix("file ") else {
+        return Ok(false);
+    };
+    let mode = u32::from_str_radix(mode, 8).context("the VM's reply is not a file")?;
+    let mut to = crate::untar::create(dest, mode)?;
+    std::io::copy(&mut from, &mut to)
+        .map_err(anyhow::Error::from)
+        .and_then(|size| crate::untar::end_at(&to, size))
+        .with_context(|| format!("write {}", dest.display()))?;
+    Ok(true)
+}
+
+/// Read all of `from` while something else is waited for.
+fn read_aside(mut from: impl std::io::Read + Send + 'static) -> std::thread::JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        let mut s = Vec::new();
+        let _ = from.read_to_end(&mut s);
+        s
+    })
 }
 
 /// What `guest::is_folder` found. ssh's own failure is no answer: taken for "a file", it would
@@ -395,14 +474,7 @@ fn pipe(mut from: Command, mut to: Command) -> Result<()> {
         .spawn()
         .context("start the copy")?;
     let out = from.stdout.take().context("the copy has no output")?;
-    let sender = std::thread::spawn({
-        let mut err = from.stderr.take().context("the copy has no errors")?;
-        move || {
-            let mut s = Vec::new();
-            let _ = std::io::Read::read_to_end(&mut err, &mut s);
-            s
-        }
-    });
+    let sender = read_aside(from.stderr.take().context("the copy has no errors")?);
     let received = to
         .stdin(out)
         .stdout(Stdio::null())
@@ -700,6 +772,14 @@ pub const MACOS_CUA_DRIVER: &str = "/Applications/CuaDriver.app/Contents/MacOS/c
 pub const MACOS_SESSION_ENV: &str =
     "LANG=en_US.UTF-8 PATH=/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:$PATH";
 
+/// What succeeds in a Linux guest whose desktop session is up, with its control server.
+fn linux_ready() -> String {
+    format!(
+        "test -f /var/lib/cloud/agent-ready && pgrep -x xfce4-session >/dev/null && \
+         {LINUX_SESSION_ENV} ~/.local/bin/cua-driver --version >/dev/null"
+    )
+}
+
 /// Desktop session up and its control server answering. Errs when it never will be.
 pub fn ready(inst: &Instance) -> Result<bool> {
     match inst.os {
@@ -737,15 +817,9 @@ else {{ 'missing' }}"#
         }
         // Bounded like the Windows probe: a guest whose probe hangs while SSH stays up must
         // not hold boot (and the VM's lock) past its timeout.
-        Os::Ubuntu | Os::Arch => Ok(ssh_within(
-            inst,
-            &format!(
-                "test -f /var/lib/cloud/agent-ready && pgrep -x xfce4-session >/dev/null && \
-                 {LINUX_SESSION_ENV} ~/.local/bin/cua-driver --version"
-            ),
-            Duration::from_secs(20),
-        )
-        .is_some_and(|o| o.status.success())),
+        Os::Ubuntu | Os::Arch => {
+            Ok(ssh_within(inst, &linux_ready(), READY_LIMIT).is_some_and(|o| o.status.success()))
+        }
         // The driver runs in the logged-in desktop, so its daemon answering says both are up.
         Os::Macos => Ok(ssh_within(
             inst,
@@ -800,11 +874,18 @@ fn feed_within(cmd: &mut Command, input: Option<&[u8]>, limit: Duration) -> Opti
             let _ = stdin.write_all(&input);
         });
     }
+    wait_within(child, limit)
+}
+
+/// Wait for `child` to exit, killing it after `limit`; None if it didn't finish.
+fn wait_within(mut child: std::process::Child, limit: Duration) -> Option<Output> {
     let start = Instant::now();
     loop {
         match child.try_wait() {
             Ok(Some(_)) => return child.wait_with_output().ok(),
-            Ok(None) if start.elapsed() < limit => std::thread::sleep(Duration::from_millis(10)),
+            Ok(None) if start.elapsed() < limit => std::thread::sleep(
+                (start.elapsed() / 10).clamp(Duration::from_millis(1), Duration::from_millis(10)),
+            ),
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -891,18 +972,24 @@ pub fn old_windows_image(inst: &Instance) -> String {
 
 /// Wait for a VM that was just booted (cold) to become usable.
 pub fn wait_ready(inst: &Instance, timeout: Duration) -> Result<Duration> {
-    wait_usable(inst, timeout, false)
+    wait_usable(inst, timeout, false, || ready(inst))
 }
 
-/// `wait_ready`; `warm` says the guest should answer already (it was resumed, or was up).
-fn wait_usable(inst: &Instance, timeout: Duration, warm: bool) -> Result<Duration> {
+/// `wait_ready`; `warm` says the guest should answer already (it was resumed, or was up), and
+/// `ready` asks it.
+fn wait_usable(
+    inst: &Instance,
+    timeout: Duration,
+    warm: bool,
+    ready: impl FnMut() -> Result<bool>,
+) -> Result<Duration> {
     let start = Instant::now();
     let watched = inst.pid().map(|pid| qemu::watch(pid, || inst.running()));
     let took = poll_ready(
         timeout,
         warm,
         |limit| ssh_greets(inst.ssh_port(), limit),
-        || ready(inst),
+        ready,
         || watched.as_ref().map_or_else(|| inst.running(), |up| up()),
     )?;
     match took {
@@ -1015,13 +1102,14 @@ pub fn clone_disk(inst: &Instance) -> Result<()> {
     let image = &inst.image;
     // A RAM snapshot only restores into a VM of the size it was captured at.
     let live = image.has_snapshot() && inst.size() == image.default_size();
-    let (base, vars) = if live {
+    let (base, vars) = if live || crate::image::boots_from_snapshot(image) {
         (image.snapshot_disk(), image.snapshot_vars())
     } else {
         (image.disk(), image.vars())
     };
-    let base_name = base.file_name().unwrap().to_string_lossy();
+    let base_name = base.file_name().unwrap();
     let _ = std::fs::remove_file(inst.disk());
+    let _ = std::fs::remove_file(inst.dir.join(jobs::DISK_ID));
     let _ = std::fs::remove_file(inst.dir.join(ZONE_MARKER));
     forget_checkpoint_origin(inst);
     if inst.os.in_vz() {
@@ -1031,20 +1119,7 @@ pub fn clone_disk(inst: &Instance) -> Result<()> {
         set_writable(&inst.disk())?;
         copy_identity(&image.identity(), inst)?;
     } else {
-        run(
-            "qemu-img",
-            &[
-                "create",
-                "-q",
-                "-f",
-                "qcow2",
-                "-b",
-                &format!("../../images/{base_name}"),
-                "-F",
-                "qcow2",
-                &inst.disk().to_string_lossy(),
-            ],
-        )?;
+        crate::qcow2::create_overlay(&inst.disk(), &Path::new("../../images").join(base_name))?;
     }
     let _ = std::fs::remove_file(inst.vars());
     copy_file(&vars, &inst.vars())?;
@@ -1218,6 +1293,11 @@ pub fn create(
     precheck(image, name, memory, cpus)?;
     if !image.exists() || crate::image::unfinished(image) {
         provision_image(image)?;
+    } else if image.os.is_linux() && !image.has_snapshot() {
+        let size = image.default_size();
+        if (memory.unwrap_or(size.0), cpus.unwrap_or(size.1)) == size {
+            capture_missing_snapshot(image);
+        }
     }
     let (inst, _instance_lock) = reserve(image, name, memory, cpus, offline)?;
     fill_or_discard(&inst, || {
@@ -1324,7 +1404,7 @@ const RECORDS_ATTEMPTS: u32 = 4;
 /// The pause between those attempts.
 const RECORDS_RETRY_PAUSE: Duration = Duration::from_secs(3);
 
-/// A new VM whose disk and firmware vars are APFS clones of checkpoint `from`. The checkpoint's
+/// A new VM whose disk and firmware vars are clones of checkpoint `from`'s. The checkpoint's
 /// memory is never used: the VM boots cold, so its size is free, and offline, size and owner
 /// come from this call. It depends on the image only: deleting the source VM or the
 /// checkpoint later doesn't affect it. Its guest's agentpc job records (which came with the
@@ -1349,14 +1429,19 @@ pub fn create_from_checkpoint(
     })?;
     let cp = validate_source(&source, &from.label, want_image)?;
     precheck(&source.image, name, memory, cpus)?;
-    ensure_space_to_copy(&cp.join(source.os.disk_name()), 4, "create a VM")?;
+    let layered = layers::wanted(&source);
+    if layered {
+        ensure_free_space(4, "create a VM")?;
+    } else {
+        ensure_space_to_copy(&cp.join(source.os.disk_name()), 4, "create a VM")?;
+    }
     let (inst, _instance_lock) = reserve(&source.image, name, memory, cpus, offline)?;
     fill_or_discard(&inst, || {
         copy_checkpoint_locked(
             &source.lock_path(),
             &crate::instance::image_lock_path(&inst.image),
             || source.dir.is_dir(),
-            || clone_checkpoint_files(&cp, &inst),
+            || clone_checkpoint_files(&cp, &inst, layered),
         )?;
         record_checkpoint_origin(&inst, from)?;
         // Before the first boot, as in `create`.
@@ -1574,6 +1659,45 @@ fn provision_image(image: &Image) -> Result<()> {
     }
 }
 
+/// Take the snapshot an image lacks because its download was cut short after the disk: without
+/// one, every VM of it would boot. One that can't be taken now is left for the next create.
+fn capture_missing_snapshot(image: &Image) {
+    let note = crate::instance::cache_dir().join(format!("{image}.no-snapshot"));
+    if failed_lately(&note) {
+        return;
+    }
+    let take = || {
+        let _lock = crate::instance::image_lock(image)?;
+        // Another create may have taken it by now, or failed to, or made a VM the disk can't change under.
+        if image.has_snapshot() || failed_lately(&note) || !image.instances()?.is_empty() {
+            return Ok(());
+        }
+        // The disk uncompressed and the memory. Taking it would wait for this much.
+        ensure_free_space(u64::from(image.default_size().0) + 6, "take a snapshot")?;
+        log!("{image} has no snapshot yet; taking it");
+        let taken = crate::image::snapshot_downloaded(image);
+        if taken.is_err() {
+            std::fs::create_dir_all(crate::instance::cache_dir())?;
+            std::fs::write(&note, env!("CARGO_PKG_VERSION"))?;
+        }
+        taken
+    };
+    if let Err(e) = take() {
+        log!("no snapshot of {image} ({e:#}); its VMs boot instead of resuming");
+    }
+}
+
+/// Whether this agentpc wrote `note` in the last hours: a try takes minutes where a VM can't be
+/// ready in time.
+fn failed_lately(note: &Path) -> bool {
+    const FOR: Duration = Duration::from_secs(6 * 3600);
+    std::fs::read_to_string(note).is_ok_and(|v| v == env!("CARGO_PKG_VERSION"))
+        && note
+            .metadata()
+            .and_then(|m| m.modified())
+            .is_ok_and(|t| t.elapsed().is_ok_and(|age| age < FOR))
+}
+
 /// Get a missing Linux image, for a caller holding its image lock: pull it, else build it
 /// here. Also how an Arch build gets the Ubuntu image its helper VM runs.
 pub(crate) fn fetch_image_locked(image: &Image) -> Result<()> {
@@ -1655,6 +1779,7 @@ fn boot_from(inst: &Instance, state: Option<&Path>) -> Result<String> {
     if running {
         // Already up: a checkpoint interrupted mid-save can leave it paused. Nudge it on.
         qemu::resume_if_paused(inst);
+        layers::settle(inst);
     } else {
         // Booting instead of resuming would not help against this one.
         check_may_run(inst)?;
@@ -1676,31 +1801,63 @@ fn boot_from(inst: &Instance, state: Option<&Path>) -> Result<String> {
         }
     }
     // The viewer is a convenience; a download or start failure must not fail the boot.
-    if let Err(e) = viewer::ensure_running() {
+    let (viewer, took) = std::thread::scope(|s| {
+        let viewer = s.spawn(viewer::ensure_running);
+        let took = wait_settled(inst, untouched, warm, running);
+        (viewer.join(), took)
+    });
+    if let Ok(Err(e)) = viewer {
         log!("{}: viewer unavailable ({e:#})", inst.name);
     }
+    let took = took?;
+    log!("{} ready in {:.1}s", inst.name, took.as_secs_f32());
+    if !running {
+        // What the last disk left, after a reset or restore.
+        layers::tidy(inst, layers::MERGE_STARTED_AT);
+    }
+    if let Some(state) = state.filter(|_| warm && !running) {
+        crate::mapped::derive_later(inst, state);
+    }
+    Ok(info(inst) + &note + &macos_notes(inst))
+}
+
+/// Wait until a VM that was started (or was `running`) is usable and has what it needs from this
+/// computer (see `settle_guest`). A failure of the latter is only logged.
+fn wait_settled(inst: &Instance, untouched: bool, warm: bool, running: bool) -> Result<Duration> {
     let limit = Duration::from_secs(inst.os.boot_timeout());
+    if matches!(inst.os, Os::Ubuntu | Os::Arch) {
+        let mut settled = None;
+        let start = Instant::now();
+        let took = wait_usable(inst, limit, warm, || {
+            let limit = login_limit(start.elapsed());
+            settled = once_more(|| ready_and_settled(inst, untouched, limit));
+            Ok(settled.is_some())
+        })?;
+        if let Some(Err(e)) = settled {
+            log!("{}: {e}", inst.name);
+        }
+        return Ok(took);
+    }
     let (took, settled) = if warm && !running {
         // A resumed guest usually answers at once: ask both at the same time. One that took
         // longer has a clock that is behind by as much, so it is set again.
         std::thread::scope(|s| {
             let settled = s.spawn(|| {
                 let start = Instant::now();
-                settle_guest(inst, untouched, Duration::from_secs(20)).is_ok()
+                settle_guest(inst, untouched, READY_LIMIT).is_ok()
                     && start.elapsed() < Duration::from_secs(2)
             });
-            let took = wait_usable(inst, limit, warm);
+            let took = wait_usable(inst, limit, warm, || ready(inst));
             (took, settled.join().unwrap_or(false))
         })
     } else {
-        (wait_usable(inst, limit, warm), false)
+        (wait_usable(inst, limit, warm, || ready(inst)), false)
     };
     let took = took?;
     if !settled && let Err(e) = settle_guest(inst, untouched, SETTLE_LIMIT) {
         log!("{}: {e}", inst.name);
     }
-    log!("{} ready in {:.1}s", inst.name, took.as_secs_f32());
-    Ok(info(inst) + &note + &macos_notes(inst))
+    Ok(took)
 }
 
 /// What the reply says when a saved memory couldn't be used: of an image's snapshot only the
@@ -1872,20 +2029,31 @@ fn validate_source(source: &Instance, label: &str, want_image: Option<&str>) -> 
     Ok(dir)
 }
 
-/// Clone checkpoint `cp`'s disk and firmware vars into a new instance (`fs::copy` is an APFS
-/// clone here), owner-writable. The disk keeps its relative backing path
+/// Clone checkpoint `cp`'s disk and firmware vars into a new instance, owner-writable. The disk is
+/// an overlay on the checkpoint's own if `layered`, else a copy. The disk keeps its relative backing path
 /// (`../../images/<base>`), which resolves from the instance directory; that base stays, since
 /// the source VM still uses it and images aren't replaced while VMs use them. No resume
 /// marker: a VM made from a checkpoint always boots cold.
-fn clone_checkpoint_files(cp: &Path, inst: &Instance) -> Result<()> {
+fn clone_checkpoint_files(cp: &Path, inst: &Instance, layered: bool) -> Result<()> {
     let (disk, vars) = (cp.join(inst.os.disk_name()), cp.join("vars.fd"));
     if !(disk.is_file() && vars.is_file()) {
         bail!("no_such_checkpoint: the checkpoint was deleted before it could be copied");
     }
     let _ = std::fs::remove_file(inst.resume_marker());
     let _ = std::fs::remove_file(inst.dir.join(ZONE_MARKER));
-    copy_file(&disk, &inst.disk()).context("copy the checkpoint's disk")?;
-    set_writable(&inst.disk())?;
+    let source = cp
+        .parent()
+        .and_then(Path::parent)
+        .context("a checkpoint's directory")?;
+    if layered {
+        layers::share(source, &disk, inst).context("share the checkpoint's disk")?;
+    } else {
+        copy_file(&disk, &inst.disk()).context("copy the checkpoint's disk")?;
+        set_writable(&inst.disk())?;
+        if !inst.os.in_vz() {
+            layers::share_below(source, &disk, inst).context("copy the checkpoint's disk")?;
+        }
+    }
     copy_file(&vars, &inst.vars()).context("copy the checkpoint's firmware vars")?;
     set_writable(&inst.vars())?;
     if inst.os.in_vz() {
@@ -1982,14 +2150,10 @@ fn flush_command(os: Os) -> String {
     }
 }
 
-/// Ask the guest over SSH to write its pending data to disk, within FLUSH_LIMIT.
-fn flush_guest(inst: &Instance) -> Result<()> {
-    let out = ssh_within(inst, &flush_command(inst.os), FLUSH_LIMIT).with_context(|| {
-        format!(
-            "the guest did not finish within {} s",
-            FLUSH_LIMIT.as_secs()
-        )
-    })?;
+/// Ask the guest over SSH to write its pending data to disk, within `limit`.
+pub(crate) fn flush_guest(inst: &Instance, limit: Duration) -> Result<()> {
+    let out = ssh_within(inst, &flush_command(inst.os), limit)
+        .with_context(|| format!("the guest did not finish within {} s", limit.as_secs()))?;
     if !out.status.success() {
         bail!("the guest's flush failed ({})", out.status);
     }
@@ -2025,24 +2189,33 @@ fn checkpoint_saved_text(label: &str, name: &str, memory: bool, flush: &Flush) -
 /// older checkpoint of that name). A running VM first writes its pending data to disk (bounded
 /// by FLUSH_LIMIT; a failure is reported, not fatal), then pauses while its memory and
 /// disk are saved (seconds), and carries on. Disk copies are clones on APFS, Btrfs and XFS, so they
-/// take no space until the VM writes more; on other file systems they are whole, and the pause
-/// lasts as long as they take. Where this Mac can't save a macOS VM's memory, the checkpoint has only its disk, and the reply says so.
+/// take no space until the VM writes more; elsewhere the disk is frozen instead (`layers`), or
+/// copied whole in the pause if the file system has no hard links. Where this Mac can't save a macOS VM's memory, the checkpoint has only its disk, and the reply says so.
 pub fn checkpoint(inst: &Instance, label: &str) -> Result<String> {
-    let _lock = inst.lock()?;
     let dir = checkpoint_dir(inst, label)?;
+    let _lock = layers::lock_unmerged(inst)?;
     // Sibling that can't be a valid label (labels never start with a dot), so `v1` and
     // `v1.2` get distinct temps — `with_extension("partial")` would collide them.
     let tmp = inst
         .dir
         .join("checkpoints")
         .join(format!(".partial-{label}"));
-    let _ = std::fs::remove_dir_all(&tmp); // before the space check: it can be large
-    // A checkpoint clones the disk and, for a running VM, writes a RAM-sized state file.
-    let (mem_gb, _) = inst.size();
-    ensure_space_to_copy(&inst.disk(), u64::from(mem_gb) + 2, "checkpoint")?;
+    // What the one it replaces is called until it is deleted, which takes a while.
+    let old = tmp.with_file_name(format!(".partial-.{label}"));
+    // Before the space check: they can be large.
+    let _ = std::fs::remove_dir_all(&tmp);
+    let _ = std::fs::remove_dir_all(&old);
+    // A checkpoint copies or freezes the disk and, for a running VM, writes a RAM-sized state file.
+    let mem_gb = u64::from(inst.size().0);
+    let layered = layers::wanted(inst);
+    if layered {
+        ensure_free_space(mem_gb + 2, "checkpoint")?;
+    } else {
+        ensure_space_to_copy(&inst.disk(), mem_gb + 2, "checkpoint")?;
+    }
     // Before the pause: a VM made from this checkpoint (create_vm from_checkpoint) boots cold
     // from its disk, which then has to hold what the guest still kept in its page cache.
-    let flush = flush_step(inst.running(), || flush_guest(inst));
+    let flush = flush_step(inst.running(), || flush_guest(inst, FLUSH_LIMIT));
     if let Flush::NotFlushed(why) = &flush {
         log!(
             "{}: the guest did not flush its writes ({why}); checkpointing anyway",
@@ -2050,23 +2223,58 @@ pub fn checkpoint(inst: &Instance, label: &str) -> Result<String> {
         );
     }
     std::fs::create_dir_all(&tmp)?;
-    let copy = || -> Result<()> {
+    let copy = |disk: &Path| -> Result<()> {
         if inst.os.in_vz() && !inst.running() {
             crate::vz::wait_released(inst)?;
         }
-        copy_file(&inst.disk(), &tmp.join(inst.os.disk_name()))?;
-        copy_file(&inst.vars(), &tmp.join("vars.fd"))?;
+        copy_file(disk, &tmp.join(inst.os.disk_name()))?;
         Ok(())
     };
+    let copy_vars = || copy_file(&inst.vars(), &tmp.join("vars.fd")).map_err(anyhow::Error::from);
     let saved = if inst.running() {
-        qemu::checkpoint(inst, &tmp.join("state"), copy)
+        qemu::Qmp::connect(inst).and_then(|mut q| {
+            let frozen = if layered {
+                layers::freeze(inst, Some(&mut q))?
+            } else {
+                None
+            };
+            if layered && frozen.is_none() {
+                // Started by an agentpc without layers.
+                ensure_space_to_copy(&inst.disk(), mem_gb + 2, "checkpoint")?;
+            }
+            qemu::checkpoint(inst, &mut q, &tmp.join("state"), |q| {
+                match &frozen {
+                    Some(f) => match f.switch(inst, q) {
+                        Ok(()) => f.save_in(inst, &tmp)?,
+                        Err(e) => {
+                            log!("{}: copying its disk ({e:#})", inst.name);
+                            copy(&f.file(inst))?;
+                        }
+                    },
+                    None => copy(&layers::disk_path(inst))?,
+                }
+                copy_vars()
+            })
+        })
     } else {
-        copy().map(|()| Duration::ZERO)
+        let frozen = if layered {
+            layers::freeze(inst, None)
+        } else {
+            Ok(None)
+        };
+        frozen
+            .and_then(|frozen| match frozen {
+                Some(f) => f.save_in(inst, &tmp),
+                None => copy(&inst.disk()),
+            })
+            .and_then(|()| copy_vars())
+            .map(|()| Duration::ZERO)
     };
     let paused = match saved {
         Ok(paused) => paused,
         Err(e) => {
             let _ = std::fs::remove_dir_all(&tmp);
+            layers::sweep(inst);
             return Err(if inst.os == Os::Macos {
                 e.context("no checkpoint was made (one of the stopped VM needs no saved memory)")
             } else {
@@ -2074,10 +2282,11 @@ pub fn checkpoint(inst: &Instance, label: &str) -> Result<String> {
             });
         }
     };
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::rename(&tmp, &dir)?;
-    // The guest's clock stood still during the pause, which lasts as long as a full copy of the
-    // disk takes where the file system can't share it. It is moved on by that much rather than
+    replace_dir(&dir, &tmp, &old).with_context(|| format!("save {}", dir.display()))?;
+    let _ = std::fs::remove_dir_all(&tmp);
+    let _ = std::fs::remove_dir_all(&old);
+    // The guest's clock stood still during the pause, which lasts as long as saving the memory
+    // takes, and a copy of the disk if that is needed. It is moved on by that much rather than
     // set, as the guest may have been given another date on purpose. Best-effort, and only for a
     // guest that answered the flush.
     if flush == Flush::Flushed
@@ -2090,6 +2299,7 @@ pub fn checkpoint(inst: &Instance, label: &str) -> Result<String> {
             inst.name
         );
     }
+    layers::tidy(inst, layers::MERGE_AT);
     let memory = dir.join("state").is_file();
     Ok(checkpoint_saved_text(label, &inst.name, memory, &flush))
 }
@@ -2122,38 +2332,87 @@ pub fn restore(inst: &Instance, label: &str) -> Result<String> {
     // An interrupted restore of agentpc 0.1.12 and older left this one.
     let _ = std::fs::remove_file(inst.dir.join(".disk.restore.qcow2"));
     let _ = std::fs::remove_file(&vars_tmp);
-    // No more than the copy: going back to a checkpoint is also a way to free space.
-    ensure_space_to_copy(&dir.join(inst.os.disk_name()), 0, "restore")?;
+    let cp_disk = dir.join(inst.os.disk_name());
+    let layered = layers::wanted(inst);
+    if !layered {
+        // No more than the copy: going back to a checkpoint is also a way to free space.
+        ensure_space_to_copy(&cp_disk, 0, "restore")?;
+    }
     // Copy into a temp in the same dir (a clone on APFS), then rename over the live files, so an
     // interrupted restore can't leave a half-written disk. The VM runs on until the copies are
     // whole: one that fails must not cost the user what was running.
-    let copied = (|| -> Result<()> {
-        copy_file(&dir.join(inst.os.disk_name()), &disk_tmp)?;
+    let copied = (|| -> Result<Option<String>> {
         copy_file(&dir.join("vars.fd"), &vars_tmp)?;
+        set_writable(&vars_tmp)?;
+        if layered {
+            return layers::restored(inst, &cp_disk).map(Some);
+        }
+        copy_file(&cp_disk, &disk_tmp)?;
         set_writable(&disk_tmp)?;
-        set_writable(&vars_tmp)
+        Ok(None)
     })();
-    if let Err(e) = copied {
-        let _ = std::fs::remove_file(&disk_tmp);
-        let _ = std::fs::remove_file(&vars_tmp);
-        return Err(e.context(format!("restore {label}; {} is as it was", inst.name)));
-    }
+    let overlay = match copied {
+        Ok(overlay) => overlay,
+        Err(e) => {
+            let _ = std::fs::remove_file(&disk_tmp);
+            let _ = std::fs::remove_file(&vars_tmp);
+            layers::sweep(inst);
+            return Err(e.context(format!("restore {label}; {} is as it was", inst.name)));
+        }
+    };
     stop_forwards(inst);
     qemu::quit(inst);
-    std::fs::rename(&disk_tmp, inst.disk())?;
+    match overlay {
+        Some(overlay) => layers::use_restored(inst, &overlay)?,
+        None => {
+            std::fs::rename(&disk_tmp, inst.disk())?;
+            let _ = std::fs::remove_file(inst.dir.join(jobs::DISK_ID));
+        }
+    }
     std::fs::rename(&vars_tmp, inst.vars())?;
     let _ = std::fs::remove_file(inst.resume_marker());
     let state = Some(dir.join("state")).filter(|p| p.is_file());
     boot_from(inst, state.as_deref())
 }
 
+/// Make the directory `new` the one at `path`, in one step where the system can: then what was
+/// there gets the name `new`, else `old`.
+fn replace_dir(path: &Path, new: &Path, old: &Path) -> std::io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let name = |p: &Path| std::ffi::CString::new(p.as_os_str().as_bytes());
+        let (from, to) = (name(new)?, name(path)?);
+        let (from, to) = (from.as_ptr(), to.as_ptr());
+        let at = libc::AT_FDCWD;
+        // SAFETY: renameat2(2) on two strings that end in a zero and outlive the call.
+        let swapped =
+            unsafe { libc::syscall(libc::SYS_renameat2, at, from, at, to, libc::RENAME_EXCHANGE) };
+        if swapped == 0 {
+            return Ok(());
+        }
+    }
+    // The first of its name, or a file system that can't swap.
+    let _ = std::fs::rename(path, old);
+    std::fs::rename(new, path).inspect_err(|_| {
+        let _ = std::fs::rename(old, path);
+    })
+}
+
+/// Delete a checkpoint. A VM running on its memory (see `mapped`) keeps that, and the disk space it
+/// takes, until it stops.
 pub fn delete_checkpoint(inst: &Instance, label: &str) -> Result<String> {
     let _lock = inst.lock()?;
     let dir = checkpoint_dir(inst, label)?;
     if !dir.is_dir() {
         bail!("{} has no checkpoint '{label}'", inst.name);
     }
-    std::fs::remove_dir_all(&dir)?;
+    // Under the name of an unfinished one first, so that one cut off leaves no half of it.
+    let gone = dir.with_file_name(format!(".partial-{label}"));
+    let _ = std::fs::remove_dir_all(&gone);
+    std::fs::rename(&dir, &gone)?;
+    std::fs::remove_dir_all(&gone)?;
+    layers::tidy(inst, layers::MERGE_AT);
     Ok(format!("deleted checkpoint {label} of {}", inst.name))
 }
 
@@ -2180,60 +2439,203 @@ fn settle_guest(
     untouched: bool,
     limit: Duration,
 ) -> std::result::Result<(), String> {
-    let marker = inst.dir.join(ZONE_MARKER);
-    let zone = crate::instance::mac_timezone()
-        .filter(|tz| plain_zone(tz))
-        .filter(|tz| !std::fs::read_to_string(&marker).is_ok_and(|t| t == *tz));
-    let windows_zone = zone.as_deref().and_then(known_windows_zone);
-    let fex = inst.image.x86_apps().then(|| x86_tso(inst));
-    let ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis();
+    let settling = Settling::new(inst, untouched);
+    let ms = now_ms();
+    let zone = settling.zone.as_deref();
     let cmd = match inst.os {
-        Os::Ubuntu | Os::Arch => linux_settle(ms, zone.as_deref(), fex),
-        Os::Macos => macos_settle(ms, zone.as_deref()),
-        Os::Windows => windows_command(&windows_settle(
-            ms,
-            zone.as_deref(),
-            windows_zone.as_deref(),
-        )),
+        Os::Macos => macos_settle(ms, zone),
+        _ => windows_command(&windows_settle(ms, zone, settling.windows_zone.as_deref())),
     };
     let mut ssh = Command::new("ssh");
     ssh.args(ssh_args(inst, &cmd)).stderr(Stdio::piped());
-    let reply = run_within(&mut ssh, limit);
-    let why = reply.as_ref().map_or_else(
-        || format!("no answer (limit {} s)", limit.as_secs()),
-        |out| plain_text(&out.stderr),
-    );
-    let Some(out) = reply.filter(|out| out.status.success()) else {
-        let what = match fex {
-            Some(_) => "the clock, time zone and FEX's memory model",
-            None => "the clock and time zone",
+    settling.finish(inst, run_within(&mut ssh, limit), limit)
+}
+
+/// Milliseconds since 1970.
+fn now_ms() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+}
+
+/// The time `ms` as `date -s @...` takes it.
+fn unix_time(ms: u128) -> String {
+    format!("{}.{:03}", ms / 1000, ms % 1000)
+}
+
+/// What one guest is to be set to (see `settle_guest`), and what its answer is worth.
+struct Settling {
+    marker: PathBuf,
+    zone: Option<String>,
+    windows_zone: Option<String>,
+    fex: Option<&'static str>,
+    untouched: bool,
+}
+
+impl Settling {
+    fn new(inst: &Instance, untouched: bool) -> Self {
+        let marker = inst.dir.join(ZONE_MARKER);
+        let zone = crate::instance::mac_timezone()
+            .filter(|tz| plain_zone(tz))
+            .filter(|tz| !std::fs::read_to_string(&marker).is_ok_and(|t| t == *tz));
+        Self {
+            marker,
+            windows_zone: zone.as_deref().and_then(known_windows_zone),
+            zone,
+            fex: inst.image.x86_apps().then(|| x86_tso(inst)),
+            untouched,
+        }
+    }
+
+    /// Record what the guest answered within `limit`, and say what failed.
+    fn finish(
+        self,
+        inst: &Instance,
+        reply: Option<Output>,
+        limit: Duration,
+    ) -> std::result::Result<(), String> {
+        let why = reply.as_ref().map_or_else(
+            || format!("no answer (limit {} s)", limit.as_secs()),
+            |out| plain_text(&out.stderr),
+        );
+        let Some(out) = reply.filter(|out| out.status.success()) else {
+            let what = match self.fex {
+                Some(_) => "the clock, time zone and FEX's memory model",
+                None => "the clock and time zone",
+            };
+            return Err(format!("setting {what} failed: {why}"));
         };
-        return Err(format!("setting {what} failed: {why}"));
+        let said = String::from_utf8_lossy(&out.stdout);
+        let failed: Vec<&str> = [
+            (CLOCK_FAILED, "the clock"),
+            (FEX_FAILED, "FEX's memory model"),
+        ]
+        .into_iter()
+        .filter(|(failed, _)| said_lines(&said).any(|l| l == *failed))
+        .map(|(_, what)| what)
+        .collect();
+        if let Some(zone) = self.zone {
+            let name = match (inst.os, self.windows_zone) {
+                (Os::Windows, Some(_)) => ZoneName::Remembered,
+                (Os::Windows, None) if self.untouched => ZoneName::Trusted,
+                _ => ZoneName::Ignored,
+            };
+            record_zone(&said, &zone, &self.marker, &windows_zone_file(), name);
+        }
+        if !failed.is_empty() {
+            return Err(format!("setting {} failed: {why}", failed.join(" and ")));
+        }
+        Ok(())
+    }
+}
+
+/// `ready` and `settle_guest` of a Linux guest in one SSH login, which on a busy computer takes
+/// longer than all it is for. None until the guest is ready; then, whether settling it worked.
+fn ready_and_settled(
+    inst: &Instance,
+    untouched: bool,
+    limit: Duration,
+) -> Option<std::result::Result<(), String>> {
+    let settling = Settling::new(inst, untouched);
+    let script = linux_settle(&linux_ready(), settling.zone.as_deref(), settling.fex);
+    let mut ssh = Command::new("ssh");
+    ssh.args(ssh_args(inst, &script)).stderr(Stdio::piped());
+    // The guest asks for the time only once it is ready to set it: a login can take seconds, and
+    // the clock would be behind by as much.
+    let (up, reply) = answer_within(&mut ssh, limit, limit, || {
+        format!("{}\n", unix_time(now_ms()))
+    });
+    up.then(|| settling.finish(inst, reply, limit))
+}
+
+/// `settle`, and again if the guest was ready but couldn't be settled: the connection may have been
+/// lost, and without the time a resumed guest's clock stays at when its snapshot was taken.
+fn once_more(
+    mut settle: impl FnMut() -> Option<std::result::Result<(), String>>,
+) -> Option<std::result::Result<(), String>> {
+    match settle() {
+        Some(Err(e)) => settle().or(Some(Err(e))),
+        done => done,
+    }
+}
+
+/// How long a guest may take to answer whether it is ready; and a Linux one, to be settled.
+const READY_LIMIT: Duration = Duration::from_secs(20);
+
+/// `READY_LIMIT`, and more the longer it takes: on a computer so busy that each login needs over
+/// 20 s, a guest that is ready would never be found to be.
+fn login_limit(waited: Duration) -> Duration {
+    (waited / 2).clamp(READY_LIMIT, 3 * READY_LIMIT)
+}
+
+/// Run `cmd`, which asks for what `answer` returns by printing `TIME_WANTED`. Whether it did within
+/// `limit`, and how it ended, None if that took over `more` from then on. `cmd` closing its output
+/// without asking says no at once.
+fn answer_within(
+    cmd: &mut Command,
+    limit: Duration,
+    more: Duration,
+    answer: impl FnOnce() -> String,
+) -> (bool, Option<Output>) {
+    use std::io::{Read, Write};
+    let Ok(mut child) = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn() else {
+        return (false, None);
     };
-    let said = String::from_utf8_lossy(&out.stdout);
-    let failed: Vec<&str> = [
-        (CLOCK_FAILED, "the clock"),
-        (FEX_FAILED, "FEX's memory model"),
-    ]
-    .into_iter()
-    .filter(|(failed, _)| said_lines(&said).any(|l| l == *failed))
-    .map(|(_, what)| what)
-    .collect();
-    if let Some(zone) = zone {
-        let name = match (inst.os, windows_zone) {
-            (Os::Windows, Some(_)) => ZoneName::Remembered,
-            (Os::Windows, None) if untouched => ZoneName::Trusted,
-            _ => ZoneName::Ignored,
-        };
-        record_zone(&said, &zone, &marker, &windows_zone_file(), name);
+    let (Some(mut stdin), Some(mut stdout)) = (child.stdin.take(), child.stdout.take()) else {
+        return (false, None);
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        // A byte at a time, and no more than its short replies need: a guest that never ends its
+        // line must not fill our memory.
+        let (mut line, mut byte) = (vec![], [0]);
+        while line.len() < 4096 && stdout.read(&mut byte).is_ok_and(|n| n == 1) {
+            if byte[0] == b'\n' {
+                let _ = tx.send(line);
+                line = vec![];
+            } else {
+                line.push(byte[0]);
+            }
+        }
+        // Dropping both ends the wait below.
+    });
+    let end = |mut child: std::process::Child| {
+        let _ = child.kill();
+        let _ = child.wait();
+    };
+    let deadline = Instant::now() + limit;
+    loop {
+        match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(line) if String::from_utf8_lossy(&line).trim() == TIME_WANTED => break,
+            // Something the login printed.
+            Ok(_) if Instant::now() < deadline => {}
+            _ => {
+                end(child);
+                return (false, None);
+            }
+        }
     }
-    if !failed.is_empty() {
-        return Err(format!("setting {} failed: {why}", failed.join(" and ")));
+    let _ = stdin.write_all(answer().as_bytes());
+    drop(stdin);
+    let deadline = Instant::now() + more;
+    let mut said = vec![];
+    loop {
+        match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(line) if said.len() < 1 << 16 => said.extend(line.into_iter().chain(*b"\n")),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            _ => {
+                end(child);
+                return (true, None);
+            }
+        }
     }
-    Ok(())
+    let left = deadline.saturating_duration_since(Instant::now());
+    let mut out = wait_within(child, left);
+    if let Some(out) = &mut out {
+        out.stdout = said;
+    }
+    (true, out)
 }
 
 /// The command that moves a guest's clock on by `by`, for one whose clock stands still while the
@@ -2430,19 +2832,47 @@ fn vm_state(i: &Instance, running: bool) -> String {
     qemu::status(i).map_or_else(|| "running".to_string(), |s| s.as_str().to_string())
 }
 
-/// `f` for every VM, in order, on a thread each: a check may wait on a `ps` or QEMU's monitor,
-/// a stop on the guest. At most 16 at once, since each takes a few open files, of which a Mac program
+/// `op` on every item, at most `at_once` at a time; `done` gets the results in the items' order,
+/// each as soon as it and those before it are there.
+pub fn side_by_side<T: Sync, R: Send>(
+    items: &[T],
+    at_once: usize,
+    op: impl Fn(&T) -> R + Sync,
+    mut done: impl FnMut(R),
+) {
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::scope(|s| {
+        for _ in 0..at_once.min(items.len()) {
+            let (tx, next, op) = (tx.clone(), &next, &op);
+            s.spawn(move || {
+                loop {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(item) = items.get(i) else { break };
+                    let _ = tx.send((i, op(item)));
+                }
+            });
+        }
+        drop(tx);
+        let mut early = std::collections::BTreeMap::new();
+        let mut told = 0;
+        for (i, r) in rx {
+            early.insert(i, r);
+            while let Some(r) = early.remove(&told) {
+                done(r);
+                told += 1;
+            }
+        }
+    });
+}
+
+/// `f` for every VM, in order and side by side: a check may wait on a `ps` or QEMU's monitor, a
+/// stop on the guest. At most 16 at once, since each takes a few open files, of which a Mac program
 /// gets 256 by default, and a `ps` that can't start makes a VM's live owner look gone.
 fn for_each_vm<V: Sync, T: Send>(vms: &[V], f: impl Fn(&V) -> T + Sync) -> Vec<T> {
-    let some = |vms: &[V]| -> Vec<T> {
-        std::thread::scope(|s| {
-            let all: Vec<_> = vms.iter().map(|i| s.spawn(|| f(i))).collect();
-            all.into_iter()
-                .map(|t| t.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
-                .collect()
-        })
-    };
-    vms.chunks(16).flat_map(some).collect()
+    let mut all = Vec::with_capacity(vms.len());
+    side_by_side(vms, 16, f, |r| all.push(r));
+    all
 }
 
 /// VMs and images as JSON: `agentpc list --json` and the MCP `list_vms` tool.
@@ -2878,6 +3308,132 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// tar fills up what a file that shrinks lacks, with zeros: no copy of it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_file_that_shrinks_while_it_is_copied_is_an_error() {
+        let dir = std::env::temp_dir().join(format!("agentpc-shrink-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("d")).unwrap();
+        let log = dir.join("d/log");
+        // Once tar has begun with the file, and waits for its reader.
+        let shrink = format!("head -c 20000; truncate -s 1000 '{}'; cat", log.display());
+        let reader = || {
+            let mut c = Command::new("sh");
+            c.args(["-c", &shrink]);
+            c
+        };
+        let mut send = Command::new("bash");
+        send.args(["-c", &crate::guest::send(&dir.join("d").to_string_lossy())]);
+        for from in [send, pack_followed(&dir.join("d"))] {
+            std::fs::write(&log, vec![b'x'; 5_000_000]).unwrap();
+            let e = pipe(from, reader()).unwrap_err().to_string();
+            assert!(e.contains("shrank"), "{e}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_snapshot_that_failed_is_left_alone_for_hours() {
+        let note = std::env::temp_dir().join(format!("agentpc-note-{}", std::process::id()));
+        let _ = std::fs::remove_file(&note);
+        assert!(!failed_lately(&note));
+        std::fs::write(&note, env!("CARGO_PKG_VERSION")).unwrap();
+        assert!(failed_lately(&note));
+        let old = std::time::SystemTime::now() - Duration::from_secs(7 * 3600);
+        let file = std::fs::File::options().write(true).open(&note).unwrap();
+        file.set_modified(old).unwrap();
+        assert!(!failed_lately(&note));
+        // Another version may manage.
+        std::fs::write(&note, "0.0.1").unwrap();
+        assert!(!failed_lately(&note));
+        std::fs::remove_file(note).unwrap();
+    }
+
+    /// `guest::send`, run by a local bash in place of the VM's.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_copy_from_a_linux_vm_is_what_scp_makes_of_it() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = std::env::temp_dir().join(format!("agentpc-receive-{}", std::process::id()));
+        let (vm, here) = (dir.join("vm"), dir.join("here"));
+        std::fs::create_dir_all(vm.join("d/deep/empty")).unwrap();
+        std::fs::create_dir_all(&here).unwrap();
+        let long = "n".repeat(200);
+        let big: Vec<u8> = (0..700_000u32).map(|i| i as u8).collect();
+        std::fs::write(vm.join("d/deep").join(&long), &big).unwrap();
+        std::fs::write(vm.join("d/run me"), "#!").unwrap();
+        std::fs::write(vm.join("d/fixed"), "f").unwrap();
+        for (f, mode) in [("d/run me", 0o755), ("d/fixed", 0o444)] {
+            let mode = std::fs::Permissions::from_mode(mode);
+            std::fs::set_permissions(vm.join(f), mode).unwrap();
+        }
+        symlink("../d/fixed", vm.join("d/link")).unwrap();
+        let get = |what: &str, to: &Path| {
+            let mut c = Command::new("bash");
+            c.args(["-c", &crate::guest::send(what)]).current_dir(&vm);
+            c.env("HOME", &vm);
+            receive_from(c, last_component(what), to)
+        };
+        // Into a folder that is there, over that copy, and under a new name.
+        for (what, to, made) in [
+            ("d", here.clone(), "d"),
+            ("~/d/", here.clone(), "d"),
+            ("~/d", here.join("new"), "new"),
+        ] {
+            assert!(get(what, &to).unwrap(), "{what}");
+            let made = here.join(made);
+            assert!(std::fs::read(made.join("deep").join(&long)).unwrap() == big);
+            assert!(made.join("deep/empty").is_dir());
+            assert!(!made.join("link").is_symlink());
+            assert_eq!(std::fs::read_to_string(made.join("link")).unwrap(), "f");
+            let mode = |f| made.join(f).metadata().unwrap().permissions().mode();
+            assert_eq!(
+                (mode("run me") & 0o700, mode("fixed") & 0o700),
+                (0o700, 0o600)
+            );
+        }
+        // One file, into the folder and over another file.
+        for to in [here.clone(), here.join("run me")] {
+            assert!(get("d/run me", &to).unwrap());
+            let mode = here.join("run me").metadata().unwrap().permissions().mode();
+            assert_eq!(mode & 0o700, 0o700);
+        }
+        assert!(get(&format!("d/deep/{long}"), &here.join("run me")).unwrap());
+        assert!(std::fs::read(here.join("run me")).unwrap() == big);
+        // A shorter one leaves nothing of the longer.
+        assert!(get("d/fixed", &here.join("run me")).unwrap());
+        assert_eq!(std::fs::read(here.join("run me")).unwrap(), b"f");
+        std::fs::write(here.join("d/fixed"), "longer").unwrap();
+        assert!(get("d", &here).unwrap());
+        assert_eq!(std::fs::read(here.join("d/fixed")).unwrap(), b"f");
+        // What only scp can explain, or find.
+        for what in ["nothing", "d/*", "/dev/null"] {
+            assert!(!get(what, &here).unwrap(), "{what}");
+        }
+        // Nor a folder that following its links never gets out of.
+        std::fs::create_dir_all(vm.join("loop/a")).unwrap();
+        symlink("..", vm.join("loop/a/up")).unwrap();
+        assert!(!get("loop", &here).unwrap());
+        // A device or a pipe is left out, and the rest copied.
+        std::fs::create_dir(vm.join("units")).unwrap();
+        symlink("/dev/null", vm.join("units/masked.service")).unwrap();
+        let fifo = Command::new("mkfifo").arg(vm.join("units/a")).status();
+        assert!(fifo.unwrap().success());
+        std::fs::write(vm.join("units/real"), "unit").unwrap();
+        assert!(get("units", &here).unwrap());
+        assert_eq!(std::fs::read(here.join("units/real")).unwrap(), b"unit");
+        assert_eq!(std::fs::read_dir(here.join("units")).unwrap().count(), 1);
+        // A link that leads nowhere is an error, and no folder to copy to another.
+        symlink("nowhere", vm.join("d/dangling")).unwrap();
+        let e = get("d", &here).unwrap_err().to_string();
+        assert!(e.contains("dangling"), "{e}");
+        let e = get("d/fixed", &here.join("no/such"))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("no/such"), "{e}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn a_failed_copy_says_why_and_never_hangs() {
         let sh = |s: &str| {
@@ -3038,6 +3594,29 @@ mod tests {
     }
 
     #[test]
+    fn several_vms_are_worked_on_at_once_and_told_in_order() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        let (now, most) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let items: Vec<u64> = (0..9).collect();
+        let mut got = vec![];
+        super::side_by_side(
+            &items,
+            3,
+            |i| {
+                most.fetch_max(now.fetch_add(1, SeqCst) + 1, SeqCst);
+                // The first of each three takes longest.
+                std::thread::sleep(std::time::Duration::from_millis(60 - 20 * (i % 3)));
+                now.fetch_sub(1, SeqCst);
+                *i
+            },
+            |r| got.push(r),
+        );
+        assert_eq!(got, items);
+        assert_eq!(most.load(SeqCst), 3);
+        super::side_by_side(&[] as &[u8], 3, |_| (), |()| panic!("nothing to do"));
+    }
+
+    #[test]
     fn vms_are_checked_side_by_side_in_order_and_never_too_many_at_once() {
         use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
         let (now, most) = (AtomicUsize::new(0), AtomicUsize::new(0));
@@ -3104,6 +3683,12 @@ mod tests {
     }
 
     #[test]
+    fn a_login_gets_longer_on_a_computer_that_is_slow_to_make_one() {
+        let limit = |s| login_limit(Duration::from_secs(s)).as_secs();
+        assert_eq!([0, 20, 60, 100, 170].map(limit), [20, 20, 30, 50, 60]);
+    }
+
+    #[test]
     fn waiting_for_a_guest_ends_with_its_qemu_its_timeout_or_its_error() {
         let long = Duration::from_secs(20);
         let exited = poll_ready(long, false, |_| false, || Ok(true), || false);
@@ -3161,6 +3746,70 @@ mod tests {
         assert_eq!(limit(120), Duration::from_secs(connect.parse().unwrap()));
         // Well within the shortest boot timeout.
         assert_eq!(limit(Os::Ubuntu.boot_timeout() / 3), limit(120));
+    }
+
+    /// `answer_within`, with bash as the guest.
+    fn asked(script: &str, limit: u64, more: u64) -> (bool, Option<String>, Duration) {
+        let start = std::time::Instant::now();
+        let mut bash = std::process::Command::new("bash");
+        bash.args(["-c", script])
+            .stderr(std::process::Stdio::piped());
+        let ms = Duration::from_millis;
+        let (up, out) = super::answer_within(&mut bash, ms(limit), ms(more), || "now\n".into());
+        let said = out.map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
+        (up, said, start.elapsed())
+    }
+
+    #[test]
+    fn a_ready_guest_gets_the_time_when_it_asks_and_no_earlier() {
+        let script = |ready: &str| {
+            crate::guest::linux_settle(ready, None, None)
+                .replace("sudo date -s", "echo date")
+                .replace(">/dev/null", "")
+        };
+        // What the login prints first is not the question.
+        let (up, said, _) = asked(&format!("echo hello; {}", script("true")), 9_000, 9_000);
+        assert_eq!((up, said.as_deref()), (true, Some("date @now\n")));
+        let (up, said, _) = asked(&script("false"), 9_000, 9_000);
+        assert_eq!((up, said), (false, None));
+        // No answer: the login ended, or hangs.
+        assert!(!asked("exit 255", 9_000, 9_000).0);
+        let (up, _, took) = asked("sleep 30", 200, 9_000);
+        assert!(!up && took < Duration::from_secs(8), "{took:?}");
+        // Asked, then hung, or never stopped talking.
+        for then in ["exec sleep 30", "while :; do echo x; done", "exec yes >&2"] {
+            let script = format!("echo '{}'; {then}", crate::guest::TIME_WANTED);
+            let (up, said, took) = asked(&script, 9_000, 400);
+            assert_eq!((up, said), (true, None), "{then}");
+            assert!(took < Duration::from_secs(8), "{then}: {took:?}");
+        }
+        // One endless line.
+        let (up, ..) = asked("exec tr '\\0' x </dev/zero", 9_000, 9_000);
+        assert!(!up);
+    }
+
+    #[test]
+    fn a_guest_lost_while_it_is_settled_is_asked_once_more() {
+        let lost = || Some(Err("lost".to_string()));
+        for (answers, asked, end) in [
+            (vec![Some(Ok(()))], 1, Some(Ok(()))),
+            (vec![None], 1, None),
+            (vec![lost(), Some(Ok(()))], 2, Some(Ok(()))),
+            (
+                vec![lost(), Some(Err("again".into()))],
+                2,
+                Some(Err("again".into())),
+            ),
+            // Not ready any more: it was, so the wait is over.
+            (vec![lost(), None], 2, lost()),
+        ] {
+            let (mut n, mut answers) = (0, answers.into_iter());
+            let got = super::once_more(|| {
+                n += 1;
+                answers.next().unwrap()
+            });
+            assert_eq!((got, n), (end, asked));
+        }
     }
 
     #[test]
@@ -3767,7 +4416,7 @@ mod tests {
         // Left by nothing in practice; a cold boot must not find them.
         std::fs::write(new.resume_marker(), "").unwrap();
         std::fs::write(new.dir.join("tz"), "Europe/Berlin").unwrap();
-        clone_checkpoint_files(&cp, &new).unwrap();
+        clone_checkpoint_files(&cp, &new, false).unwrap();
         assert_eq!(
             std::fs::read(new.disk()).unwrap(),
             std::fs::read(cp.join("disk.qcow2")).unwrap()
@@ -3791,11 +4440,42 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    /// Cut off at any moment, there is a whole checkpoint of that name.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_checkpoint_is_replaced_in_one_step() {
+        let dir = std::env::temp_dir().join(format!("agentpc-swap-{}", std::process::id()));
+        let [at, new, old] = ["a", ".partial-a", ".partial-.a"].map(|n| dir.join(n));
+        std::fs::create_dir_all(&at).unwrap();
+        std::thread::scope(|s| {
+            let replacing = s.spawn(|| {
+                for i in 0..2000 {
+                    std::fs::create_dir(&new).unwrap();
+                    std::fs::write(new.join("n"), i.to_string()).unwrap();
+                    replace_dir(&at, &new, &old).unwrap();
+                    let now = std::fs::read_to_string(at.join("n")).unwrap();
+                    assert_eq!(now, i.to_string());
+                    let _ = std::fs::remove_dir_all(&new);
+                    let _ = std::fs::remove_dir_all(&old);
+                }
+            });
+            while !replacing.is_finished() {
+                assert!(at.exists());
+            }
+        });
+        // The first of its name.
+        std::fs::remove_dir_all(&at).unwrap();
+        std::fs::create_dir(&new).unwrap();
+        replace_dir(&at, &new, &old).unwrap();
+        assert!(at.is_dir() && !new.exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn a_vanished_checkpoint_leaves_no_half_made_instance() {
         let (root, _source, new, cp) = checkpoint_fixture();
         std::fs::remove_dir_all(&cp).unwrap();
-        let e = fill_or_discard(&new, || clone_checkpoint_files(&cp, &new)).unwrap_err();
+        let e = fill_or_discard(&new, || clone_checkpoint_files(&cp, &new, false)).unwrap_err();
         assert!(format!("{e:#}").starts_with("no_such_checkpoint"), "{e:#}");
         assert!(!new.dir.exists(), "the new instance directory is removed");
         std::fs::remove_dir_all(root).unwrap();

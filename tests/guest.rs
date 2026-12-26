@@ -8,7 +8,7 @@
 mod guest;
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 
 use guest::*;
 
@@ -188,29 +188,100 @@ fn folders_go_to_and_from_macos_with_their_links() {
     }
 }
 
+/// What `scp -r` leaves of a folder copied over another, `merge_folder` must too.
+#[cfg(target_os = "linux")]
 #[test]
-fn a_folder_is_only_unpacked_as_a_new_one() {
+fn a_folder_is_merged_as_scp_would() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
     let home = tempdir();
     let home = &home.0;
     std::fs::create_dir_all(home.join("from/sub")).unwrap();
-    std::fs::write(home.join("from/sub/f"), "text").unwrap();
-    std::fs::create_dir(home.join("there")).unwrap();
-    std::os::unix::fs::symlink("nowhere", home.join("link")).unwrap();
+    for (f, text, mode) in [
+        ("sub/f", "new", 0o755),
+        ("run", "#!", 0o755),
+        ("link", "through", 0o644),
+        ("fixed", "text", 0o444),
+    ] {
+        std::fs::write(home.join("from").join(f), text).unwrap();
+        let mode = std::fs::Permissions::from_mode(mode);
+        std::fs::set_permissions(home.join("from").join(f), mode).unwrap();
+    }
     let copy = |to: &str| {
-        let unpack = unpack_new_folder(to, "it's");
+        let unpack = merge_folder(to, "it's");
         let script = format!("cd \"$HOME\"; ( {} ) | ( {unpack} )", pack_folder("from"));
         let out = bash(home, &script);
-        let said = String::from_utf8_lossy(&out.stderr).contains(FOLDER_EXISTS);
+        let said = String::from_utf8_lossy(&out.stderr).contains(FOR_SCP);
         (out.status.success(), said)
     };
+    let read = |p: &str| std::fs::read_to_string(home.join(p)).unwrap();
+    let mode = |p: &str| home.join(p).metadata().unwrap().permissions().mode() & 0o777;
+    // As a new folder, and as one in a folder that is there.
+    std::fs::create_dir(home.join("there")).unwrap();
     for (to, made) in [("new", "new"), ("~/there", "there/it's")] {
         assert_eq!(copy(to), (true, false), "{to}");
-        let text = std::fs::read_to_string(home.join(made).join("sub/f"));
-        assert_eq!(text.unwrap(), "text", "{to}");
+        assert_eq!(read(&format!("{made}/sub/f")), "new", "{to}");
+        assert_eq!(mode(&format!("{made}/sub/f")) & 0o700, 0o700, "{to}");
     }
-    // Under that name in it by now; a link, even one that leads nowhere; and a missing parent.
+    // Over what is there: written in place, through links, and nothing else touched.
+    let old = home.join("there/it's");
+    std::fs::write(old.join("sub/f"), "a longer old text").unwrap();
+    std::fs::set_permissions(old.join("sub/f"), std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::fs::write(old.join("mine"), "kept").unwrap();
+    std::fs::write(home.join("target"), "old").unwrap();
+    std::fs::remove_file(old.join("link")).unwrap();
+    symlink("../../target", old.join("link")).unwrap();
+    std::fs::set_permissions(old.join("fixed"), std::fs::Permissions::from_mode(0o644)).unwrap();
+    let inode = old.join("sub/f").metadata().unwrap().ino();
+    assert_eq!(copy("there"), (true, false));
+    assert_eq!(read("there/it's/sub/f"), "new");
+    assert_eq!(old.join("sub/f").metadata().unwrap().ino(), inode);
+    assert_eq!(mode("there/it's/sub/f"), 0o600);
+    assert_eq!(read("there/it's/mine"), "kept");
+    assert_eq!(read("target"), "through");
+    // The same without the guest's perl.
+    std::fs::write(old.join("sub/f"), "a longer old text").unwrap();
+    let unpack = merge_folder("there", "it's");
+    let script = format!(
+        "command() {{ false; }}; cd \"$HOME\"; ( {} ) | ( {unpack} )",
+        pack_folder("from")
+    );
+    assert!(bash(home, &script).status.success());
+    assert_eq!(read("there/it's/sub/f"), "new");
+    assert_eq!(mode("there/it's/sub/f"), 0o600);
+    // One that can't be written, a program that runs, keeps none of the others back.
+    std::fs::copy("/bin/sleep", old.join("run")).unwrap();
+    std::fs::write(old.join("sub/f"), "old").unwrap();
+    // Enough of them that some come after it.
+    for i in 0..20 {
+        std::fs::write(home.join(format!("from/{i}")), "new").unwrap();
+        std::fs::write(old.join(i.to_string()), "old").unwrap();
+    }
+    let mut program = std::process::Command::new(old.join("run"))
+        .arg("60")
+        .spawn()
+        .unwrap();
+    assert_eq!(copy("there"), (false, false));
+    program.kill().unwrap();
+    program.wait().unwrap();
+    assert_eq!(read("there/it's/sub/f"), "new");
+    for i in 0..20 {
+        assert_eq!(read(&format!("there/it's/{i}")), "new");
+    }
+    assert_ne!(old.join("run").metadata().unwrap().len(), 2);
+    // Left to scp: a link to a folder in a folder's place, a link that leads nowhere, a file.
+    std::fs::create_dir(home.join("elsewhere")).unwrap();
+    std::fs::remove_dir_all(old.join("sub")).unwrap();
+    symlink("../../elsewhere", old.join("sub")).unwrap();
+    std::fs::remove_file(old.join("fixed")).unwrap();
+    std::fs::write(old.join("run"), "old").unwrap();
     assert_eq!(copy("there"), (false, true));
-    assert_eq!(copy("link"), (false, true));
+    // With nothing written yet: scp couldn't open a read-only file made here again.
+    assert!(!old.join("fixed").exists());
+    assert_eq!(read("there/it's/run"), "old");
+    symlink("nowhere", home.join("dangling")).unwrap();
+    assert_eq!(copy("dangling"), (false, true));
+    assert_eq!(copy("target"), (false, true));
+    // A missing parent is an error for scp too.
     assert_eq!(copy("no/such/place"), (false, false));
 }
 
@@ -451,13 +522,19 @@ fn run_linux_settle(script: &str, fail: &str) -> (String, String) {
                 case \" $FAIL \" in *\" $1 \"*) return 1;; esac; }";
     // An empty PATH besides: the script must never reach a real sudo, which would set this
     // machine's clock.
-    let out = Command::new("/bin/sh")
+    let mut out = Command::new("/bin/sh")
         .args(["-c", &format!("{sudo}\n{script}")])
         .env("PATH", &dir.0)
         .env("CALLS", dir.0.join("calls"))
         .env("FAIL", fail)
-        .output()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .unwrap();
+    // A script that asks nothing may have ended.
+    let _ = std::io::Write::write_all(&mut out.stdin.take().unwrap(), b"1700000000.042\n");
+    let out = out.wait_with_output().unwrap();
     let calls = std::fs::read_to_string(dir.0.join("calls")).unwrap();
     assert!(out.status.success(), "{out:?}");
     (String::from_utf8(out.stdout).unwrap(), calls)
@@ -465,7 +542,7 @@ fn run_linux_settle(script: &str, fail: &str) -> (String, String) {
 
 #[test]
 fn a_linux_guest_is_settled_in_one_script_and_each_step_reports_its_own_failure() {
-    let script = linux_settle(1_700_000_000_042, Some("Asia/Kathmandu"), Some("hardware"));
+    let script = linux_settle("true", Some("Asia/Kathmandu"), Some("hardware"));
     let calls = "date -s @1700000000.042\n\
                  /usr/local/sbin/agentpc-fex-tso hardware\n\
                  timedatectl set-timezone Asia/Kathmandu\n";
@@ -484,8 +561,10 @@ fn a_linux_guest_is_settled_in_one_script_and_each_step_reports_its_own_failure(
     let (said, _) = run_linux_settle(&script, "/usr/local/sbin/agentpc-fex-tso");
     assert_eq!(failures(&said), [FEX_FAILED]);
     // Zone already applied, not an x86apps guest: only the clock.
-    let (_, did) = run_linux_settle(&linux_settle(5, None, None), "");
-    assert_eq!(did, "date -s @0.005\n");
+    let (_, did) = run_linux_settle(&linux_settle("true", None, None), "");
+    assert_eq!(did, "date -s @1700000000.042\n");
+    // The time only once the guest is ready, after what a login may print.
+    assert_eq!(said_lines(&said).next(), Some(TIME_WANTED));
 }
 
 #[test]
