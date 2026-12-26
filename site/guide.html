@@ -107,8 +107,8 @@
                 <tr><td>Hardware</td><td>Apple Silicon Mac, M1 or later (tested on M4), or an x86_64 or ARM64 Linux computer with KVM (tested on x86_64).</td></tr>
                 <tr><td>macOS version</td><td>On a Mac: a version QEMU supports: the current one and, for up to two years, the previous one (tested on macOS 15).</td></tr>
                 <tr><td>Runtime</td><td>QEMU, from Homebrew on a Mac (the installer adds Homebrew too if needed) or the distribution's packages on Linux (8.2 or newer). The installer handles it.</td></tr>
-                <tr><td>Memory</td><td>4 GB per running Ubuntu or Arch VM, 8 GB per running Windows, macOS or t3os VM.</td></tr>
-                <tr><td>Disk</td><td>Up to ~10 GB per Ubuntu or Arch image, ~30 GB per Windows image, each including its snapshot. A t3os build needs ~40 GB free. A macOS build needs ~70 GB free, ~18 GB of it for the download, which stays in the cache, on an APFS volume.</td></tr>
+                <tr><td>Memory</td><td>4 GB per running Ubuntu or Arch VM, 8 GB per running Windows or macOS VM.</td></tr>
+                <tr><td>Disk</td><td>Up to ~10 GB per Ubuntu or Arch image, ~30 GB per Windows image, each including its snapshot. A macOS build needs ~70 GB free, ~18 GB of it for the download, which stays in the cache, on an APFS volume.</td></tr>
               </tbody>
             </table>
           </section>
@@ -165,10 +165,6 @@
                 <tr>
                   <td><code translate="no">ubuntu-x86apps</code> = <code translate="no">ubuntu-24.04-x86apps</code></td>
                   <td>Ubuntu 24.04 that also runs x86_64 and i386 Linux programs, through FEX translation. <code translate="no">image pull</code> (automatic on first <code translate="no">create</code>; built locally, ~8 min, only if the download fails) or <code translate="no">image build ubuntu-x86apps</code>. Also 22.04: <code translate="no">ubuntu-22.04-x86apps</code> (x86apps is built for 22.04 and 24.04 only).</td>
-                </tr>
-                <tr>
-                  <td><code translate="no">t3os</code> = <code translate="no">ubuntu-26.04-t3os</code></td>
-                  <td>Ubuntu 26.04 with <a href="https://github.com/pingdotgg/t3os">t3os</a>: T3 Code, Claude Code, Codex and a screen per agent. <code translate="no">image pull</code> if published (tried on first <code translate="no">create</code>; built locally, ~10 min, if not) or <code translate="no">image build t3os</code>.</td>
                 </tr>
                 <tr>
                   <td><code translate="no">arch</code> = <code translate="no">arch-rolling</code></td>
