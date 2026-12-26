@@ -128,6 +128,16 @@ EOF
         exit 1
     fi
 
+    # The swap of t3os's disk layout, which this disk doesn't have, at the size it takes there: an
+    # eighth of a small disk.
+    if ! grep -q ' swap ' /etc/fstab; then
+        fallocate -l 8G /swapfile
+        chmod 600 /swapfile
+        mkswap -L swap /swapfile >/dev/null
+        echo '/swapfile none swap sw 0 0' >> /etc/fstab
+        swapon /swapfile
+    fi
+
     # A VM makes these for itself when it first starts T3 Code or Tailscale.
     as_agent systemctl --user disable -q --now t3code.service
     find /home/agent/.t3/userdata -mindepth 1 -maxdepth 1 ! -name settings.json -exec rm -rf {} +
@@ -146,8 +156,8 @@ EOF
     echo "$want" > "$stamp"
 fi
 
-# A downloaded image comes without Claude Code, which may not be shared (`agentpc image push` leaves
-# it out). This is how t3os installs it.
+# A downloaded image comes without Claude Code and Chrome, which may not be shared (`agentpc image
+# push` leaves them out). prepare.sh installs Chrome; this is how t3os installs Claude Code.
 if [ ! -x /home/agent/.local/bin/claude ]; then
     log=$(mktemp)
     if ! runuser -l agent -c 'set -o pipefail

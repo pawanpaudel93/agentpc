@@ -450,8 +450,8 @@ that act, it is marked destructive, and driver updates inside a VM stay blocked.
   boot and `desktop.sh`, with stand-ins for the USB stick, so a new t3os needs only a new image
   build. Don't add edits that depend on the text of its files. Nothing that identifies one machine
   may stay in the image (T3 Code's `~/.t3/userdata`, Tailscale's state): all VMs would share it.
-  Claude Code's license doesn't allow sharing copies, so `image push` takes it out of the published
-  copy, and `t3os.sh` installs it again when a pull sets the image up.
+  Claude Code and Chrome may not be shared, and t3os has each PC get them from their makers, so `image
+  push` takes them out of the published copy, and the guest setup installs them again after a pull.
   Shell helpers the Linux guest scripts install (the FEX systemd generator, FEXBash's `sudo`,
   `fex-unit`, the dpkg maintainer-script wrappers, the `.deb` opener) are files in
   `guests/helpers/`, uploaded to `/tmp/agentpc-helpers` before the scripts run and tested

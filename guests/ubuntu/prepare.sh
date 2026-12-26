@@ -12,7 +12,8 @@ systemctl disable --now unattended-upgrades.service apt-daily.timer apt-daily-up
 # cua-driver's browser tools drive Chromium-family browsers only, and Ubuntu's Chromium
 # and Firefox packages are snaps. Google publishes arm64 packages in its apt repository,
 # signed by its Linux package signing key, pinned here by fingerprint.
-if ! command -v google-chrome >/dev/null 2>&1; then
+# (t3os has a /usr/local/bin/google-chrome of its own, so look for Chrome's own name.)
+if ! command -v google-chrome-stable >/dev/null 2>&1; then
     google_key=EB4C1BFD4F042F6DDDCCEC917721F63BD38B4796
     keyring=/usr/share/keyrings/google-chrome.gpg
     list=/etc/apt/sources.list.d/google-chrome.list

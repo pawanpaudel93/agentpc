@@ -474,18 +474,20 @@ fn scratch_clone(image: &Image) -> Result<BuildGuard> {
     Ok(guard)
 }
 
-/// Write a t3os image's disk, compressed, to `to` without Claude Code, whose license doesn't
-/// allow sharing copies. `t3os.sh` installs it again where the image is pulled.
+/// Write a t3os image's disk, compressed, to `to` without Claude Code and Chrome, whose licenses
+/// don't allow sharing copies: like t3os, each computer gets them from their makers. The guest
+/// setup installs them again where the image is pulled.
 pub(crate) fn write_t3os_for_push(image: &Image, to: &Path) -> Result<()> {
     let guard = scratch_clone(image)?;
     let inst = &guard.inst;
-    log!("booting {image} to take Claude Code out of the published copy");
+    log!("booting {image} to take Claude Code and Chrome out of the published copy");
     qemu::start(inst, &[])?;
     wait_ready(inst, Duration::from_secs(image.os.boot_timeout()))?;
     // A deleted file's data stays on the disk until fstrim drops it.
     run_guest_script(
         inst,
         "set -eu\ncd /home/agent\n\
+         apt-get -o DPkg::Lock::Timeout=300 remove -y -q --allow-change-held-packages google-chrome-stable >/dev/null\n\
          rm -rf .local/bin/claude .local/share/claude .local/state/claude .cache/claude\n\
          sync\nfstrim /\n",
         "push",
