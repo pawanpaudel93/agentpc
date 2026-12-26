@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 
-use crate::host::Arch;
+use crate::host::{Arch, copy_file};
 use crate::instance::{Image, Instance, Os, pid_alive, ssh_key};
 use crate::{log, qemu, viewer};
 
@@ -56,6 +56,19 @@ pub const SSH_OPTS: [&str; 26] = [
     "KexAlgorithms=^curve25519-sha256",
 ];
 
+/// `SSH_OPTS`, plus AES-GCM ahead of ssh's default ChaCha20 where this computer's processor and
+/// ssh make it the faster one, for copies and tunnels above all (see `host::fast_aes_gcm`), and
+/// on Linux a quicker way to connect (see `dial`).
+pub fn ssh_opts() -> Vec<&'static str> {
+    let mut opts = SSH_OPTS.to_vec();
+    if crate::host::fast_aes_gcm() {
+        opts.extend(["-o", "Ciphers=^aes128-gcm@openssh.com"]);
+    }
+    #[cfg(target_os = "linux")]
+    opts.extend(crate::dial::ssh_opts().into_iter().flatten());
+    opts
+}
+
 /// `ssh` argv (without the program) that runs `remote` in the instance.
 pub fn ssh_args(inst: &Instance, remote: &str) -> Vec<String> {
     let mut a = vec![
@@ -64,7 +77,7 @@ pub fn ssh_args(inst: &Instance, remote: &str) -> Vec<String> {
         "-p".into(),
         inst.ssh_port().to_string(),
     ];
-    a.extend(SSH_OPTS.iter().map(|s| s.to_string()));
+    a.extend(ssh_opts().iter().map(|s| s.to_string()));
     a.push("agent@127.0.0.1".into());
     a.push(remote.into());
     a
@@ -81,7 +94,7 @@ pub fn upload(inst: &Instance, host: &Path, guest: &str) -> Result<String> {
         let name = last_component(&host.to_string_lossy()).to_string();
         let unpack = guest_command(inst, &crate::guest::unpack_folder(guest, &name));
         pipe(pack, unpack)?;
-    } else {
+    } else if !upload_new_folder(inst, host, guest)? {
         scp(
             inst,
             &host.to_string_lossy(),
@@ -93,6 +106,62 @@ pub fn upload(inst: &Instance, host: &Path, guest: &str) -> Result<String> {
         host.display(),
         inst.name
     ))
+}
+
+/// Upload a folder to a Linux guest as one stream, where `scp -r` waits for the guest several
+/// times per file. Only as a new folder: scp has its own ways with what is there already. Like
+/// scp, it copies what links lead to. False if this copy is one for scp.
+fn upload_new_folder(inst: &Instance, host: &Path, guest: &str) -> Result<bool> {
+    // `~name`, another user's home folder, is scp's to find.
+    let other_home = guest.starts_with('~') && guest != "~" && !guest.starts_with("~/");
+    if inst.os == Os::Windows
+        || other_home
+        || !host.is_dir()
+        || !Path::new("/usr/bin/tar").exists()
+        || links_loop(host, &[])
+    {
+        return Ok(false);
+    }
+    let name = last_component(&host.to_string_lossy()).to_string();
+    let unpack = guest_command(inst, &crate::guest::unpack_new_folder(guest, &name));
+    match pipe(pack_followed(host), unpack) {
+        Err(e) if e.to_string().contains(crate::guest::FOLDER_EXISTS) => Ok(false),
+        copied => copied.map(|()| true),
+    }
+}
+
+/// Whether following the links in `dir` leads back into a folder being read (packages that link to
+/// each other, say). scp gives up on those 64 folders deep; GNU tar goes on until it crashes.
+fn links_loop(dir: &Path, above: &[(u64, u64)]) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(id) = dir.metadata().map(|m| (m.dev(), m.ino())) else {
+        return false;
+    };
+    let within = [above, &[id]].concat();
+    let mut entries = std::fs::read_dir(dir).into_iter().flatten().flatten();
+    above.contains(&id)
+        || entries.any(|e| {
+            let path = e.path();
+            path.is_dir() && links_loop(&path, &within)
+        })
+}
+
+/// A tar of what is in the folder `host`, with what its links lead to in their place.
+fn pack_followed(host: &Path) -> Command {
+    let mut c = if crate::host::MACOS {
+        local_tar()
+    } else {
+        // GNU tar's exit code 1 is for a file that changed while it was read, which scp doesn't
+        // mind, but also for one it left out: a link that leads nowhere.
+        const PACK: &str = r#"exec 3>&1; said=$(LC_ALL=C /usr/bin/tar "$@" 2>&1 >&3); c=$?
+            printf '%s\n' "$said" >&2; [ $c = 1 ] || exit $c
+            case $said in *"File removed before"*) exit 1 ;; esac"#;
+        let mut c = Command::new("sh");
+        c.args(["-c", PACK, "tar", "--hard-dereference"]);
+        c
+    };
+    c.arg("-chf").arg("-").arg("-C").arg(host).arg(".");
+    c
 }
 
 /// Copy a file or directory out of the VM.
@@ -361,7 +430,7 @@ fn scp(inst: &Instance, from: &str, to: &str) -> Result<()> {
     let port = inst.ssh_port().to_string();
     let out = Command::new("scp")
         .args(["-r", "-i", &key, "-P", &port])
-        .args(SSH_OPTS)
+        .args(ssh_opts())
         .args([from, to])
         .output()
         .context("run scp")?;
@@ -438,7 +507,7 @@ pub fn forward(
         "-p".into(),
         inst.ssh_port().to_string(),
     ])
-    .args(SSH_OPTS)
+    .args(ssh_opts())
     .args([
         "-N",
         "-o",
@@ -480,7 +549,7 @@ pub fn forward(
             crate::instance::kill(pid, 9);
             bail!("forwarding port {host_port}: the tunnel did not come up");
         }
-        std::thread::sleep(Duration::from_millis(100));
+        std::thread::sleep(Duration::from_millis(20));
     }
     std::fs::write(&pid_file, format!("{pid}\n{guest_port}\n"))?;
     // Reap it when the VM stops and the tunnel dies, so a long-lived MCP server keeps no zombie.
@@ -891,10 +960,10 @@ fn poll_ready(
     }
 }
 
-/// The pause between readiness checks: a tenth of the time waited so far, so a VM is noticed
+/// The pause between readiness checks: a fortieth of the time waited so far, so a VM is noticed
 /// soon after it's ready without a long image build being asked several times a second.
 fn ready_pause(waited: Duration) -> Duration {
-    (waited / 10).clamp(Duration::from_millis(200), Duration::from_secs(2))
+    (waited / 40).clamp(Duration::from_millis(100), Duration::from_secs(2))
 }
 
 /// How long to wait for the guest's SSH greeting. Short at first, since a connection made before
@@ -978,7 +1047,7 @@ pub fn clone_disk(inst: &Instance) -> Result<()> {
         )?;
     }
     let _ = std::fs::remove_file(inst.vars());
-    std::fs::copy(vars, inst.vars())?;
+    copy_file(&vars, &inst.vars())?;
     set_writable(&inst.vars())?; // image files are read-only
     std::fs::write(
         inst.dir.join("base"),
@@ -1594,8 +1663,26 @@ fn boot_from(inst: &Instance, state: Option<&Path>) -> Result<String> {
     if let Err(e) = viewer::ensure_running() {
         log!("{}: viewer unavailable ({e:#})", inst.name);
     }
-    let took = wait_usable(inst, Duration::from_secs(inst.os.boot_timeout()), warm)?;
-    settle_guest(inst, untouched);
+    let limit = Duration::from_secs(inst.os.boot_timeout());
+    let (took, settled) = if warm && !running {
+        // A resumed guest usually answers at once: ask both at the same time. One that took
+        // longer has a clock that is behind by as much, so it is set again.
+        std::thread::scope(|s| {
+            let settled = s.spawn(|| {
+                let start = Instant::now();
+                settle_guest(inst, untouched, Duration::from_secs(20)).is_ok()
+                    && start.elapsed() < Duration::from_secs(2)
+            });
+            let took = wait_usable(inst, limit, warm);
+            (took, settled.join().unwrap_or(false))
+        })
+    } else {
+        (wait_usable(inst, limit, warm), false)
+    };
+    let took = took?;
+    if !settled && let Err(e) = settle_guest(inst, untouched, SETTLE_LIMIT) {
+        log!("{}: {e}", inst.name);
+    }
     log!("{} ready in {:.1}s", inst.name, took.as_secs_f32());
     Ok(info(inst) + &note + &macos_notes(inst))
 }
@@ -1781,9 +1868,9 @@ fn clone_checkpoint_files(cp: &Path, inst: &Instance) -> Result<()> {
     }
     let _ = std::fs::remove_file(inst.resume_marker());
     let _ = std::fs::remove_file(inst.dir.join(ZONE_MARKER));
-    std::fs::copy(&disk, inst.disk()).context("copy the checkpoint's disk")?;
+    copy_file(&disk, &inst.disk()).context("copy the checkpoint's disk")?;
     set_writable(&inst.disk())?;
-    std::fs::copy(&vars, inst.vars()).context("copy the checkpoint's firmware vars")?;
+    copy_file(&vars, &inst.vars()).context("copy the checkpoint's firmware vars")?;
     set_writable(&inst.vars())?;
     if inst.os.in_vz() {
         copy_identity(&inst.image.identity(), inst)?;
@@ -1951,8 +2038,8 @@ pub fn checkpoint(inst: &Instance, label: &str) -> Result<String> {
         if inst.os.in_vz() && !inst.running() {
             crate::vz::wait_released(inst)?;
         }
-        std::fs::copy(inst.disk(), tmp.join(inst.os.disk_name()))?;
-        std::fs::copy(inst.vars(), tmp.join("vars.fd"))?;
+        copy_file(&inst.disk(), &tmp.join(inst.os.disk_name()))?;
+        copy_file(&inst.vars(), &tmp.join("vars.fd"))?;
         Ok(())
     };
     let saved = if inst.running() {
@@ -2025,8 +2112,8 @@ pub fn restore(inst: &Instance, label: &str) -> Result<String> {
     // interrupted restore can't leave a half-written disk. The VM runs on until the copies are
     // whole: one that fails must not cost the user what was running.
     let copied = (|| -> Result<()> {
-        std::fs::copy(dir.join(inst.os.disk_name()), &disk_tmp)?;
-        std::fs::copy(dir.join("vars.fd"), &vars_tmp)?;
+        copy_file(&dir.join(inst.os.disk_name()), &disk_tmp)?;
+        copy_file(&dir.join("vars.fd"), &vars_tmp)?;
         set_writable(&disk_tmp)?;
         set_writable(&vars_tmp)
     })();
@@ -2069,9 +2156,14 @@ const SETTLE_LIMIT: Duration = Duration::from_secs(60);
 ///   stops emulating x86 memory ordering only when that's safe. Every boot, since a snapshot
 ///   or checkpoint may come from a run in the other mode.
 ///
-/// Best-effort: a step that fails is logged (an unknown zone is ignored) and stops no other.
+/// Best-effort: a step that fails stops no other. The error says which did (an unknown zone is
+/// ignored), or that the guest didn't answer within `limit`; asking again is harmless.
 /// `untouched` (see `claim_first_boot`) says the guest's answers can be kept for other VMs.
-fn settle_guest(inst: &Instance, untouched: bool) {
+fn settle_guest(
+    inst: &Instance,
+    untouched: bool,
+    limit: Duration,
+) -> std::result::Result<(), String> {
     let marker = inst.dir.join(ZONE_MARKER);
     let zone = crate::instance::mac_timezone()
         .filter(|tz| plain_zone(tz))
@@ -2093,9 +2185,9 @@ fn settle_guest(inst: &Instance, untouched: bool) {
     };
     let mut ssh = Command::new("ssh");
     ssh.args(ssh_args(inst, &cmd)).stderr(Stdio::piped());
-    let reply = run_within(&mut ssh, SETTLE_LIMIT);
+    let reply = run_within(&mut ssh, limit);
     let why = reply.as_ref().map_or_else(
-        || format!("no answer (limit {} s)", SETTLE_LIMIT.as_secs()),
+        || format!("no answer (limit {} s)", limit.as_secs()),
         |out| plain_text(&out.stderr),
     );
     let Some(out) = reply.filter(|out| out.status.success()) else {
@@ -2103,18 +2195,17 @@ fn settle_guest(inst: &Instance, untouched: bool) {
             Some(_) => "the clock, time zone and FEX's memory model",
             None => "the clock and time zone",
         };
-        log!("{}: setting {what} failed: {why}", inst.name);
-        return;
+        return Err(format!("setting {what} failed: {why}"));
     };
     let said = String::from_utf8_lossy(&out.stdout);
-    for (failed, what) in [
+    let failed: Vec<&str> = [
         (CLOCK_FAILED, "the clock"),
         (FEX_FAILED, "FEX's memory model"),
-    ] {
-        if said_lines(&said).any(|l| l == failed) {
-            log!("{}: setting {what} failed: {why}", inst.name);
-        }
-    }
+    ]
+    .into_iter()
+    .filter(|(failed, _)| said_lines(&said).any(|l| l == *failed))
+    .map(|(_, what)| what)
+    .collect();
     if let Some(zone) = zone {
         let name = match (inst.os, windows_zone) {
             (Os::Windows, Some(_)) => ZoneName::Remembered,
@@ -2123,6 +2214,10 @@ fn settle_guest(inst: &Instance, untouched: bool) {
         };
         record_zone(&said, &zone, &marker, &windows_zone_file(), name);
     }
+    if !failed.is_empty() {
+        return Err(format!("setting {} failed: {why}", failed.join(" and ")));
+    }
+    Ok(())
 }
 
 /// The command that moves a guest's clock on by `by`, for one whose clock stands still while the
@@ -2319,9 +2414,9 @@ fn vm_state(i: &Instance, running: bool) -> String {
     qemu::status(i).map_or_else(|| "running".to_string(), |s| s.as_str().to_string())
 }
 
-/// `f` for every VM, in order, on a thread each: a check waits on a `ps`, QEMU's monitor or
-/// both. At most 16 at once, since each takes a few open files, of which a Mac program gets 256 by default,
-/// and a `ps` that can't start makes a running VM look stopped.
+/// `f` for every VM, in order, on a thread each: a check may wait on a `ps` or QEMU's monitor,
+/// a stop on the guest. At most 16 at once, since each takes a few open files, of which a Mac program
+/// gets 256 by default, and a `ps` that can't start makes a VM's live owner look gone.
 fn for_each_vm<V: Sync, T: Send>(vms: &[V], f: impl Fn(&V) -> T + Sync) -> Vec<T> {
     let some = |vms: &[V]| -> Vec<T> {
         std::thread::scope(|s| {
@@ -2497,21 +2592,23 @@ pub fn stop_orphans() -> Vec<String> {
     let Ok(all) = Instance::list() else {
         return vec![];
     };
-    let mut stopped = vec![];
     let orphan = |i: &Instance| i.running() && owner_alive(i) == Some(false) && !owner_keeps(i);
-    for inst in all {
-        if !orphan(&inst) {
-            continue;
+    // At the same time: a guest may take a while to shut down.
+    let stopped: Vec<String> = for_each_vm(&all, |inst| {
+        if !orphan(inst) {
+            return None;
         }
         // Again under the VM's lock: a session may have adopted it in between.
-        let Ok(_lock) = inst.lock() else { continue };
-        if orphan(&inst) {
-            stop_forwards(&inst);
-            if qemu::stop(&inst).is_ok() {
-                stopped.push(inst.name.clone());
-            }
+        let _lock = inst.lock().ok()?;
+        if !orphan(inst) {
+            return None;
         }
-    }
+        stop_forwards(inst);
+        qemu::stop(inst).ok().map(|_| inst.name.clone())
+    })
+    .into_iter()
+    .flatten()
+    .collect();
     if !stopped.is_empty() {
         viewer::stop_if_idle();
     }
@@ -2685,11 +2782,28 @@ pub fn read_log(inst: &Instance, which: &str, tail: usize) -> Result<String> {
         _ => bail!("log must be 'qemu' or 'serial'"),
     };
     let path = inst.dir.join(file);
-    let text =
-        std::fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
-    let lines: Vec<&str> = text.lines().collect();
-    let start = lines.len().saturating_sub(tail);
-    Ok(lines[start..].join("\n"))
+    last_lines(&path, tail, 64 * 1024).with_context(|| format!("read {}", path.display()))
+}
+
+/// The last `tail` lines of a file, read from its end in growing windows, the first of `window`
+/// bytes: a serial log grows for as long as its VM runs.
+fn last_lines(path: &Path, tail: usize, mut window: u64) -> std::io::Result<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(path)?;
+    let size = file.metadata()?.len();
+    loop {
+        let from = size.saturating_sub(window);
+        file.seek(SeekFrom::Start(from))?;
+        let mut bytes = Vec::new();
+        file.by_ref().take(size - from).read_to_end(&mut bytes)?;
+        // One newline more than the lines asked for: the window may begin inside a line.
+        if from == 0 || bytes.iter().filter(|b| **b == b'\n').count() > tail {
+            let text = String::from_utf8_lossy(&bytes);
+            let lines: Vec<&str> = text.lines().collect();
+            return Ok(lines[lines.len().saturating_sub(tail)..].join("\n"));
+        }
+        window = window.saturating_mul(4);
+    }
 }
 
 #[cfg(test)]
@@ -2714,6 +2828,38 @@ mod tests {
         assert_eq!(folder_target(&here, ""), here);
         let new = here.join("agentpc-no-such-folder");
         assert_eq!(folder_target(&new, "x"), new);
+    }
+
+    #[test]
+    fn a_folder_is_packed_with_what_its_links_lead_to() {
+        let dir = std::env::temp_dir().join(format!("agentpc-pack-{}", std::process::id()));
+        let (from, to) = (dir.join("from"), dir.join("to"));
+        std::fs::create_dir_all(&from).unwrap();
+        std::fs::create_dir_all(&to).unwrap();
+        std::fs::write(from.join("f"), "text").unwrap();
+        std::os::unix::fs::symlink("f", from.join("link")).unwrap();
+        let unpack = || {
+            let mut c = local_tar();
+            c.arg("-xf").arg("-").arg("-C").arg(&to);
+            c
+        };
+        pipe(pack_followed(&from), unpack()).unwrap();
+        assert!(!to.join("link").is_symlink());
+        assert_eq!(std::fs::read_to_string(to.join("link")).unwrap(), "text");
+        // Two folders linking to each other: not one for tar, which would never end.
+        std::fs::create_dir_all(from.join("a/b")).unwrap();
+        std::os::unix::fs::symlink("a", from.join("again")).unwrap();
+        assert!(!links_loop(&from, &[]));
+        std::os::unix::fs::symlink("../..", from.join("a/b/up")).unwrap();
+        assert!(links_loop(&from, &[]));
+        std::fs::remove_file(from.join("a/b/up")).unwrap();
+        if !crate::host::MACOS {
+            // As scp does, it says so rather than leave one out.
+            std::os::unix::fs::symlink("nowhere", from.join("dangling")).unwrap();
+            let e = pipe(pack_followed(&from), unpack()).unwrap_err();
+            assert!(e.to_string().contains("dangling"), "{e}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -2952,10 +3098,38 @@ mod tests {
     }
 
     #[test]
+    fn a_log_tail_is_the_same_however_little_is_read_at_first() {
+        let path = std::env::temp_dir().join(format!("agentpc-tail-{}", std::process::id()));
+        for text in [
+            "",
+            "\n",
+            "one",
+            "one\n",
+            "a\n\nb\r\n\u{e9}t\u{e9}\nlast",
+            "a\n\nb\nlong line\n\n",
+        ] {
+            std::fs::write(&path, text).unwrap();
+            let lines: Vec<&str> = text.lines().collect();
+            for tail in 0..8 {
+                let want = lines[lines.len().saturating_sub(tail)..].join("\n");
+                for window in 1..20 {
+                    let got = last_lines(&path, tail, window).unwrap();
+                    assert_eq!(got, want, "{text:?}, {tail} lines, {window} bytes");
+                }
+            }
+        }
+        // A guest's serial port can say anything.
+        std::fs::write(&path, b"ok\n\xff\n").unwrap();
+        assert_eq!(last_lines(&path, 1, 64).unwrap(), "\u{fffd}");
+        std::fs::remove_file(&path).unwrap();
+        assert!(last_lines(&path, 1, 64).is_err());
+    }
+
+    #[test]
     fn readiness_checks_slow_down_as_the_wait_grows() {
         let pause = |s| ready_pause(Duration::from_secs(s));
-        assert_eq!(pause(0), Duration::from_millis(200));
-        assert_eq!(pause(10), Duration::from_secs(1));
+        assert_eq!(pause(0), Duration::from_millis(100));
+        assert_eq!(pause(10), Duration::from_millis(250));
         assert_eq!(pause(2700), Duration::from_secs(2));
     }
 

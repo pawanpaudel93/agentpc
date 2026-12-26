@@ -1025,10 +1025,16 @@ pub fn local_hms() -> String {
 }
 
 /// Whether process `pid` exists, without asking whose it is. One system call, where
-/// `Instance::running` also starts a `ps`: for waiting on a pid `Instance::pid` just vouched for.
+/// `Instance::running` also reads its command line: for waiting on a pid `Instance::pid` just vouched for.
 pub fn pid_alive(pid: i32) -> bool {
     // SAFETY: signal 0 only checks that the process exists.
     unsafe { libc_kill(pid, 0) == 0 }
+}
+
+/// `pid_alive`, but also true for a process this user may not signal.
+pub fn pid_exists(pid: i32) -> bool {
+    const ESRCH: i32 = 3;
+    pid_alive(pid) || std::io::Error::last_os_error().raw_os_error() != Some(ESRCH)
 }
 
 pub fn kill(pid: i32, sig: i32) {

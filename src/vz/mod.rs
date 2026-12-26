@@ -30,7 +30,7 @@ use serde::{Deserialize, Serialize};
 use crate::instance::{Instance, Os};
 use crate::log;
 
-/// The hidden subcommand a VM's helper runs as. `ps` output with it and the instance's
+/// The hidden subcommand a VM's helper runs as. A command line with it and the instance's
 /// directory identifies the helper (`Instance::pid`).
 pub const RUN_COMMAND: &str = "__vz-run";
 pub const INSTALL_COMMAND: &str = "__vz-install";

@@ -45,6 +45,13 @@ fn config_dir(macos: bool, home: &Path, xdg: Option<std::ffi::OsString>) -> Path
 /// The command line of process `pid`, empty if there is no such process. An error when that
 /// can't be told. Linux says it itself; `ps` isn't on every installation, nor always the same.
 pub fn command_line(pid: i32) -> std::io::Result<String> {
+    if !crate::instance::pid_exists(pid) {
+        return Ok(String::new());
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(args) = process_args(pid) {
+        return Ok(args);
+    }
     if MACOS {
         let out = std::process::Command::new("ps")
             .args(["-ww", "-o", "command=", "-p", &pid.to_string()])
@@ -56,6 +63,71 @@ pub fn command_line(pid: i32) -> std::io::Result<String> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
         Err(e) => Err(e),
     }
+}
+
+/// A process's arguments from the kernel, which saves starting a `ps` for them. None when it
+/// won't say (a zombie, another user's process): `ps` can tell those.
+#[cfg(target_os = "macos")]
+fn process_args(pid: i32) -> Option<String> {
+    use std::ffi::{c_int, c_void};
+    unsafe extern "C" {
+        fn sysctl(
+            name: *mut c_int,
+            name_len: u32,
+            old: *mut c_void,
+            old_len: *mut usize,
+            new: *mut c_void,
+            new_len: usize,
+        ) -> c_int;
+    }
+    const CTL_KERN: c_int = 1;
+    const KERN_PROCARGS2: c_int = 49;
+    // macOS's ARG_MAX, which arguments and environment together can't exceed.
+    let mut buf = vec![0u8; 1024 * 1024];
+    let mut len = buf.len();
+    let mut name = [CTL_KERN, KERN_PROCARGS2, pid];
+    // SAFETY: `name` and `buf` are live, and `len` is `buf`'s size, which the kernel lowers to
+    // the bytes it wrote.
+    let got = unsafe {
+        sysctl(
+            name.as_mut_ptr(),
+            name.len() as u32,
+            buf.as_mut_ptr().cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if got != 0 {
+        return None;
+    }
+    args_in(buf.get(..len)?)
+}
+
+/// The arguments in a KERN_PROCARGS2 reply, joined with spaces as `ps` does: their number, the
+/// program's path, NULs up to the first argument, the arguments, then the environment.
+#[cfg(any(target_os = "macos", test))]
+fn args_in(reply: &[u8]) -> Option<String> {
+    let (count, rest) = reply.split_first_chunk::<4>()?;
+    let count = usize::try_from(i32::from_ne_bytes(*count)).ok()?;
+    let rest = &rest[rest.iter().position(|b| *b == 0)?..];
+    let rest = &rest[rest.iter().position(|b| *b != 0)?..];
+    let args: Vec<_> = rest
+        .split(|b| *b == 0)
+        .take(count)
+        .map(String::from_utf8_lossy)
+        .collect();
+    (count > 0 && args.len() == count).then(|| args.join(" "))
+}
+
+/// Whether ssh encrypts faster with AES-GCM than with its default, ChaCha20: about 4 times on a
+/// processor with AES instructions, but far slower on one without. Only claimed for x86_64 Linux:
+/// macOS's own ssh is built on LibreSSL, which only lately uses those instructions on ARM64.
+pub fn fast_aes_gcm() -> bool {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    return is_x86_feature_detected!("aes") && is_x86_feature_detected!("pclmulqdq");
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    false
 }
 
 /// Wait up to `limit` for the `program` that was process `pid` to be gone on Linux. It frees a
@@ -92,6 +164,10 @@ pub fn process_start(pid: u32) -> Option<String> {
         let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
         let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
         return Some(format!("{} {}", boot.trim(), start_ticks(&stat)?));
+    }
+    // A dead owner is the usual answer for a stopped VM; it needs no `ps`.
+    if !crate::instance::pid_exists(pid as i32) {
+        return None;
     }
     let out = std::process::Command::new("ps")
         .args(["-o", "lstart=", "-p", &pid.to_string()])
@@ -191,6 +267,28 @@ pub fn copies_are_free(dir: &Path) -> bool {
     let _ = std::fs::remove_file(&probe);
     let _ = std::fs::remove_file(&copy);
     cloned
+}
+
+/// `std::fs::copy`, but a file's holes stay holes on Linux too: written out as zeros, those of a
+/// VM's disk (what its guest freed) take time and space again in every copy.
+pub fn copy_file(from: &Path, to: &Path) -> std::io::Result<()> {
+    if !MACOS
+        && let Ok(cp) = std::process::Command::new("cp")
+            .env("LC_ALL", "C")
+            .args(["--reflink=auto", "--sparse=auto", "--"])
+            .args([from, to])
+            .output()
+    {
+        if cp.status.success() {
+            return Ok(());
+        }
+        if String::from_utf8_lossy(&cp.stderr).contains("No space left") {
+            return Err(std::io::ErrorKind::StorageFull.into());
+        }
+        // A `cp` without these options. What another failure left may be read-only.
+        let _ = std::fs::remove_file(to);
+    }
+    std::fs::copy(from, to).map(drop)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -523,6 +621,40 @@ mod tests {
         child.wait().unwrap();
         assert_eq!(command_line(pid as i32).unwrap(), "");
         assert_eq!(process_start(pid), None);
+    }
+
+    #[test]
+    fn a_copy_keeps_the_content_the_mode_and_the_holes() {
+        use std::os::unix::fs::{FileExt, MetadataExt, PermissionsExt};
+        let dir = std::env::temp_dir().join(format!("agentpc-copy-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (from, to) = (dir.join("-from"), dir.join("to"));
+        let file = std::fs::File::create(&from).unwrap();
+        file.write_all_at(b"end", 8 << 20).unwrap();
+        file.set_permissions(std::fs::Permissions::from_mode(0o400))
+            .unwrap();
+        copy_file(&from, &to).unwrap();
+        assert!(std::fs::read(&from).unwrap() == std::fs::read(&to).unwrap());
+        let meta = std::fs::metadata(&to).unwrap();
+        assert_eq!(meta.mode() & 0o777, 0o400);
+        if !MACOS {
+            assert!(meta.blocks() * 512 < 1 << 20, "{} blocks", meta.blocks());
+        }
+        assert!(copy_file(&dir.join("missing"), &to).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn arguments_are_read_from_the_kernels_reply() {
+        let reply = |count: i32, rest: &[u8]| args_in(&[&count.to_ne_bytes(), rest].concat());
+        let rest = b"/bin/qemu\0\0\0\0qemu\0-name\0\0a b\0HOME=/x\0";
+        assert_eq!(reply(4, rest).as_deref(), Some("qemu -name  a b"));
+        assert_eq!(reply(1, rest).as_deref(), Some("qemu"));
+        assert_eq!(reply(0, rest), None);
+        assert_eq!(reply(-1, rest), None);
+        assert_eq!(reply(9, b"/bin/qemu\0\0qemu\0"), None);
+        assert_eq!(reply(1, b"/bin/qemu"), None);
+        assert_eq!(args_in(b"\x01"), None);
     }
 
     #[test]

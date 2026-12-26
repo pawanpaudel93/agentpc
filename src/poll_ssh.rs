@@ -1,7 +1,7 @@
 //! One reused SSH connection for agentpc's own read-only polls of a VM.
 //!
 //! `wait_for_service` and `get_job_status` with `wait_seconds` run a small script in the guest
-//! every half second or second. A connection each time costs a key exchange, a login and a new sshd on
+//! every 200 ms to a second. A connection each time costs a key exchange, a login and a new sshd on
 //! both sides, far more than the script. So a wait that polls a second time opens one master
 //! connection, and runs its polls over it once it's up (usually from the third on).
 //!
@@ -213,7 +213,7 @@ mod tests {
     fn a_master_notices_a_dead_guest_long_before_a_user_command_would() {
         let link = PollSsh::new(Os::Ubuntu, |remote| {
             let mut args = vec!["-F".to_string(), "none".to_string()];
-            args.extend(crate::ops::SSH_OPTS.map(String::from));
+            args.extend(crate::ops::ssh_opts().into_iter().map(String::from));
             args.extend(["x@127.0.0.1".to_string(), remote.to_string()]);
             args
         });

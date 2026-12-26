@@ -6,14 +6,13 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result, bail};
 use futures::{StreamExt, TryStreamExt};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
 use crate::host::Arch;
 use crate::instance::{Image, Os, cache_dir, images_dir};
@@ -28,7 +27,10 @@ const VARS_TYPE: &str = "application/vnd.agentpc.efi-vars";
 // Small parts: on a flaky uplink a timeout costs one part, and retries skip parts already pushed.
 const PART_SIZE: &str = "64m";
 const PUSH_ATTEMPTS: u32 = 5;
-const PARALLEL_DOWNLOADS: usize = 6;
+const PARALLEL_DOWNLOADS: usize = 10;
+/// Tries in a row without `PROGRESS` more of a part before a download gives up.
+const DOWNLOAD_ATTEMPTS: u32 = 5;
+const PROGRESS: u64 = 1 << 20;
 /// How much of a download is gathered before it is written to disk.
 const WRITE_BLOCK: usize = 1 << 20;
 /// Pushed parts are 64 MB and vars.fd is 64 MB; anything far larger is not an agentpc layer.
@@ -118,6 +120,9 @@ pub fn push(image: &Image) -> Result<()> {
             "-c",
             "-O",
             "qcow2",
+            // Smaller to download and faster to unpack than the default, zlib in 64 KB clusters.
+            "-o",
+            "compression_type=zstd,cluster_size=256K",
             &image.disk().to_string_lossy(),
             &disk.to_string_lossy(),
         ],
@@ -334,13 +339,18 @@ async fn download(image: &Image) -> Result<()> {
         .read_timeout(std::time::Duration::from_secs(60))
         .build()?;
     let token = anonymous_token(&http, &base, &r.repo).await?;
-    let auth = |req: reqwest::RequestBuilder| match &token {
-        Some(t) => req.bearer_auth(t),
-        None => req,
+    let registry = Registry {
+        http,
+        base,
+        repo: r.repo,
+        token: tokio::sync::Mutex::new(token),
+        pause: std::time::Duration::from_secs(1),
     };
 
     log!("fetching {at}");
-    let manifest: Value = auth(http.get(format!("{base}/manifests/{}", r.tag)))
+    let manifest: Value = registry
+        .get(&format!("manifests/{}", r.tag))
+        .await
         .header("Accept", "application/vnd.oci.image.manifest.v1+json")
         .send()
         .await?
@@ -353,7 +363,7 @@ async fn download(image: &Image) -> Result<()> {
     }
     let config = Descriptor::of(&manifest["config"], MAX_CONFIG).context("bad image config")?;
     let config_bytes = fetch_bounded(
-        auth(http.get(format!("{base}/blobs/{}", config.digest))),
+        registry.get(&format!("blobs/{}", config.digest)).await,
         &config,
     )
     .await
@@ -371,14 +381,14 @@ async fn download(image: &Image) -> Result<()> {
     let blobs = Blob::all(layers)?;
 
     // Parts kept from an earlier, interrupted pull are reused when their content still
-    // matches this manifest's digest; anything else there (another manifest's parts,
-    // partial writes) goes.
+    // matches this manifest's digest, and a part it stopped in is continued; anything else
+    // there (another manifest's parts) goes.
     let work = pull_dir(image);
     std::fs::create_dir_all(&work)?;
     crate::instance::secure_home();
     for e in std::fs::read_dir(&work)?.flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
-        if !blobs.iter().any(|b| b.title == name) {
+        if !blobs.iter().any(|b| b.title == name || b.partial() == name) {
             let _ = std::fs::remove_file(e.path());
         }
     }
@@ -390,6 +400,7 @@ async fn download(image: &Image) -> Result<()> {
             have += b.size;
         } else {
             let _ = std::fs::remove_file(&path);
+            have += partial_len(&work.join(b.partial()), b.size);
             todo.push(b);
         }
     }
@@ -398,7 +409,7 @@ async fn download(image: &Image) -> Result<()> {
         (2 * total).saturating_sub(have).div_ceil(1 << 30) + 1,
         &format!("download {image}"),
     )?;
-    let done = Arc::new(AtomicU64::new(have));
+    let done = AtomicU64::new(have);
     if have > 0 {
         log!(
             "resuming: {:.2} of {:.2} GB already downloaded",
@@ -408,27 +419,10 @@ async fn download(image: &Image) -> Result<()> {
     } else {
         log!("downloading {:.2} GB", total as f64 / 1e9);
     }
-    futures::stream::iter(todo.into_iter().map(|b| {
-        let (http, base, work, done, token) = (
-            http.clone(),
-            base.clone(),
-            work.clone(),
-            done.clone(),
-            token.clone(),
-        );
-        async move {
-            fetch_blob(
-                &http,
-                &base,
-                token.as_deref(),
-                &b,
-                &work.join(&b.title),
-                &done,
-                total,
-            )
-            .await
-        }
-    }))
+    futures::stream::iter(
+        todo.iter()
+            .map(|b| fetch_blob(&registry, b, &work, &done, total)),
+    )
     .buffer_unordered(PARALLEL_DOWNLOADS)
     .try_collect::<Vec<()>>()
     .await?;
@@ -533,6 +527,34 @@ async fn anonymous_token(http: &reqwest::Client, base: &str, repo: &str) -> Resu
         .map(String::from))
 }
 
+/// Where an image is downloaded from.
+struct Registry {
+    http: reqwest::Client,
+    /// `https://<host>/v2/<repo>`
+    base: String,
+    repo: String,
+    token: tokio::sync::Mutex<Option<String>>,
+    /// The wait before the first retry; each further one doubles it.
+    pause: std::time::Duration,
+}
+
+impl Registry {
+    async fn get(&self, path: &str) -> reqwest::RequestBuilder {
+        let req = self.http.get(format!("{}/{path}", self.base));
+        match &*self.token.lock().await {
+            Some(t) => req.bearer_auth(t),
+            None => req,
+        }
+    }
+
+    /// A new token, for a download that outlasts the first one.
+    async fn renew_token(&self) -> Result<()> {
+        let mut token = self.token.lock().await;
+        *token = anonymous_token(&self.http, &self.base, &self.repo).await?;
+        Ok(())
+    }
+}
+
 /// A manifest's reference to a blob: its digest and declared size.
 struct Descriptor {
     digest: String,
@@ -596,6 +618,11 @@ impl Blob {
         })
     }
 
+    /// The file it is downloaded to; under its own name it is whole and verified.
+    fn partial(&self) -> String {
+        format!("{}.part", self.title)
+    }
+
     /// Every layer, each title once, with exactly one vars.fd and at least one disk part.
     fn all(layers: &[Value]) -> Result<Vec<Self>> {
         let blobs: Vec<Self> = layers.iter().map(Self::of).collect::<Result<_>>()?;
@@ -653,44 +680,198 @@ pub(crate) fn file_sha256(p: &Path) -> Option<String> {
     )
 }
 
-/// Download a blob to `dest` through `dest.part`, so a file at `dest` is always whole.
+/// How much of a blob of `size` bytes an earlier download left in `part`: nothing if it is more
+/// than the whole blob.
+fn partial_len(part: &Path, size: u64) -> u64 {
+    std::fs::metadata(part)
+        .map(|m| m.len())
+        .ok()
+        .filter(|len| *len <= size)
+        .unwrap_or(0)
+}
+
+/// Download a blob into `dir` through its `.part` file, so a file with its title is always whole.
+/// A dropped connection is made again and continues where it stopped, as is the `.part` file of
+/// an earlier download, whose bytes `done` already counts.
 async fn fetch_blob(
-    http: &reqwest::Client,
-    base: &str,
-    token: Option<&str>,
+    registry: &Registry,
     blob: &Blob,
-    dest: &Path,
+    dir: &Path,
     done: &AtomicU64,
     total: u64,
 ) -> Result<()> {
-    let want = &blob.sha256;
-    let mut req = http.get(format!("{base}/blobs/{}", blob.digest));
-    if let Some(t) = token {
-        req = req.bearer_auth(t);
+    let part = dir.join(blob.partial());
+    let mut to = Partial::open(&part, blob.size).await?;
+    let mut kept = to.len > 0;
+    let mut failures = 0;
+    // The most any try got to: a server without ranges starts each one over.
+    let mut best = to.len;
+    loop {
+        let error = match fetch_rest(registry, blob, &mut to, done, total).await {
+            Ok(()) => {
+                to.file.flush().await?;
+                if to.sha256() == blob.sha256 {
+                    break;
+                }
+                // What an earlier download left may be damaged, or another image's.
+                if !std::mem::take(&mut kept) {
+                    drop(to);
+                    let _ = tokio::fs::remove_file(&part).await;
+                    bail!("checksum mismatch for {}", blob.title);
+                }
+                to.restart(done).await?;
+                continue;
+            }
+            Err(Stop::Refused(e)) => {
+                drop(to);
+                let _ = tokio::fs::remove_file(&part).await;
+                return Err(e);
+            }
+            Err(Stop::Lost(e)) => e,
+        };
+        if to.len >= best + PROGRESS {
+            best = to.len;
+            failures = 0;
+        }
+        failures += 1;
+        if failures == DOWNLOAD_ATTEMPTS {
+            let _ = to.file.flush().await;
+            return Err(error.context(format!("download {}", blob.title)));
+        }
+        log!(
+            "  {} stopped ({}); trying again",
+            blob.title,
+            error.root_cause()
+        );
+        tokio::time::sleep(registry.pause * (1 << (failures - 1))).await;
     }
-    let resp = req.send().await?.error_for_status()?;
-    let mut stream = resp.bytes_stream();
-    let part = dest.with_file_name(format!("{}.part", blob.title));
+    drop(to);
+    tokio::fs::rename(&part, dir.join(&blob.title)).await?;
+    Ok(())
+}
+
+/// Why a blob's download stopped.
+enum Stop {
+    /// It may work on another try.
+    Lost(anyhow::Error),
+    Refused(anyhow::Error),
+}
+
+/// A blob's `.part` file, with the checksum of what is in it.
+struct Partial {
     // Network chunks are a few KB, and each write to a tokio file is a trip to another thread.
-    let mut file =
-        tokio::io::BufWriter::with_capacity(WRITE_BLOCK, tokio::fs::File::create(&part).await?);
-    let mut hasher = Sha256::new();
-    let mut got_bytes: u64 = 0;
+    file: tokio::io::BufWriter<tokio::fs::File>,
+    hasher: Sha256,
+    len: u64,
+}
+
+impl Partial {
+    async fn open(path: &Path, size: u64) -> Result<Self> {
+        let mut file = tokio::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(partial_len(path, size) == 0)
+            .open(path)
+            .await?;
+        let mut hasher = Sha256::new();
+        let mut len = 0;
+        let mut buf = vec![0u8; WRITE_BLOCK];
+        loop {
+            match file.read(&mut buf).await? {
+                0 => break,
+                n => {
+                    hasher.update(&buf[..n]);
+                    len += n as u64;
+                }
+            }
+        }
+        Ok(Self {
+            file: tokio::io::BufWriter::with_capacity(WRITE_BLOCK, file),
+            hasher,
+            len,
+        })
+    }
+
+    async fn restart(&mut self, done: &AtomicU64) -> std::io::Result<()> {
+        self.file.seek(std::io::SeekFrom::Start(0)).await?;
+        self.file.get_ref().set_len(0).await?;
+        self.hasher = Sha256::new();
+        done.fetch_sub(std::mem::take(&mut self.len), Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn sha256(&self) -> String {
+        let hash = self.hasher.clone().finalize();
+        hash.iter().map(|b| format!("{b:02x}")).collect()
+    }
+}
+
+/// Download what `to` lacks of the blob, in one request.
+async fn fetch_rest(
+    registry: &Registry,
+    blob: &Blob,
+    to: &mut Partial,
+    done: &AtomicU64,
+    total: u64,
+) -> Result<(), Stop> {
+    use reqwest::StatusCode;
+    if to.len == blob.size {
+        return Ok(());
+    }
+    let mut req = registry.get(&format!("blobs/{}", blob.digest)).await;
+    if to.len > 0 {
+        req = req.header("Range", format!("bytes={}-", to.len));
+    }
+    let resp = req.send().await.map_err(|e| Stop::Lost(e.into()))?;
+    let status = resp.status();
+    if status == StatusCode::UNAUTHORIZED {
+        registry.renew_token().await.map_err(Stop::Lost)?;
+    }
+    let resp = resp.error_for_status().map_err(|e| {
+        let passing = status.is_server_error()
+            || [
+                StatusCode::UNAUTHORIZED,
+                StatusCode::REQUEST_TIMEOUT,
+                StatusCode::TOO_MANY_REQUESTS,
+            ]
+            .contains(&status);
+        let stop = if passing { Stop::Lost } else { Stop::Refused };
+        stop(e.into())
+    })?;
+    let disk = |e: std::io::Error| Stop::Refused(e.into());
+    if to.len > 0 {
+        let continues = status == StatusCode::PARTIAL_CONTENT
+            && resp
+                .headers()
+                .get("content-range")
+                .and_then(|h| h.to_str().ok())
+                .is_some_and(|h| h.starts_with(&format!("bytes {}-", to.len)));
+        if !continues {
+            if status == StatusCode::PARTIAL_CONTENT {
+                return Err(Stop::Refused(anyhow::anyhow!(
+                    "the registry sent another range of {} than asked for",
+                    blob.title
+                )));
+            }
+            // The whole blob, from a server that doesn't do ranges.
+            to.restart(done).await.map_err(disk)?;
+        }
+    }
+    let mut stream = resp.bytes_stream();
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk?;
+        let chunk = chunk.map_err(|e| Stop::Lost(e.into()))?;
         // Never more than the manifest declared: a server streaming without end would
         // otherwise fill the disk before the checksum could catch it.
-        got_bytes += chunk.len() as u64;
-        if got_bytes > blob.size {
-            drop(file);
-            let _ = tokio::fs::remove_file(&part).await;
-            bail!(
+        if to.len + chunk.len() as u64 > blob.size {
+            return Err(Stop::Refused(anyhow::anyhow!(
                 "{} is larger than its manifest says; not downloading it",
                 blob.title
-            );
+            )));
         }
-        hasher.update(&chunk);
-        file.write_all(&chunk).await?;
+        to.hasher.update(&chunk);
+        to.file.write_all(&chunk).await.map_err(disk)?;
+        to.len += chunk.len() as u64;
         let before = done.fetch_add(chunk.len() as u64, Ordering::Relaxed);
         let after = before + chunk.len() as u64;
         // A progress line every ~5% of the whole download.
@@ -698,18 +879,9 @@ async fn fetch_blob(
             log!("  {:>3}%", after * 100 / total);
         }
     }
-    file.flush().await?;
-    let got: String = hasher
-        .finalize()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
-    drop(file);
-    if &got != want {
-        let _ = tokio::fs::remove_file(&part).await;
-        bail!("checksum mismatch for {}", dest.display());
+    if to.len < blob.size {
+        return Err(Stop::Lost(anyhow::anyhow!("the connection ended early")));
     }
-    tokio::fs::rename(&part, dest).await?;
     Ok(())
 }
 
@@ -839,67 +1011,166 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
-    #[test]
-    fn interrupted_and_invalid_blob_downloads_can_be_retried() {
-        use std::io::{Read, Write};
-        use std::net::TcpListener;
-
-        let root =
-            std::env::temp_dir().join(format!("agentpc-download-test-{}", std::process::id()));
-        std::fs::create_dir_all(&root).unwrap();
-        let dest = root.join("disk.qcow2.part-aaa");
-        let sha = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
-        let blob = Blob {
-            title: "disk.qcow2.part-aaa".into(),
-            digest: format!("sha256:{sha}"),
-            sha256: sha.into(),
-            size: 3,
+    /// A registry on this computer that gives each connection the next of `replies` (status and
+    /// headers, then the body) and closes it. Returns the requests' first lines and ranges.
+    fn fake_registry(
+        replies: Vec<(String, Vec<u8>)>,
+    ) -> (Registry, std::thread::JoinHandle<Vec<String>>) {
+        use std::io::{BufRead, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let registry = Registry {
+            http: reqwest::Client::builder().no_proxy().build().unwrap(),
+            base: format!("http://{}/v2/o/image", listener.local_addr().unwrap()),
+            repo: "o/image".into(),
+            token: tokio::sync::Mutex::new(None),
+            pause: std::time::Duration::ZERO,
         };
-        let runtime = tokio::runtime::Runtime::new().unwrap();
-        let http = reqwest::Client::builder()
-            .no_proxy()
-            .timeout(std::time::Duration::from_secs(5))
-            .build()
-            .unwrap();
-        // Close the connection mid-body, exceed the manifest's size, return bad content,
-        // then retry from a leftover partial file with the correct body.
-        for (length, body, success) in [
-            (6, "ab", false),
-            (4, "abcd", false),
-            (3, "xyz", false),
-            (3, "abc", true),
-        ] {
-            std::fs::write(root.join("disk.qcow2.part-aaa.part"), b"old partial bytes").unwrap();
-            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-            let base = format!("http://{}", listener.local_addr().unwrap());
-            let server = std::thread::spawn(move || {
+        let server = std::thread::spawn(move || {
+            let mut asked = vec![];
+            for (head, body) in replies {
                 let (mut stream, _) = listener.accept().unwrap();
-                stream
-                    .set_read_timeout(Some(std::time::Duration::from_secs(5)))
-                    .unwrap();
-                let mut request = [0u8; 2048];
-                let _ = stream.read(&mut request).unwrap();
-                write!(
-                    stream,
-                    "HTTP/1.1 200 OK\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{body}"
-                )
-                .unwrap();
-            });
-            let done = AtomicU64::new(0);
-            let result = runtime.block_on(fetch_blob(&http, &base, None, &blob, &dest, &done, 3));
-            server.join().unwrap();
-            assert_eq!(result.is_ok(), success, "body {body}: {result:?}");
-            if success {
-                assert_eq!(std::fs::read(&dest).unwrap(), b"abc");
-                assert_eq!(file_sha256(&dest).as_deref(), Some(sha));
-                assert!(!root.join("disk.qcow2.part-aaa.part").exists());
-            } else {
-                assert!(
-                    !dest.exists(),
-                    "a failed download must not become a verified part"
+                let lines = std::io::BufReader::new(&stream).lines();
+                let lines: Vec<String> = lines
+                    .map(|l| l.unwrap().to_ascii_lowercase())
+                    .take_while(|l| !l.is_empty())
+                    .collect();
+                let field = |name: &str| lines.iter().find(|l| l.starts_with(name)).cloned();
+                asked.push(
+                    [field("get "), field("range:"), field("authorization:")]
+                        .into_iter()
+                        .flatten()
+                        .collect::<Vec<_>>()
+                        .join("|"),
                 );
+                write!(stream, "HTTP/1.1 {head}\r\nConnection: close\r\n\r\n").unwrap();
+                stream.write_all(&body).unwrap();
+            }
+            asked
+        });
+        (registry, server)
+    }
+
+    fn test_blob(content: &[u8]) -> Blob {
+        let digest = Sha256::digest(content);
+        let sha256: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+        Blob {
+            title: "disk.qcow2.part-aaa".into(),
+            digest: format!("sha256:{sha256}"),
+            sha256,
+            size: content.len() as u64,
+        }
+    }
+
+    #[test]
+    fn a_part_continues_where_it_stopped_and_is_only_kept_when_verified() {
+        let root = std::env::temp_dir().join(format!("agentpc-part-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let blob = test_blob(b"abcdef");
+        let (dest, part) = (root.join(&blob.title), root.join(blob.partial()));
+        let whole = |body: &[u8]| {
+            (
+                format!("200 OK\r\nContent-Length: {}", body.len()),
+                body.to_vec(),
+            )
+        };
+        let cut = |body: &[u8]| ("200 OK\r\nContent-Length: 6".to_string(), body.to_vec());
+        let rest = |from: usize, body: &[u8]| {
+            (
+                format!(
+                    "206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {from}-5/6",
+                    body.len()
+                ),
+                body.to_vec(),
+            )
+        };
+        let no = |status: &str| (format!("{status}\r\nContent-Length: 0"), vec![]);
+        // What an earlier download left, the replies, the ranges asked for, whether it works.
+        type Case<'a> = (&'a [u8], Vec<(String, Vec<u8>)>, &'a [&'a str], bool);
+        let cases: Vec<Case> = vec![
+            (b"", vec![whole(b"abcdef")], &[""], true),
+            // A dropped connection, twice.
+            (
+                b"",
+                vec![cut(b"ab"), rest(2, b"cd"), rest(4, b"ef")],
+                &["", "2-", "4-"],
+                true,
+            ),
+            // An earlier download's part: continued, whole, too long, or damaged.
+            (b"abc", vec![rest(3, b"def")], &["3-"], true),
+            (b"abcdef", vec![], &[], true),
+            (b"abcdefgh", vec![whole(b"abcdef")], &[""], true),
+            (
+                b"xyz",
+                vec![rest(3, b"def"), whole(b"abcdef")],
+                &["3-", ""],
+                true,
+            ),
+            // A server that doesn't do ranges sends it all again.
+            (b"abc", vec![whole(b"abcdef")], &["3-"], true),
+            // A busy one is asked again, one that says no isn't.
+            (b"", vec![no("503 Busy"), whole(b"abcdef")], &["", ""], true),
+            (b"", vec![no("404 Not Found")], &[""], false),
+            // Wrong content, more than was declared, another range than asked for.
+            (b"", vec![whole(b"abcdeX")], &[""], false),
+            (b"", vec![whole(b"abcdefg")], &[""], false),
+            (b"abc", vec![rest(2, b"cdef")], &["3-"], false),
+            // Never the whole of it.
+            (b"", vec![cut(b""); 5], &["", "", "", "", ""], false),
+            (
+                b"",
+                [vec![cut(b"ab")], vec![rest(2, b""); 4]].concat(),
+                &["", "2-", "2-", "2-", "2-"],
+                false,
+            ),
+        ];
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        for (i, (left, replies, ranges, works)) in cases.into_iter().enumerate() {
+            let _ = std::fs::remove_file(&dest);
+            std::fs::write(&part, left).unwrap();
+            let (registry, server) = fake_registry(replies);
+            let done = AtomicU64::new(partial_len(&part, blob.size));
+            let got = runtime.block_on(fetch_blob(&registry, &blob, &root, &done, 6));
+            assert_eq!(got.is_ok(), works, "case {i}: {got:?}");
+            let asked = server.join().unwrap();
+            let asked: Vec<&str> = asked
+                .iter()
+                .map(|a| a.split_once("|range: bytes=").map_or("", |(_, r)| r))
+                .collect();
+            assert_eq!(asked, ranges, "case {i}");
+            assert_eq!(dest.exists(), works, "case {i}");
+            if works {
+                assert_eq!(std::fs::read(&dest).unwrap(), b"abcdef", "case {i}");
+                assert!(!part.exists(), "case {i}");
+                assert_eq!(done.into_inner(), 6, "case {i}");
             }
         }
+        // The next pull goes on from what the last case got.
+        assert_eq!(std::fs::read(&part).unwrap(), b"ab");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_download_that_outlasts_its_token_gets_a_new_one() {
+        let root = std::env::temp_dir().join(format!("agentpc-token-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let blob = test_blob(b"abc");
+        let no = "401 Unauthorized\r\nContent-Length: 0";
+        let (mut registry, server) = fake_registry(vec![
+            (no.into(), vec![]),
+            // Where to get one is asked for again, and this registry then wants none.
+            ("200 OK\r\nContent-Length: 0".into(), vec![]),
+            ("200 OK\r\nContent-Length: 3".into(), b"abc".to_vec()),
+        ]);
+        registry.token = tokio::sync::Mutex::new(Some("old".into()));
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let done = AtomicU64::new(0);
+        runtime
+            .block_on(fetch_blob(&registry, &blob, &root, &done, 3))
+            .unwrap();
+        let asked = server.join().unwrap();
+        assert!(asked[0].ends_with("|authorization: bearer old"));
+        assert!(asked[1].starts_with("get /v2/ "));
+        assert!(!asked[2].contains("authorization"));
         std::fs::remove_dir_all(root).unwrap();
     }
 

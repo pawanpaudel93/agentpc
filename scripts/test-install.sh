@@ -116,8 +116,8 @@ while read -r pm machine first packages; do
   grep -qF "$C/home/.local/bin" "$C/home/.bashrc" || fail "$pm $machine: PATH"
   echo "ok   $pm on $machine"
 done <<'EOF'
-apt-get x86_64 install qemu-system-x86 ovmf qemu-utils openssh-client xz-utils
-apt-get aarch64 install qemu-system-arm qemu-efi-aarch64 qemu-utils openssh-client xz-utils
+apt-get x86_64 install --no-install-recommends qemu-system-x86 ovmf ipxe-qemu seabios qemu-block-extra qemu-utils openssh-client xz-utils
+apt-get aarch64 install --no-install-recommends qemu-system-arm qemu-efi-aarch64 ipxe-qemu seabios qemu-block-extra qemu-utils openssh-client xz-utils
 dnf x86_64 install qemu-system-x86 edk2-ovmf qemu-img openssh-clients xz
 dnf arm64 install qemu-system-aarch64 edk2-aarch64 qemu-img openssh-clients xz
 pacman x86_64 -S qemu-full edk2-ovmf openssh xz
