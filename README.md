@@ -70,7 +70,7 @@ computer agentpc runs on, whichever it is.
 | OS | A macOS version QEMU supports: the current one and, for up to two years, the previous one (tested on macOS 15) |
 | Runtime | [QEMU](https://www.qemu.org) from Homebrew (the installer handles it, installing Homebrew too if needed) |
 | Memory | 4 GB per running Ubuntu or Arch VM, 8 GB per running Windows, macOS or t3os VM |
-| Disk | up to ~10 GB per Ubuntu or Arch image, ~30 GB per Windows image, ~23 GB per macOS image (each including its snapshot); a t3os build needs ~40 GB free; a macOS build needs ~70 GB free, ~18 GB of it for the download, which stays in the cache, on an APFS volume |
+| Disk | up to ~10 GB per Ubuntu or Arch image, ~30 GB per Windows image, ~23 GB per macOS image (each including its snapshot); a t3os build needs ~40 GB free; a macOS build needs ~70 GB free, ~18 GB of it for the download, which stays in the cache, on an APFS volume. On Linux, Ubuntu, Arch and Windows images take 1–4 GB more for [faster starts](#how-it-works) |
 
 ## Installation
 
@@ -119,6 +119,10 @@ doesn't depend on the distribution.
   XFS files share their blocks, and on ext4 a checkpoint freezes the disk's file and the VM goes on in a
   new one on top of it. There, many checkpoints or much replaced data are merged in the background later,
   which does copy ([how](#how-it-works)). File systems without either (and without hard links, such as exFAT) copy it whole.
+  agentpc 0.2.1 and older copy it whole on ext4 too, with the VM paused.
+- **Speed.** With an agentpc newer than 0.2.1 on an 8-core cloud computer with KVM (itself a VM, on ext4),
+  a new Ubuntu VM was ready in 0.2 to 0.3 s and a Windows one in about 7 s; `run_command` in an Ubuntu VM
+  answered in about 7 ms, and restoring its checkpoint took 0.3 to 0.6 s.
 - Windows images are built from the ISO for the computer's processor type: `agentpc image build
   windows` downloads Microsoft's x64 or ARM64 one. On x86_64 only 25H2 has a download; other
   releases need `--iso <path>`. Unpacking the drivers needs `xz`.
@@ -403,7 +407,7 @@ doing anything, and carry on past a failure (exit status 1 if any failed). Every
 
 | Command | Description |
 | --- | --- |
-| `agentpc image pull <image>` | Download a published image, e.g. `ubuntu`, `ubuntu-22.04`, `ubuntu-x86apps`, `t3os`, `arch`, `arch-x86apps` or a pinned `ubuntu-24.04-YYYYMMDD` / `arch-rolling-YYYYMMDD`. Pulling again after a failure resumes, reusing the parts already verified |
+| `agentpc image pull <image>` | Download a published image, e.g. `ubuntu`, `ubuntu-22.04`, `ubuntu-x86apps`, `t3os`, `arch`, `arch-x86apps` or a pinned `ubuntu-24.04-YYYYMMDD` / `arch-rolling-YYYYMMDD`. Pulling again after a failure continues where the download stopped |
 | `agentpc image build <image> [--iso <path>]` | Build an image locally (Ubuntu ~3 min, Arch ~6 min, `ubuntu-x86apps` ~8 min, `arch-x86apps` and `t3os` ~10 min, Windows ~12 min + ISO download, macOS ~11 min + ~18 GB download; for macOS `--iso` takes a restore image, `.ipsw`). macOS on x86_64 Linux needs `--accept-apple-license`, and its `--iso` is a `BaseSystem.dmg` |
 | `agentpc image ls` (`list`) | List local images with their OS versions |
 | `agentpc image info <image>` | Version, source, build date and desktop server of an image |
@@ -422,7 +426,7 @@ doing anything, and carry on past a failure (exit status 1 if any failed). Every
 | `agentpc doctor` | Check prerequisites, with the macOS and QEMU versions (warns below macOS 15, where x86apps VMs get emulated TSO, and below QEMU 9.0; on Linux QEMU below 8.2 is a failure) |
 | `agentpc clean [-n]` | Free disk space: downloads fetched again when needed (ISOs, cloud images, macOS restore images, the ~830 MB Arch Linux ARM tarball), leftovers of interrupted builds, pulls or checkpoints, and other versions' TSO libraries. Never touches images or VMs, and keeps what a running build, pull or push uses ("kept …"); lists images no VM uses |
 | `agentpc uninstall [--keep-data] [-y]` | Remove agentpc (see [Uninstalling](#uninstalling)) |
-| `agentpc completions <shell>` | Print tab completion for bash, zsh or fish, e.g. `agentpc completions zsh > ~/.zfunc/_agentpc` |
+| `agentpc completions <shell>` | Print tab completion for bash, zsh, fish, elvish or PowerShell, e.g. `agentpc completions zsh > ~/.zfunc/_agentpc` |
 
 ## Images
 
@@ -467,7 +471,8 @@ down every hour.
 
 Microsoft serves only its current ARM64 ISOs; the older ones download from archive mirrors
 (archive.org, bobpony.com). Every ISO is checked against a pinned SHA-256, so a mirror can't
-substitute a modified file, and kept in `~/.agentpc/cache`. All are en-us; for another
+substitute a modified file, and kept in `~/.agentpc/cache`. Downloads use up to 8 connections, and building again
+after an interrupted one continues it. All are en-us; for another
 language, download it yourself and pass `--iso`.
 
 ```sh
@@ -524,6 +529,8 @@ registry-side immutable tags, a tag check and creation are not atomic.
 | `AGENTPC_APPLE_SMC_KEY` | what the file `~/.agentpc/apple-smc-key` holds | macOS on Linux only: the key itself, from your own Apple computer (see [macOS on Linux](#macos-on-linux)) |
 | `AGENTPC_IMAGE_REPO` | `ghcr.io/pawanpaudel93/agentpc` | Package for `image pull`/`push` (tagged by image name) |
 | `WIN_ISO` | an earlier download, a matching ISO in `~/Downloads`, else a download | Windows ISO used by `image build windows-…` without `--iso` |
+| `AGENTPC_MAPPED_RAM` | on for Linux, off for a Mac | `0` or `1` turns starting VMs from [saved memory kept as a file](#how-it-works) off or on. Never used for macOS VMs |
+| `AGENTPC_KEEP_RUNNING` | unset | `1` keeps VMs running when the MCP session that started them ends |
 
 Each VM gets its own ports on `127.0.0.1`, derived from its slot number `n` (an existing VM
 moves to its new ports the next time it starts):
@@ -584,6 +591,10 @@ The guest login is `agent` / `agent` for the desktop and `sudo`; SSH takes only 
   returns, agentpc deletes its own job records in the guest (`~/agentpc-bg`; on Windows also its
   `agentpc-bg-<id>` scheduled tasks), so `list_jobs` starts empty. A checkpoint of a running VM
   first has the guest flush its writes, so the copied disk holds them.
+- **One SSH login for many commands (Linux VMs).** Commands an agent runs in an Ubuntu or Arch VM share
+  a login, which saves each one its own. Before each command agentpc checks in the VM that a new login
+  would be the same, so a changed group, `/etc/environment`, limit or PAM or sshd setting counts for the
+  very next command. One idle login per VM stays open for up to 10 minutes. macOS and Windows VMs get a login per command.
 - **Snapshots stay local.** A memory snapshot depends on the Mac's chip and QEMU version, so
   only the disk is published; the snapshot is recaptured after each pull, which takes one boot. A `create`
   that finds an image without one, because its pull was cut short, takes it first (after a failed try, not for six hours). Each
@@ -599,9 +610,9 @@ The guest login is `agent` / `agent` for the desktop and `sudo`; SSH takes only 
   desktop tool call gives up after 120 s, and a viewer that won't start no longer fails a VM
   start. The browser viewer (noVNC) is downloaded against a pinned checksum.
 - **Image distribution.** Ubuntu and Arch images are OCI artifacts on GitHub Container Registry: a
-  compressed qcow2 split into 64 MB parts, downloaded in parallel and checksum-verified. A pull
-  checks free disk space first; an interrupted one keeps its verified parts, and pulling again
-  resumes from them. Every layer and the image config are checked against their manifest
+  compressed qcow2 split into 64 MB parts, downloaded ten at a time and checksum-verified. A pull
+  checks free disk space first. A dropped connection continues where its part stopped, and so does
+  pulling again after an interrupted download. Every layer and the image config are checked against their manifest
   digest and size, and the joined disk must pass `qemu-img check` before it replaces the
   current image.
 - **Pinned downloads.** What an image build fetches is pinned and verified: FEX by tag and
@@ -638,7 +649,7 @@ The guest login is `agent` / `agent` for the desktop and `sudo`; SSH takes only 
   disk layout, newer kernel and network watchdog, and its install ping is off.
 - **Agent-ready guests.** Each time a snapshot is captured, a prepare script turns off what
   interrupts unattended work (Windows SmartScreen, updates, first-run and tip pop-ups; Ubuntu's
-  background apt jobs; Arch's pacman timers; macOS's automatic updates, security ones
+  background apt jobs and SSH welcome text; Arch's pacman timers; macOS's automatic updates, security ones
   included, and its screen lock) and installs Google Chrome on Ubuntu for
   cua-driver's browser tools (Arch's image ships Chromium).
 
@@ -660,6 +671,10 @@ The guest login is `agent` / `agent` for the desktop and `sudo`; SSH takes only 
   server started by an older agentpc doesn't know them. Before going back to a version without
   macOS support, delete the macOS VMs and images (`agentpc rm`, `agentpc image rm`): it can't
   read them.
+- **`checkpoint` is refused because the VM's disk files are being merged** (Linux on ext4, a slow disk
+  or much data): the VM runs on; try again in a few minutes.
+- **Going back to agentpc 0.2.1 or older on ext4:** it can't make a VM from a checkpoint that a newer
+  one took there (`create --from`). Restoring and everything else on such VMs works.
 - **`agentpc update` can't write to its directory** (e.g. a root-owned `/usr/local/bin`): run
   `sudo agentpc update`, or reinstall there with `AGENTPC_INSTALL_DIR=<dir>`.
 
@@ -795,8 +810,7 @@ macOS on ARM64 Linux isn't supported.
 on Ubuntu 26.04 that adds [T3 Code](https://t3.codes), Claude Code, Codex, common dev tools and a
 private screen for each agent session. The `t3os` image has it on agentpc's Ubuntu, so you can use it
 without a spare PC (`agentpc create t3os`, or `create_vm` with `os: "t3os"`). It is an early alpha,
-and agentpc is not affiliated with it.
-It comes with the next agentpc release: 0.2.1 doesn't have it yet.
+and agentpc is not affiliated with it. It needs an agentpc newer than 0.2.1.
 
 - **Sign in** in the VM: `claude auth login`, `codex login --device-auth`, `gh auth login`.
 - **T3 Code** is installed but not started, because its first start makes the identity and secrets

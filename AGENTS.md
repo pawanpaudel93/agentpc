@@ -107,7 +107,7 @@ the command's own exit code is known to be 0.
 Foreground exit codes are what SSH sees, the low 8 bits (on Windows `exit -1` and `exit 511` read 255).
 Background jobs keep the code their wrapper recorded.
 
-On Linux, commands share an SSH login while a new one would give them the same: a changed group,
+In Linux VMs, commands share an SSH login while a new one would give them the same: a changed group,
 `/etc/environment`, limit or PAM or sshd setting counts for the very next command. Only a PAM or sshd
 setup file edited in place with its old date kept goes unnoticed, until the next login.
 
