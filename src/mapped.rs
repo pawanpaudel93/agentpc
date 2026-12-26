@@ -1,12 +1,15 @@
-//! Saved memory as a file that QEMU maps instead of reading.
+//! Saved memory as a file that is quicker to start from than QEMU's own.
 //!
 //! A saved VM (an image's snapshot, a checkpoint) is a `state` file: one stream of its memory
-//! and devices, which QEMU reads to the end before the VM runs, into memory of that VM's own.
-//! `derive` splits it into two files next to it: the memory as it lies in the VM (`state.ram`)
-//! and the same stream without that memory (`state.device`). A VM started from those maps the
-//! memory copy-on-write: it runs at once, reads a page when it uses it, and has only the pages it
-//! wrote for itself. All others are the file's, which the VMs share in the computer's file cache.
-//! QEMU opens the file read-only, so no VM can change it.
+//! and devices, which QEMU reads to the end, on one thread, before the VM runs. `derive` splits it
+//! into two files next to it: the memory as it lies in the VM (`state.ram`) and the same stream
+//! without that memory (`state.device`). QEMU maps the first copy-on-write, and `hugemem.c`,
+//! loaded into it, copies the file into huge pages with several threads (`copy_threads`).
+//!
+//! Where that much memory isn't free, the VM runs on the mapped file: it reads a page when it uses
+//! it, and has only the pages it wrote for itself; all others are the file's, which the VMs share
+//! in the computer's file cache. That is slower (every small page costs the VM an exit to the
+//! hypervisor) but not as slow as swapping. QEMU opens the file read-only, so no VM can change it.
 //!
 //! The stream is split here rather than by a QEMU that loads and saves it: one that never ran
 //! the VM saves the time since its own start as the guest's clock (`kvmclock_pre_save`).
@@ -136,6 +139,28 @@ pub fn memory_args(arch: Arch, memory_gb: u32, ram: &Path) -> Vec<String> {
     ]
 }
 
+/// Memory that copying a pair's leaves free, for the VM to grow and for everything else.
+const SPARE_MEMORY: u64 = 1 << 30;
+
+/// More threads than this copy no faster.
+const MOST_THREADS: usize = 8;
+
+/// How many threads should copy the memory file `ram` into a VM's own memory. None if there isn't
+/// enough free: the VM then runs on the mapped file. VMs that start at the same moment all see the
+/// same memory free, and may together take more than there is, as they would by reading the state.
+pub fn copy_threads(ram: &Path) -> Option<usize> {
+    let data = std::fs::metadata(ram).ok()?.blocks() * 512;
+    fits(data, crate::host::memory_available()).then(|| {
+        std::thread::available_parallelism()
+            .map_or(1, |n| n.get())
+            .min(MOST_THREADS)
+    })
+}
+
+fn fits(data: u64, available: Option<u64>) -> bool {
+    available.is_none_or(|free| free >= data + SPARE_MEMORY)
+}
+
 /// A saved VM to derive a pair for.
 struct Source {
     state: PathBuf,
@@ -187,7 +212,7 @@ pub fn derive_for_image(image: &Image) {
     }
     log!("preparing the snapshot's memory for faster starts");
     if let Err(e) = derive(&Source::image(image), true) {
-        log!("{image}: its VMs will read their memory instead of mapping it ({e:#})");
+        log!("{image}: QEMU will read its VMs' memory itself, which is slower ({e:#})");
     }
 }
 
@@ -1048,6 +1073,15 @@ mod tests {
         let tmp = |n: std::ffi::OsString| n.to_string_lossy().ends_with(".tmp");
         assert!(!names.map(|e| e.file_name()).any(tmp));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn memory_is_copied_only_where_it_leaves_room() {
+        const GB: u64 = 1 << 30;
+        assert!(fits(2 * GB, Some(3 * GB)));
+        assert!(!fits(2 * GB, Some(3 * GB - 1)));
+        assert!(fits(2 * GB, None), "as QEMU would read it");
+        assert_eq!(copy_threads(Path::new("/nonexistent")), None);
     }
 
     #[test]

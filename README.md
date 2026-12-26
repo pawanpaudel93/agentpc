@@ -551,15 +551,17 @@ The guest login is `agent` / `agent` for the desktop and `sudo`; SSH takes only 
   until the desktop and its control server are running, and saves the VM's memory. New VMs
   resume from that saved state instead of booting (~1 s / ~4 s instead of ~15 s / ~25 s). A
   `start` after `stop` is a normal boot; `reset` resumes a fresh copy again.
-- **Shared memory between VMs (Linux).** The saved memory is also kept as a file that new VMs map
-  copy-on-write instead of reading: a VM runs at once and takes only the memory it changes, and the
-  rest is shared by all VMs of the image. That file takes disk space about equal to the memory in use
-  (1–4 GB) per image, and per checkpoint once it has been restored; it is made with the snapshot, or in
-  the background after the first VM that lacks it. Without it (little disk space, a VM of another
-  size, a damaged file) VMs read their memory as before. Linux gives a mapped file no huge pages, so
-  a small library loaded into QEMU (`src/hugemem.c`) puts ordinary memory where the file is empty,
-  and what a VM starts later mostly runs from there. A VM reads the file for as long as it runs, so
-  the disk that holds `~/.agentpc` has to stay there. `AGENTPC_MAPPED_RAM=0` turns this off. On a Mac it is off, as it hasn't been tried there; `AGENTPC_MAPPED_RAM=1` turns it on.
+- **Saved memory as a file (Linux).** The saved memory is also kept as a plain file, which a small
+  library loaded into QEMU (`src/hugemem.c`) copies into the new VM with several threads, where QEMU
+  alone would read it with one. If less memory is free than that takes (plus 1 GB), the VM maps the file
+  copy-on-write instead: it takes only the memory it changes and shares the rest with the other VMs
+  of the image, but it is slower, as each small piece costs a page fault at its first use. The file takes disk
+  space about equal to the memory in use (1–4 GB) per image, and per checkpoint once it has been
+  restored; it is made with the snapshot, or in the background after the first VM that lacks it.
+  Without it (little disk space, a VM of another size, a damaged file) QEMU reads the memory
+  itself. A VM that maps the file needs it for as long as it runs, so the disk that holds
+  `~/.agentpc` has to stay there. `AGENTPC_MAPPED_RAM=0` turns all this off. On a Mac it is off, as it
+  hasn't been tried there; `AGENTPC_MAPPED_RAM=1` turns it on.
 - **Checkpoints.** A checkpoint pauses the VM for a few seconds, writes its memory to a file
   and clones its disk (a copy-on-write clone on APFS, Btrfs and XFS, so it costs nothing until the
   VM writes more). On ext4, which can't share blocks between files, the disk file is frozen as a

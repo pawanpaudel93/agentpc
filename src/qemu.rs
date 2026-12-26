@@ -202,8 +202,11 @@ fn write_library(path: PathBuf, library: &[u8]) -> Result<PathBuf> {
     Ok(path)
 }
 
+/// Tells `HUGEMEM` to copy the file, and with how many threads.
+const COPY_MEMORY: &str = "AGENTPC_COPY_MEMORY";
+
 /// src/hugemem.c, built by build.rs: injected into a QEMU that maps the VM's memory from a file,
-/// it lets Linux give the VM huge pages where that file is empty.
+/// it copies that file into huge pages, or has them at least where it is empty.
 #[cfg(target_os = "linux")]
 const HUGEMEM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/hugemem.so"));
 /// macOS gives QEMU no huge pages, so there are none to lose.
@@ -331,7 +334,13 @@ pub fn start_resumed(inst: &Instance, state: &Path) -> Result<()> {
     // and the other way is still open.
     let pair = crate::mapped::enabled(inst.os)
         .then(|| crate::mapped::pair(state, inst.size().0))
-        .flatten();
+        .flatten()
+        // Without the library, reading the state is faster than running on the mapped file.
+        .filter(|p| {
+            crate::host::MACOS
+                || preload(&hugemem_path(), None).is_some()
+                || crate::mapped::copy_threads(&p.ram).is_none()
+        });
     // A start can fail for reasons of its own (a port taken, say), which say nothing of the pair.
     let mut started = false;
     let mapped = pair.map(|pair| load(inst, state, Some(&pair), &mut started));
@@ -685,11 +694,17 @@ fn launch(
             Err(e) => log!("{}: no hardware TSO ({e:#})", inst.name),
         }
     }
-    if !crate::host::MACOS && incoming.is_some_and(|i| i.pair.is_some()) {
+    if let Some(pair) = incoming
+        .and_then(|i| i.pair)
+        .filter(|_| !crate::host::MACOS)
+    {
         match write_library(hugemem_path(), HUGEMEM) {
             Ok(lib) => {
                 if let Some(all) = preload(&lib, std::env::var_os("LD_PRELOAD")) {
                     cmd.env("LD_PRELOAD", all);
+                }
+                if let Some(threads) = crate::mapped::copy_threads(&pair.ram) {
+                    cmd.env(COPY_MEMORY, threads.to_string());
                 }
             }
             Err(e) => log!("{}: small memory pages only ({e:#})", inst.name),
@@ -808,14 +823,16 @@ fn spawn(inst: &Instance, mut cmd: Command, limit: Duration) -> Result<()> {
     // Reap it when it exits so a long-lived parent (the MCP server) keeps no zombie,
     // which would still look alive to kill(pid, 0).
     std::thread::spawn(move || child.wait());
-    set_vnc_password(inst, socket);
+    let copies = cmd.get_envs().any(|(name, _)| name == COPY_MEMORY);
+    let greeting = if copies { COPY_LIMIT } else { QMP_LIMIT };
+    set_vnc_password(inst, socket, greeting);
     Ok(())
 }
 
 /// Apply this VM's stored VNC password over QMP (VNC was started with password=on, so it
 /// rejects connections until this runs). Best-effort: a failure only affects the viewer,
 /// and the password never reaches the log.
-fn set_vnc_password(inst: &Instance, socket: UnixStream) {
+fn set_vnc_password(inst: &Instance, socket: UnixStream, greeting: Duration) {
     let Ok(pass) = inst.ensure_vnc_password() else {
         log!(
             "{}: could not set a VNC password; viewer may be unavailable",
@@ -823,7 +840,7 @@ fn set_vnc_password(inst: &Instance, socket: UnixStream) {
         );
         return;
     };
-    if Qmp::over(socket)
+    if Qmp::over(socket, greeting)
         .and_then(|mut q| {
             q.execute(
                 "set_password",
@@ -1061,6 +1078,13 @@ pub fn resume_if_paused(inst: &Instance) {
     }
 }
 
+/// How long QEMU may take to answer.
+const QMP_LIMIT: Duration = Duration::from_secs(60);
+
+/// The same for its first answer when it copies the VM's memory first: a big one from a slow disk
+/// takes minutes.
+const COPY_LIMIT: Duration = Duration::from_secs(300);
+
 pub struct Qmp {
     reader: BufReader<UnixStream>,
     writer: UnixStream,
@@ -1071,17 +1095,19 @@ impl Qmp {
     pub fn connect(inst: &Instance) -> Result<Self> {
         let stream = UnixStream::connect(inst.qmp_socket())
             .with_context(|| format!("connect QMP for {}", inst.name))?;
-        Self::over(stream)
+        Self::over(stream, QMP_LIMIT)
     }
 
-    fn over(stream: UnixStream) -> Result<Self> {
-        stream.set_read_timeout(Some(Duration::from_secs(60)))?;
+    /// `greeting`: how long QEMU may take to say its first word.
+    fn over(stream: UnixStream, greeting: Duration) -> Result<Self> {
+        stream.set_read_timeout(Some(greeting))?;
         let mut q = Self {
             reader: BufReader::new(stream.try_clone()?),
             writer: stream,
             deadline: None,
         };
         q.read_msg()?; // greeting
+        q.writer.set_read_timeout(Some(QMP_LIMIT))?;
         q.execute("qmp_capabilities", None)?;
         Ok(q)
     }
@@ -1309,7 +1335,7 @@ mod tests {
             file.write_all_at(&[7; 4096], at).unwrap();
         }
         drop(file);
-        let run = |lib: &Path| {
+        let run = |lib: &Path, threads: &str| {
             let out = Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
@@ -1318,6 +1344,7 @@ mod tests {
                 ])
                 .env(PRELOADED, &ram)
                 .env("LD_PRELOAD", preload(lib, None).unwrap())
+                .env(super::COPY_MEMORY, threads)
                 .output()
                 .unwrap();
             let said = String::from_utf8_lossy(&out.stdout).into_owned();
@@ -1325,9 +1352,13 @@ mod tests {
             said
         };
         // 2 to 6 MiB, and 8 MiB to the last huge page. None in a file opened for writing.
-        assert!(run(&lib).contains("anonymous: [4, 1014] then []"));
+        assert!(run(&lib, "").contains("anonymous: [4, 1014] then []"));
+        // Copied: nothing is the file's any more.
+        for threads in ["1", "3", "99"] {
+            assert!(run(&lib, threads).contains("anonymous: [1024] then []"));
+        }
         // A loader that can't load it goes on without: all is the file's.
-        assert!(run(&dir.join("none.so")).contains("anonymous: [] then []"));
+        assert!(run(&dir.join("none.so"), "2").contains("anonymous: [] then []"));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

@@ -406,7 +406,7 @@ that act, it is marked destructive, and driver updates inside a VM stay blocked.
 - Commits follow Conventional Commits: `feat:`, `fix:`, `docs:`, `refactor:`, `test:`,
   `ci:` or `chore:`, then a short imperative subject; add a brief bullet body only if needed.
 - Rust, single binary `agentpc` (CLI + MCP server). `src/main.rs` is the CLI; modules:
-  `instance` (VMs, images, on-disk layout), `qemu`, `mapped` (a saved VM's memory as a file its QEMU maps; `src/hugemem.c`, built by `build.rs`, is loaded into that QEMU to keep huge pages), `vz` (macOS VMs, see below), `ops` (lifecycle),
+  `instance` (VMs, images, on-disk layout), `qemu`, `mapped` (a saved VM's memory as a file; `src/hugemem.c`, built by `build.rs`, is loaded into QEMU to copy it into huge pages, or to map it when memory is short), `vz` (macOS VMs, see below), `ops` (lifecycle),
   `guest` (guest scripts for the checkpoint flush, job-record cleanup and each start's settings),
   `shared_ssh` (the SSH connections a Linux VM's commands share: each command first checks in the
   VM that a new login would be the same, so a group added by one is still visible to the next, and

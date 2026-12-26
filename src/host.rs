@@ -631,9 +631,19 @@ fn usable_firmware(arch: Arch, d: &Value) -> Option<Firmware> {
 
 /// `MemTotal` in `/proc/meminfo`, in bytes.
 pub fn meminfo_total(meminfo: &str) -> Option<u64> {
+    meminfo_bytes(meminfo, "MemTotal:")
+}
+
+/// Bytes that programs can still get without swapping. None where Linux doesn't say (a Mac).
+pub fn memory_available() -> Option<u64> {
+    let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
+    meminfo_bytes(&meminfo, "MemAvailable:")
+}
+
+fn meminfo_bytes(meminfo: &str, name: &str) -> Option<u64> {
     let kb: u64 = meminfo
         .lines()
-        .find_map(|l| l.strip_prefix("MemTotal:"))?
+        .find_map(|l| l.strip_prefix(name))?
         .trim()
         .strip_suffix("kB")?
         .trim()
@@ -851,6 +861,7 @@ mod tests {
     fn total_memory_is_read_from_meminfo() {
         let text = "MemTotal:       16303428 kB\nMemFree:         8000000 kB\n";
         assert_eq!(meminfo_total(text), Some(16_303_428 * 1024));
+        assert_eq!(meminfo_bytes(text, "MemFree:"), Some(8_000_000 * 1024));
         assert_eq!(meminfo_total("MemFree: 1 kB\n"), None);
     }
 
