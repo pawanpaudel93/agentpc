@@ -1218,6 +1218,9 @@ pub fn create(
     precheck(image, name, memory, cpus)?;
     if !image.exists() {
         provision_image(image)?;
+    } else if crate::image::unfinished(image) {
+        log!("finishing the setup of the downloaded {image} image");
+        crate::image::snapshot(image)?;
     }
     let (inst, _instance_lock) = reserve(image, name, memory, cpus, offline)?;
     fill_or_discard(&inst, || {

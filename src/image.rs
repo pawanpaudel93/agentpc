@@ -474,9 +474,10 @@ fn scratch_clone(image: &Image) -> Result<BuildGuard> {
     Ok(guard)
 }
 
-/// Write a t3os image's disk, compressed, to `to` without Claude Code and Chrome, whose licenses
-/// don't allow sharing copies: like t3os, each computer gets them from their makers. The guest
-/// setup installs them again where the image is pulled.
+/// Write a t3os image's disk, compressed, to `to` without Claude Code and Chrome (also the one
+/// Playwright downloads as its Chromium), whose licenses don't allow sharing copies: like t3os,
+/// each computer gets them from their makers. The guest setup installs them again where the
+/// image is pulled.
 pub(crate) fn write_t3os_for_push(image: &Image, to: &Path) -> Result<()> {
     let guard = scratch_clone(image)?;
     let inst = &guard.inst;
@@ -487,8 +488,11 @@ pub(crate) fn write_t3os_for_push(image: &Image, to: &Path) -> Result<()> {
     run_guest_script(
         inst,
         "set -eu\ncd /home/agent\n\
+         # Its hourly update would download Claude Code again.\n\
+         runuser -u agent -- env XDG_RUNTIME_DIR=/run/user/$(id -u agent) \
+         systemctl --user stop t3os-update-agents.timer t3os-update-agents.service\n\
          apt-get -o DPkg::Lock::Timeout=300 remove -y -q --allow-change-held-packages google-chrome-stable >/dev/null\n\
-         rm -rf .local/bin/claude .local/share/claude .local/state/claude .cache/claude\n\
+         rm -rf .local/bin/claude .local/share/claude .local/state/claude .cache/claude .cache/ms-playwright\n\
          sync\nfstrim /\n",
         "push",
     )?;
@@ -559,6 +563,22 @@ fn base_is_baked(image: &Image) -> bool {
 /// An image info's base was baked with guest setup `id` (never when it doesn't say).
 fn baked_with(info: &ImageInfo, id: &str) -> bool {
     !info.base_guest_scripts.is_empty() && info.base_guest_scripts == id
+}
+
+/// The info published with a pushed image. A t3os one says that its disk lacks the guest setup,
+/// so a pull applies it: that installs what `write_t3os_for_push` left out.
+pub(crate) fn published_info(image: &Image, info: &ImageInfo) -> ImageInfo {
+    let mut info = info.clone();
+    if image.t3os() {
+        info.base_guest_scripts.clear();
+    }
+    info
+}
+
+/// Whether a pulled t3os image was never set up here (the setup failed or was interrupted), so
+/// its disk still lacks what the published copy leaves out.
+pub(crate) fn unfinished(image: &Image) -> bool {
+    image.t3os() && read_info(image).is_none_or(|i| i.base_guest_scripts.is_empty())
 }
 
 /// `snapshot`, for a caller already holding the image lock.
@@ -1191,7 +1211,7 @@ pub struct ImageInfo {
 }
 
 /// A fingerprint of the scripts a snapshot runs in an image's guest (`prepare.*`, `x86apps.sh`
-/// with its FEX patch on x86apps images and `t3os.sh` on t3os ones), as embedded in this binary. Each
+/// with its FEX patch on x86apps images), as embedded in this binary. Each
 /// snapshot records it, so an image whose guest fixes predate this agentpc can say so.
 pub fn guest_scripts_id(image: &Image) -> String {
     use sha2::{Digest, Sha256};
@@ -1210,9 +1230,6 @@ pub fn guest_scripts_id(image: &Image) -> String {
         }
     }
     h.update(prepare_script(image.os));
-    if image.t3os() {
-        h.update(UBUNTU_T3OS);
-    }
     h.finalize()[..8]
         .iter()
         .map(|b| format!("{b:02x}"))
@@ -1220,14 +1237,19 @@ pub fn guest_scripts_id(image: &Image) -> String {
 }
 
 /// A fingerprint of what only a build installs: the first-boot setup (cloud-init, the Arch
-/// build script, Windows' unattended setup) and the desktop-control server's version. A
+/// build script, Windows' unattended setup, `t3os.sh`) and the desktop-control server's version. A
 /// snapshot can't apply changes to these; a rebuild (or a newer pull) can.
 pub fn base_setup_id(image: &Image) -> String {
     use sha2::{Digest, Sha256};
     let mut h = Sha256::new();
     h.update(CUA_DRIVER_VERSION);
     match image.os {
-        Os::Ubuntu => h.update(ubuntu_user_data(Arch::HOST)),
+        Os::Ubuntu => {
+            h.update(ubuntu_user_data(Arch::HOST));
+            if image.t3os() {
+                h.update(UBUNTU_T3OS);
+            }
+        }
         Os::Arch => h.update(arch_build(Arch::HOST)),
         Os::Macos => {
             h.update(macos_setup(Arch::HOST));
@@ -1260,7 +1282,7 @@ pub fn outdated(image: &Image) -> Option<String> {
             format!(
                 "a newer one: {} image pull {}",
                 crate::setup::cmd_name(),
-                image.os
+                image.rolling()
             )
         } else {
             format!(
@@ -2543,6 +2565,35 @@ mod tests {
         // It travels with the image's config (push and pull serialize ImageInfo).
         let back: ImageInfo = serde_json::from_slice(&serde_json::to_vec(&info).unwrap()).unwrap();
         assert!(baked_with(&back, "aa"));
+    }
+
+    #[test]
+    fn a_published_t3os_image_is_set_up_where_it_is_pulled() {
+        use super::{ImageInfo, baked_with, guest_scripts_id, published_info};
+        for (name, baked) in [
+            ("t3os", false),
+            ("t3os-20261225", false),
+            ("ubuntu-26.04", true),
+        ] {
+            let image: super::Image = name.parse().unwrap();
+            let id = guest_scripts_id(&image);
+            let info = ImageInfo {
+                base_guest_scripts: id.clone(),
+                ..Default::default()
+            };
+            assert_eq!(
+                baked_with(&published_info(&image, &info), &id),
+                baked,
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_changed_t3os_setup_asks_for_a_new_image() {
+        let id = |name: &str| super::base_setup_id(&name.parse().unwrap());
+        assert_ne!(id("t3os"), id("ubuntu-26.04"));
+        assert_eq!(id("t3os"), id("t3os-20261225"));
     }
 
     #[test]

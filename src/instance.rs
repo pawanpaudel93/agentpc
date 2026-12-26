@@ -304,6 +304,14 @@ impl Image {
         is_pinned(&self.version)
     }
 
+    /// The image a dated build is one of (`ubuntu-26.04-t3os` for `ubuntu-26.04-t3os-20261225`).
+    pub fn rolling(&self) -> Self {
+        Self {
+            os: self.os,
+            version: unpinned(&self.version).into(),
+        }
+    }
+
     /// The OS release the image installs: its version up to the x86apps or t3os variant, if any.
     pub fn release(&self) -> &str {
         [X86_APPS, T3OS]
@@ -1493,6 +1501,7 @@ mod tests {
         let i: Image = "t3os-20261225".parse().unwrap();
         assert_eq!(i.to_string(), "ubuntu-26.04-t3os-20261225");
         assert!(i.t3os() && i.pinned());
+        assert_eq!(i.rolling().to_string(), "ubuntu-26.04-t3os");
         let i: Image = "ubuntu-26.04".parse().unwrap();
         assert_eq!((i.t3os(), i.default_size()), (false, (4, 4)));
         for bad in [

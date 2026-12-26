@@ -133,11 +133,8 @@ pub fn push(image: &Image) -> Result<()> {
         info.built = crate::instance::local_date();
         image::write_info(image, &info)?;
     }
-    if image.t3os() {
-        // So a pull applies the guest setup to this disk, which installs what was left out.
-        info.base_guest_scripts.clear();
-    }
-    std::fs::write(work.join("config.json"), serde_json::to_vec(&info)?)?;
+    let published = image::published_info(image, &info);
+    std::fs::write(work.join("config.json"), serde_json::to_vec(&published)?)?;
     drop(image_lock);
 
     let mut parts: Vec<String> = std::fs::read_dir(&work)?

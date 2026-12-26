@@ -2,24 +2,23 @@
 # t3os (https://github.com/pingdotgg/t3os) for `ubuntu-26.04-t3os` images: T3 Code, Claude Code,
 # Codex, dev tools and a private screen per agent session. Applied (as root) whenever the image's
 # snapshot is captured, after prepare.sh, whose Chrome (which Google also has for ARM64) t3os
-# keeps. Idempotent.
+# keeps. t3os itself is set up once, when the image is built.
 #
 # This follows t3os's own setup (its docs/setup-by-hand.md) with its newest release: build.sh,
 # late.sh, t3os-firstboot and desktop.sh, but in agentpc's Ubuntu 26.04 instead of from a USB
 # stick, which would erase a disk and exists only for x86_64. So a new release needs a new build of the
 # image and no change here. Changes to t3os's files are few, and don't depend on their exact text.
+# An existing image keeps its release: t3os doesn't support running its setup on a finished system.
 #
 # Left out, because it is for a PC: the disk layout, the newer kernel, the network watchdog and the
 # install ping. Left to each VM, because all VMs of the image would share them: the identity and
-# secrets of T3 Code and Tailscale, and Claude Code's ids.
+# secrets of T3 Code and Tailscale, and the ids of Claude Code and Codex.
 set -eu
 export DEBIAN_FRONTEND=noninteractive
 
 stamp=/var/lib/agentpc/t3os
 state=/var/lib/t3os
 releases=https://github.com/pingdotgg/t3os/releases/latest/download
-# A changed script is applied to an existing image too, with the t3os release of that day.
-want=$(sha256sum "$0" | cut -d' ' -f1)
 
 # Output goes to a log; on failure its tail goes to stderr, which agentpc shows.
 run() {
@@ -32,7 +31,7 @@ as_agent() {
         PATH="$work/bin:/home/agent/.local/bin:$PATH" "$@"
 }
 
-if [ "$(cat "$stamp" 2>/dev/null)" != "$want" ]; then
+if [ ! -e "$stamp" ]; then
     # Not in /tmp: in Ubuntu 26.04 that is memory.
     work=$(mktemp -d /var/tmp/agentpc-t3os.XXXXXX)
     trap 'rm -rf "$work" /target /cdrom/t3os' EXIT
@@ -45,10 +44,10 @@ if [ "$(cat "$stamp" 2>/dev/null)" != "$want" ]; then
     curl -fsSL --retry 5 "$releases/t3os.tar.gz" | tar -xz -C "$work"
     src=$work/t3os
     # t3os downloads these tools as x86_64 programs if they are missing, and takes no other
-    # processor. For ARM64, Ubuntu has them.
+    # processor. For ARM64, Ubuntu has them, and this `uname` lets the script get to the others.
     if [ "$(uname -m)" != x86_64 ]; then
         apt-get -o DPkg::Lock::Timeout=300 install -y -q git-delta lazygit just tokei yt-dlp cloc tig >/dev/null
-        sed -i 's/"$(uname -m)" != "x86_64"/1 == 0/' "$src/stick/install-linux-user.sh"
+        sed -i '1a uname() { [ "$*" = -m ] && echo x86_64 || command uname "$@"; }' "$src/stick/install-linux-user.sh"
     fi
     # The virtual machine's kernel stays; t3os takes one for new PCs from the next Ubuntu.
     echo 'kernel_package=linux-image-virtual' >> "$src/stick/root/usr/local/lib/t3os/packages.sh"
@@ -154,8 +153,15 @@ EOF
     apt-get clean
     fstrim -a >/dev/null 2>&1 || true
     mkdir -p "${stamp%/*}"
-    echo "$want" > "$stamp"
+    touch "$stamp"
 fi
+
+# t3os updates Claude Code and Codex each hour. Not while the image is made: that can write their
+# ids again.
+agent_systemctl() {
+    runuser -u agent -- env XDG_RUNTIME_DIR="/run/user/$(id -u agent)" systemctl --user "$@"
+}
+agent_systemctl stop t3os-update-agents.timer t3os-update-agents.service
 
 # A downloaded image comes without Claude Code and Chrome, which may not be shared (`agentpc image
 # push` leaves them out). prepare.sh installs Chrome; this is how t3os installs Claude Code.
@@ -171,15 +177,28 @@ if [ ! -x /home/agent/.local/bin/claude ]; then
     rm -f "$log"
 fi
 
-# Claude Code gives itself ids when it runs, as desktop.sh and t3os's hourly update make it do. VMs
-# would share them, so each makes its own.
+# Playwright's Chromium is Google's build too, so it is also missing there. t3os's script installs
+# what is missing; as in t3os, a failed download of this one stops nothing.
+if [ ! -d /home/agent/.cache/ms-playwright ]; then
+    runuser -l agent -c 'bash /usr/local/share/t3os/install-linux-user.sh' >/dev/null 2>&1 || true
+fi
+
+# Claude Code and Codex give themselves ids when they run, as desktop.sh, T3 Code and the update
+# make them do. VMs would share them, so each makes its own.
+rm -f /home/agent/.codex/installation_id /home/agent/.codex/*.sqlite*
 runuser -u agent -- sh -c 'cd /home/agent && umask 077 && rm -rf .claude/backups &&
     jq "del(.userID, .machineID)" .claude.json > .claude.json.new && mv .claude.json.new .claude.json'
 
-# VMs resume from what runs now, so the agent screens must be up. They wait up to 30 s for a GPU.
+# VMs resume from what runs now, so the agent screens must be up (their socket's file can be from
+# the last boot). They wait up to 30 s for a GPU.
 i=0
-until [ -S /tmp/t3os-spaces/ctl.sock ]; do
+until runuser -u agent -- t3os-space list >/dev/null 2>&1; do
     i=$((i + 1))
     [ "$i" -le 240 ] || { echo "t3os: the agent screens did not start" >&2; exit 1; }
     sleep 1
 done
+
+# Its next update is at the next full hour, as if it had just run.
+runuser -u agent -- sh -c 'd=/home/agent/.local/share/systemd/timers
+    mkdir -p "$d" && touch "$d/stamp-t3os-update-agents.timer"'
+agent_systemctl start t3os-update-agents.timer
