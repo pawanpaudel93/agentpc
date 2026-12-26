@@ -1216,11 +1216,8 @@ pub fn create(
     // Checked before a download or build that can take minutes; rechecked below for races.
     Instance::check_size(memory, cpus)?;
     precheck(image, name, memory, cpus)?;
-    if !image.exists() {
+    if !image.exists() || crate::image::unfinished(image) {
         provision_image(image)?;
-    } else if crate::image::unfinished(image) {
-        log!("finishing the setup of the downloaded {image} image");
-        crate::image::snapshot(image)?;
     }
     let (inst, _instance_lock) = reserve(image, name, memory, cpus, offline)?;
     fill_or_discard(&inst, || {
@@ -1577,6 +1574,10 @@ fn provision_image(image: &Image) -> Result<()> {
 pub(crate) fn fetch_image_locked(image: &Image) -> Result<()> {
     // Another create may have fetched it while this one waited for the lock.
     if image.exists() {
+        if crate::image::unfinished(image) {
+            log!("finishing the setup of the downloaded {image} image");
+            return crate::image::snapshot_locked(image);
+        }
         return Ok(());
     }
     crate::image::check_variant(image, Arch::HOST)?;
