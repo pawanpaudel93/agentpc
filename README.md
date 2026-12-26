@@ -70,7 +70,7 @@ computer agentpc runs on, whichever it is.
 | OS | A macOS version QEMU supports: the current one and, for up to two years, the previous one (tested on macOS 15) |
 | Runtime | [QEMU](https://www.qemu.org) from Homebrew (the installer handles it, installing Homebrew too if needed) |
 | Memory | 4 GB per running Ubuntu or Arch VM, 8 GB per running Windows, macOS or t3os VM |
-| Disk | up to ~10 GB per Ubuntu or Arch image, ~30 GB per Windows image, ~23 GB per macOS image (each including its snapshot); a t3os build needs ~40 GB free; a macOS build needs ~70 GB free, ~18 GB of it for the download, which stays in the cache, on an APFS volume |
+| Disk | up to ~10 GB per Ubuntu or Arch image, ~30 GB per Windows image, ~23 GB per macOS image (each including its snapshot); a t3os build needs ~40 GB free; a macOS build needs ~70 GB free, ~18 GB of it for the download, which stays in the cache, on an APFS volume. On Linux, Ubuntu, Arch and Windows images take 1–4 GB more for [faster starts](#how-it-works) |
 
 ## Installation
 
@@ -119,6 +119,10 @@ doesn't depend on the distribution.
   XFS files share their blocks, and on ext4 a checkpoint freezes the disk's file and the VM goes on in a
   new one on top of it. There, many checkpoints or much replaced data are merged in the background later,
   which does copy ([how](#how-it-works)). File systems without either (and without hard links, such as exFAT) copy it whole.
+  agentpc 0.2.1 and older copy it whole on ext4 too, with the VM paused.
+- **Speed.** With an agentpc newer than 0.2.1 on an 8-core cloud computer with KVM (itself a VM, on ext4),
+  a new Ubuntu VM was ready in 0.2 to 0.3 s and a Windows one in about 7 s; `run_command` in an Ubuntu VM
+  answered in about 7 ms, and restoring its checkpoint took 0.3 to 0.6 s.
 - Windows images are built from the ISO for the computer's processor type: `agentpc image build
   windows` downloads Microsoft's x64 or ARM64 one. On x86_64 only 25H2 has a download; other
   releases need `--iso <path>`. Unpacking the drivers needs `xz`.
@@ -467,7 +471,8 @@ down every hour.
 
 Microsoft serves only its current ARM64 ISOs; the older ones download from archive mirrors
 (archive.org, bobpony.com). Every ISO is checked against a pinned SHA-256, so a mirror can't
-substitute a modified file, and kept in `~/.agentpc/cache`. All are en-us; for another
+substitute a modified file, and kept in `~/.agentpc/cache`. Downloads use up to 8 connections, and building again
+after an interrupted one continues it. All are en-us; for another
 language, download it yourself and pass `--iso`.
 
 ```sh
@@ -524,6 +529,7 @@ registry-side immutable tags, a tag check and creation are not atomic.
 | `AGENTPC_APPLE_SMC_KEY` | what the file `~/.agentpc/apple-smc-key` holds | macOS on Linux only: the key itself, from your own Apple computer (see [macOS on Linux](#macos-on-linux)) |
 | `AGENTPC_IMAGE_REPO` | `ghcr.io/pawanpaudel93/agentpc` | Package for `image pull`/`push` (tagged by image name) |
 | `WIN_ISO` | an earlier download, a matching ISO in `~/Downloads`, else a download | Windows ISO used by `image build windows-…` without `--iso` |
+| `AGENTPC_MAPPED_RAM` | on for Linux, off for a Mac | `0` or `1` turns starting VMs from [saved memory kept as a file](#how-it-works) off or on. Never used for macOS VMs |
 | `AGENTPC_KEEP_RUNNING` | unset | `1` keeps VMs running when the MCP session that started them ends |
 
 Each VM gets its own ports on `127.0.0.1`, derived from its slot number `n` (an existing VM
@@ -585,6 +591,10 @@ The guest login is `agent` / `agent` for the desktop and `sudo`; SSH takes only 
   returns, agentpc deletes its own job records in the guest (`~/agentpc-bg`; on Windows also its
   `agentpc-bg-<id>` scheduled tasks), so `list_jobs` starts empty. A checkpoint of a running VM
   first has the guest flush its writes, so the copied disk holds them.
+- **One SSH login for many commands (Linux VMs).** Commands an agent runs in an Ubuntu or Arch VM share
+  a login, which saves each one its own. Before each command agentpc checks in the VM that a new login
+  would be the same, so a changed group, `/etc/environment`, limit or PAM or sshd setting counts for the
+  very next command. One idle login per VM stays open for up to 10 minutes. macOS and Windows VMs get a login per command.
 - **Snapshots stay local.** A memory snapshot depends on the Mac's chip and QEMU version, so
   only the disk is published; the snapshot is recaptured after each pull, which takes one boot. A `create`
   that finds an image without one, because its pull was cut short, takes it first (after a failed try, not for six hours). Each
@@ -661,6 +671,10 @@ The guest login is `agent` / `agent` for the desktop and `sudo`; SSH takes only 
   server started by an older agentpc doesn't know them. Before going back to a version without
   macOS support, delete the macOS VMs and images (`agentpc rm`, `agentpc image rm`): it can't
   read them.
+- **`checkpoint` is refused because the VM's disk files are being merged** (Linux on ext4, a slow disk
+  or much data): the VM runs on; try again in a few minutes.
+- **Going back to agentpc 0.2.1 or older on ext4:** it can't make a VM from a checkpoint that a newer
+  one took there (`create --from`). Restoring and everything else on such VMs works.
 - **`agentpc update` can't write to its directory** (e.g. a root-owned `/usr/local/bin`): run
   `sudo agentpc update`, or reinstall there with `AGENTPC_INSTALL_DIR=<dir>`.
 

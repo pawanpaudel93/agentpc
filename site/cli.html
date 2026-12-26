@@ -198,7 +198,8 @@
             <p>
               A checkpoint of a running VM takes disk space about equal to the memory in use (3–4 GB for
               Windows). The disk itself is a copy-on-write clone on APFS, Btrfs and XFS, so it costs nothing until
-              the VM writes more; on ext4 the VM goes on in a new file on top of the frozen one, to the same effect.
+              the VM writes more; on ext4 the VM goes on in a new file on top of the frozen one, to the same effect
+              (agentpc 0.2.1 and older copy the whole disk there).
             </p>
           </section>
 
