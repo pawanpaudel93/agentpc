@@ -579,7 +579,11 @@ pub(crate) fn published_info(image: &Image, info: &ImageInfo) -> ImageInfo {
 /// Whether a pulled t3os image was never set up here (the setup failed or was interrupted), so
 /// its disk still lacks what the published copy leaves out.
 pub(crate) fn unfinished(image: &Image) -> bool {
-    image.t3os() && read_info(image).is_none_or(|i| i.base_guest_scripts.is_empty())
+    lacks_setup(image, read_info(image).as_ref())
+}
+
+fn lacks_setup(image: &Image, info: Option<&ImageInfo>) -> bool {
+    image.t3os() && info.is_none_or(|i| i.base_guest_scripts.is_empty())
 }
 
 /// `snapshot`, for a caller already holding the image lock.
@@ -2570,7 +2574,7 @@ mod tests {
 
     #[test]
     fn a_published_t3os_image_is_set_up_where_it_is_pulled() {
-        use super::{ImageInfo, baked_with, guest_scripts_id, published_info};
+        use super::{ImageInfo, baked_with, guest_scripts_id, lacks_setup, published_info};
         for (name, baked) in [
             ("t3os", false),
             ("t3os-20261225", false),
@@ -2582,11 +2586,12 @@ mod tests {
                 base_guest_scripts: id.clone(),
                 ..Default::default()
             };
-            assert_eq!(
-                baked_with(&published_info(&image, &info), &id),
-                baked,
-                "{name}"
-            );
+            let published = published_info(&image, &info);
+            assert_eq!(baked_with(&published, &id), baked, "{name}");
+            // No VM is made from the pulled copy until its setup ran (`clone_image_disk`).
+            assert_eq!(lacks_setup(&image, Some(&published)), !baked, "{name}");
+            assert_eq!(lacks_setup(&image, None), !baked, "{name}");
+            assert!(!lacks_setup(&image, Some(&info)), "{name}");
         }
     }
 

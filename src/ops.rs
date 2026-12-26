@@ -1522,9 +1522,14 @@ fn records_cleared(out: &Output) -> Result<()> {
 
 /// `clone_disk` under the image lock, so a build, pull or snapshot can't replace the files
 /// it picks and clones mid-way. Take it after `creation_lock` is dropped: builds hold the
-/// image lock and then take `creation_lock` for their scratch VM.
+/// image lock and then take `creation_lock` for their scratch VM. A pull that ran since `create`
+/// looked may have left an image that still has to be set up; the next `create` does that.
 fn clone_image_disk(inst: &Instance) -> Result<()> {
-    let _lock = crate::instance::image_lock(&inst.image)?;
+    let image = &inst.image;
+    let _lock = crate::instance::image_lock(image)?;
+    if crate::image::unfinished(image) {
+        bail!("the {image} image was just replaced and isn't set up yet; run create again");
+    }
     clone_disk(inst)
 }
 
