@@ -38,7 +38,7 @@ official ISO from Microsoft; the same goes for macOS (`agentpc image build macos
 or `arch-x86apps` (translated by FEX); on Windows, x64 apps run through Prism. On x86_64 Linux
 guests are x86_64 and run these directly. `arch` is Arch Linux ARM with
 Chromium and pacman; it downloads on first use too (and builds locally, ~6 min, only if the
-download fails). `t3os` is Ubuntu with T3 Code, Claude Code, Codex and a screen per agent.
+download fails). `t3os` is Ubuntu with T3 Code, Claude Code, Codex and a screen per agent (needs an agentpc newer than 0.2.1).
 
 ## More
 

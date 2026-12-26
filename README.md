@@ -796,8 +796,7 @@ macOS on ARM64 Linux isn't supported.
 on Ubuntu 26.04 that adds [T3 Code](https://t3.codes), Claude Code, Codex, common dev tools and a
 private screen for each agent session. The `t3os` image has it on agentpc's Ubuntu, so you can use it
 without a spare PC (`agentpc create t3os`, or `create_vm` with `os: "t3os"`). It is an early alpha,
-and agentpc is not affiliated with it.
-It comes with the next agentpc release: 0.2.1 doesn't have it yet.
+and agentpc is not affiliated with it. It needs an agentpc newer than 0.2.1.
 
 - **Sign in** in the VM: `claude auth login`, `codex login --device-auth`, `gh auth login`.
 - **T3 Code** is installed but not started, because its first start makes the identity and secrets

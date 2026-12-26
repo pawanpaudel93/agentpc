@@ -366,7 +366,7 @@ pinned driver's schema). Tools that act still go through `use_desktop_tool`.
   but not started: `t3 up --lan --yes`, then `forward_port` 3773 and `t3 pair` for the pairing link.
   The user signs in to the agents themselves. Its agent screens are separate X displays; the
   desktop tools here see the usual desktop. `t3os doctor` checks the guest.
-  agentpc 0.2.1 doesn't have it yet; the next release does.
+  It needs an agentpc newer than 0.2.1.
 - **x86 Linux programs** (x86_64 and i386) need an x86apps VM: `create_vm(os: "ubuntu" or
   "arch", version: "x86apps")`. FEX translates them to arm64, about 2× slower (JIT runtimes
   like Node 6–7×); run them directly (`./tool`). Go programs work (the image sets
