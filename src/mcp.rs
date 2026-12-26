@@ -508,7 +508,7 @@ impl OsArg {
 #[derive(Deserialize, JsonSchema)]
 struct CreateArgs {
     /// ubuntu, windows, macos, arch or t3os (Ubuntu 26.04 with T3 Code, Claude Code, Codex and a screen per
-    /// agent; no version; 8 GB; the first one builds the image, ~15 min). Optional with from_checkpoint; if given there, it (and version)
+    /// agent; 8 GB; the first one downloads the image, or builds it, ~10 min). Optional with from_checkpoint; if given there, it (and version)
     /// must name the source VM's image.
     os: Option<OsArg>,
     /// Default: ubuntu 24.04, windows 11, macos this Mac's own release (15 on Linux), arch rolling. Ubuntu: any release, e.g. "22.04", "26.04";
@@ -519,11 +519,12 @@ struct CreateArgs {
     /// (Arch that also runs x86 Linux programs); or a pinned download, "rolling-YYYYMMDD" /
     /// "rolling-x86apps-YYYYMMDD". macOS: a major release, e.g. "26"; omitted, it is this Mac's (15 on Linux),
     /// or the newest installed macOS image if that isn't built.
+    /// t3os: none, or "YYYYMMDD" to pin a published build.
     version: Option<String>,
     /// VM name: up to 64 letters, digits, ".", "-" or "_" (default "<os>-<n>"). With a name,
     /// retrying a create that timed out returns the same VM instead of making another.
     name: Option<String>,
-    /// Memory in GB (default 8 on Windows and macOS, 4 on Ubuntu and Arch; macOS needs 4). A non-default size boots cold
+    /// Memory in GB (default 8 on Windows, macOS and t3os, 4 on Ubuntu and Arch; macOS needs 4). A non-default size boots cold
     /// (~25 s Windows, ~15 s Ubuntu and Arch, longer on macOS) instead of resuming the image's snapshot.
     #[schemars(range(min = 2, max = 64))]
     memory_gb: Option<u32>,

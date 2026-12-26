@@ -277,7 +277,7 @@ ISOs are checksum-verified. --iso installs your own: it must match a release nam
 or use any other name (windows-custom). For macOS it is a restore image (.ipsw) of that release
 (on Linux, its Recovery: BaseSystem.dmg).")]
     Build {
-        /// Image to build, e.g. ubuntu, ubuntu-22.04, ubuntu-x86apps, arch, arch-x86apps, windows, windows-11-24h2, macos
+        /// Image to build, e.g. ubuntu, ubuntu-22.04, ubuntu-x86apps, t3os, arch, arch-x86apps, windows, windows-11-24h2, macos
         image: String,
         /// Windows ISO for this computer's processor type to install from (default: $WIN_ISO, an earlier download,
         /// a Home/Pro ISO of that release in ~/Downloads, else download it), or macOS restore
@@ -288,10 +288,10 @@ or use any other name (windows-custom). For macOS it is a restore image (.ipsw) 
         #[arg(long)]
         accept_apple_license: bool,
     },
-    /// Download a published image, e.g. ubuntu-22.04, ubuntu-x86apps, arch or arch-x86apps
+    /// Download a published image, e.g. ubuntu-22.04, ubuntu-x86apps, t3os, arch or arch-x86apps
     /// (Windows and macOS can't be redistributed); pulling again after a failure resumes it
     Pull {
-        /// Image, e.g. ubuntu, ubuntu-22.04, ubuntu-x86apps, arch, arch-x86apps, or a pinned
+        /// Image, e.g. ubuntu, ubuntu-22.04, ubuntu-x86apps, t3os, arch, arch-x86apps, or a pinned
         /// build such as ubuntu-24.04-YYYYMMDD or arch-rolling-YYYYMMDD
         image: String,
     },

@@ -449,8 +449,9 @@ that act, it is marked destructive, and driver updates inside a VM stay blocked.
   installs) and follows t3os's own setup with its newest release: its `build.sh`, `late.sh`, first
   boot and `desktop.sh`, with stand-ins for the USB stick, so a new t3os needs only a new image
   build. Don't add edits that depend on the text of its files. Nothing that identifies one machine
-  may stay in the image (T3 Code's `~/.t3/userdata`, Tailscale's state): all VMs would share it.
-  Claude Code and Chrome may not be shared, and t3os has each PC get them from their makers, so `image
+  may stay in the image (T3 Code's `~/.t3/userdata`, Tailscale's state, Codex's `installation_id`):
+  all VMs would share it. A change to `t3os.sh` reaches a new image only, not an existing one.
+  Claude Code and Chrome (Playwright's Chromium too) may not be shared, and t3os has each PC get them from their makers, so `image
   push` takes them out of the published copy, and the guest setup installs them again after a pull.
   Shell helpers the Linux guest scripts install (the FEX systemd generator, FEXBash's `sudo`,
   `fex-unit`, the dpkg maintainer-script wrappers, the `.deb` opener) are files in

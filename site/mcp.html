@@ -189,11 +189,11 @@ tool_timeout_sec = 900</code></pre>
                   <td>
                     New clone, returned once its desktop is ready: Ubuntu or Arch ~1 s, Windows ~4 s (the first
                     create of an image can take minutes). Takes <code translate="no">os</code>
-                    (<code translate="no">ubuntu</code>, <code translate="no">windows</code>, <code translate="no">macos</code> or <code translate="no">arch</code>), and optionally
+                    (<code translate="no">ubuntu</code>, <code translate="no">windows</code>, <code translate="no">macos</code>, <code translate="no">arch</code> or <code translate="no">t3os</code>), and optionally
                     <code translate="no">version</code> (Ubuntu <code translate="no">"22.04"</code>, a pinned <code translate="no">"24.04-YYYYMMDD"</code> download, or <code translate="no">"x86apps"</code> / <code translate="no">"22.04-x86apps"</code> to also run x86_64 and i386 Linux programs; Windows
                     <code translate="no">"11-25h2"</code>, <code translate="no">"11-24h2"</code>,
                     <code translate="no">"11-23h2"</code>; a macOS major release such as <code translate="no">"26"</code>; Arch is rolling, so the default, <code translate="no">"rolling"</code>, <code translate="no">"x86apps"</code>, or a pinned <code translate="no">"rolling-YYYYMMDD"</code> / <code translate="no">"rolling-x86apps-YYYYMMDD"</code> download), <code translate="no">name</code> (up to 64 letters, digits, <code translate="no">.</code> <code translate="no">-</code> <code translate="no">_</code>),
-                    <code translate="no">memory_gb</code> (2–64, default 8 Windows and macOS / 4 Ubuntu and Arch),
+                    <code translate="no">memory_gb</code> (2–64, default 8 Windows, macOS and t3os / 4 Ubuntu and Arch),
                     <code translate="no">cpus</code> (1–16, default 4; macOS needs at least 4 GB and 2), <code translate="no">offline</code> and
                     <code translate="no">open_in_browser</code> (default false). Set <code translate="no">open_in_browser: true</code>
                     to open the ready VM’s viewer in the Mac’s default browser, not a browser inside the guest.
@@ -436,6 +436,11 @@ tool_timeout_sec = 900</code></pre>
             </p>
             <h3>Guest tips</h3>
             <p>
+              A <code translate="no">t3os</code> VM is Ubuntu 26.04 with T3 Code, Claude Code, Codex and a private screen per agent.
+              T3 Code is installed but not started: run <code translate="no">t3 up --lan --yes</code>, forward port 3773, then
+              <code translate="no">t3 pair</code> prints the pairing link.
+            </p>
+            <p>
               On an x86_64 Linux computer guests are x86_64 too and run x86 programs directly, so the rest of
               this paragraph doesn't apply there. On a Mac or ARM64 Linux, guests are ARM64. On Windows, x64/x86 apps run through Prism (~2–4× slower; no x64 drivers).
               For x86_64 and i386 Linux programs, create <code translate="no">ubuntu</code> or <code translate="no">arch</code>
@@ -602,7 +607,7 @@ get_job_status  { "name": "ubuntu-1", "id": 1, "cursor": "&lt;next_cursor&gt;", 
             <ul>
               <li>VMs a session created, started, reset or restored are <strong>stopped, never deleted</strong>, when the session ends. Set <code translate="no">AGENTPC_KEEP_RUNNING=1</code> to keep them running.</li>
               <li><code translate="no">list_vms</code> shows each VM's owner. Agents should create their own uniquely named VM per task, and never reset, restore or delete one they didn't create. A VM whose session ended without stopping it (its server was killed) is stopped by the next MCP server and shows <code translate="no">owner_running: false</code>; <code translate="no">create_vm</code> with its name and image hands it back to the agent that made it.</li>
-              <li>Each running VM takes 4 GB (Ubuntu, Arch) or 8 GB (Windows, macOS) of RAM, so delete VMs when done.</li>
+              <li>Each running VM takes 4 GB (Ubuntu, Arch) or 8 GB (Windows, macOS, t3os) of RAM, so delete VMs when done.</li>
               <li>The guest login is <code translate="no">agent</code> / <code translate="no">agent</code> (desktop and sudo; SSH takes only agentpc's key).</li>
             </ul>
           </section>
