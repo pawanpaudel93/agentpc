@@ -229,6 +229,7 @@ const ARCH_PREPARE: &str = include_str!("../guests/arch/prepare.sh");
 const ARCH_BUILD: &str = include_str!("../guests/arch/build.sh");
 const UBUNTU_X86_APPS: &str = include_str!("../guests/ubuntu/x86apps.sh");
 const ARCH_X86_APPS: &str = include_str!("../guests/arch/x86apps.sh");
+const UBUNTU_T3OS: &str = include_str!("../guests/ubuntu/t3os.sh");
 const FEX_PATCH: &str = include_str!("../guests/ubuntu/fex.patch");
 const WIN_PREPARE: &str = include_str!("../guests/windows/prepare.ps1");
 /// Helpers the Linux guest scripts install (`guests/helpers/`), uploaded to
@@ -375,6 +376,7 @@ pub(crate) fn build_locked(image: &Image, iso: Option<PathBuf>) -> Result<()> {
         Os::Macos if os.in_vz() => crate::macos::BUILD_GB,
         Os::Macos => crate::macos_x86::BUILD_GB,
         Os::Ubuntu | Os::Arch if image.x86_apps() => 16,
+        Os::Ubuntu if image.t3os() => 40,
         Os::Ubuntu | Os::Arch => 12,
     };
     crate::ops::ensure_free_space(need_gb, &format!("build {image}"))?;
@@ -458,11 +460,8 @@ pub fn snapshot(image: &Image) -> Result<()> {
     snapshot_locked(image)
 }
 
-/// Apply this agentpc's guest setup (`prepare_guest`) to the image's base disk: boot a clone,
-/// run it, shut down cleanly and make that disk the base. VMs of a non-default size boot from
-/// the base rather than the snapshot, so it must have what the snapshot has (and an Arch
-/// build's base never ran the guest setup at all). Runs before every snapshot.
-fn bake_base(image: &Image) -> Result<()> {
+/// The hidden VM a build uses, as a fresh clone of the image (replacing an interrupted run's).
+fn scratch_clone(image: &Image) -> Result<BuildGuard> {
     let name = format!("_build-{image}");
     if instances_dir().join(&name).is_dir() {
         if let Ok(old) = Instance::load(&name) {
@@ -471,8 +470,65 @@ fn bake_base(image: &Image) -> Result<()> {
         std::fs::remove_dir_all(instances_dir().join(&name))?;
     }
     let guard = BuildGuard::new(Instance::create_scratch(&name, image)?);
+    clone_image(&guard.inst, image)?;
+    Ok(guard)
+}
+
+/// Write a t3os image's disk, compressed, to `to` without the programs whose licenses don't allow
+/// sharing copies: Claude Code, Chrome (also the one Playwright downloads as its Chromium) and
+/// T3 Code, which contains Cursor's SDK and Anthropic's. Like t3os, each computer gets them from
+/// their makers: the guest setup installs them again where the image is pulled.
+pub(crate) fn write_t3os_for_push(image: &Image, to: &Path) -> Result<()> {
+    let guard = scratch_clone(image)?;
     let inst = &guard.inst;
-    clone_image(inst, image)?;
+    log!("booting {image} to take Claude Code, T3 Code and Chrome out of the published copy");
+    qemu::start(inst, &[])?;
+    wait_ready(inst, Duration::from_secs(image.os.boot_timeout()))?;
+    // A deleted file's data stays on the disk until fstrim drops it.
+    run_guest_script(
+        inst,
+        "set -eu\ncd /home/agent\n\
+         # Its hourly update would download Claude Code again.\n\
+         runuser -u agent -- env XDG_RUNTIME_DIR=/run/user/$(id -u agent) \
+         systemctl --user stop t3os-update-agents.timer t3os-update-agents.service\n\
+         apt-get -o DPkg::Lock::Timeout=300 remove -y -q --allow-change-held-packages google-chrome-stable >/dev/null\n\
+         rm -rf .local/bin/claude .local/share/claude .local/state/claude .cache/claude \
+         .local/bin/t3 .t3/runtime .cache/t3code .cache/ms-playwright\n\
+         sync\nfstrim /\n",
+        "push",
+    )?;
+    qemu::stop(inst)?;
+    compress(&inst.disk(), to)?;
+    std::fs::remove_dir_all(&inst.dir)?;
+    guard.keep();
+    Ok(())
+}
+
+/// Write a copy of a disk for `image push`.
+pub(crate) fn compress(from: &Path, to: &Path) -> Result<()> {
+    run(
+        "qemu-img",
+        &[
+            "convert",
+            "-c",
+            "-O",
+            "qcow2",
+            // Smaller to download and faster to unpack than the default, zlib in 64 KB clusters.
+            "-o",
+            "compression_type=zstd,cluster_size=256K",
+            &from.to_string_lossy(),
+            &to.to_string_lossy(),
+        ],
+    )
+}
+
+/// Apply this agentpc's guest setup (`prepare_guest`) to the image's base disk: boot a clone,
+/// run it, shut down cleanly and make that disk the base. VMs of a non-default size boot from
+/// the base rather than the snapshot, so it must have what the snapshot has (and an Arch
+/// build's base never ran the guest setup at all). Runs before every snapshot.
+fn bake_base(image: &Image) -> Result<()> {
+    let guard = scratch_clone(image)?;
+    let inst = &guard.inst;
     log!("booting {image} to apply this agentpc's guest setup to its disk");
     qemu::start(inst, &[])?;
     wait_ready(inst, Duration::from_secs(image.os.boot_timeout()))?;
@@ -508,6 +564,26 @@ fn base_is_baked(image: &Image) -> bool {
 /// An image info's base was baked with guest setup `id` (never when it doesn't say).
 fn baked_with(info: &ImageInfo, id: &str) -> bool {
     !info.base_guest_scripts.is_empty() && info.base_guest_scripts == id
+}
+
+/// The info published with a pushed image. A t3os one says that its disk lacks the guest setup,
+/// so a pull applies it: that installs what `write_t3os_for_push` left out.
+pub(crate) fn published_info(image: &Image, info: &ImageInfo) -> ImageInfo {
+    let mut info = info.clone();
+    if image.t3os() {
+        info.base_guest_scripts.clear();
+    }
+    info
+}
+
+/// Whether a pulled t3os image was never set up here (the setup failed or was interrupted), so
+/// its disk still lacks what the published copy leaves out.
+pub(crate) fn unfinished(image: &Image) -> bool {
+    lacks_setup(image, read_info(image).as_ref())
+}
+
+fn lacks_setup(image: &Image, info: Option<&ImageInfo>) -> bool {
+    image.t3os() && info.is_none_or(|i| i.base_guest_scripts.is_empty())
 }
 
 /// `snapshot`, for a caller already holding the image lock.
@@ -1015,7 +1091,8 @@ fn run_arch_build(inst: &Instance) -> Result<Option<String>> {
 }
 
 /// Apply the agent-friendly defaults in `guests/<os>/prepare.*` to a running guest, after
-/// `guests/<os>/x86apps.sh` on an x86apps image (prepare.sh's cleanup then shrinks both).
+/// `guests/<os>/x86apps.sh` on an x86apps image (prepare.sh's cleanup then shrinks both), and
+/// before `guests/ubuntu/t3os.sh` on a t3os one.
 /// It runs at every snapshot, so existing and pulled images get it too.
 fn prepare_guest(inst: &Instance) -> Result<()> {
     if inst.os.is_linux() {
@@ -1048,7 +1125,12 @@ fn prepare_scripts(inst: &Instance) -> Result<()> {
         run_guest_script(inst, script, "x86apps")?;
     }
     log!("applying agent defaults to {}", inst.os);
-    run_guest_script(inst, &prepare_script(inst.os), "prepare")
+    run_guest_script(inst, &prepare_script(inst.os), "prepare")?;
+    if inst.image.t3os() {
+        log!("setting up t3os (the first time it downloads its tools: 10+ min)");
+        run_guest_script(inst, UBUNTU_T3OS, "t3os")?;
+    }
+    Ok(())
 }
 
 /// `guests/<os>/prepare.*`, for this computer's processor type.
@@ -1133,8 +1215,8 @@ pub struct ImageInfo {
     pub base_guest_scripts: String,
 }
 
-/// A fingerprint of the scripts a snapshot runs in an image's guest (`prepare.*`, and
-/// `x86apps.sh` with its FEX patch on x86apps images), as embedded in this binary. Each
+/// A fingerprint of the scripts a snapshot runs in an image's guest (`prepare.*`, `x86apps.sh`
+/// with its FEX patch on x86apps images), as embedded in this binary. Each
 /// snapshot records it, so an image whose guest fixes predate this agentpc can say so.
 pub fn guest_scripts_id(image: &Image) -> String {
     use sha2::{Digest, Sha256};
@@ -1160,14 +1242,19 @@ pub fn guest_scripts_id(image: &Image) -> String {
 }
 
 /// A fingerprint of what only a build installs: the first-boot setup (cloud-init, the Arch
-/// build script, Windows' unattended setup) and the desktop-control server's version. A
+/// build script, Windows' unattended setup, `t3os.sh`) and the desktop-control server's version. A
 /// snapshot can't apply changes to these; a rebuild (or a newer pull) can.
 pub fn base_setup_id(image: &Image) -> String {
     use sha2::{Digest, Sha256};
     let mut h = Sha256::new();
     h.update(CUA_DRIVER_VERSION);
     match image.os {
-        Os::Ubuntu => h.update(ubuntu_user_data(Arch::HOST)),
+        Os::Ubuntu => {
+            h.update(ubuntu_user_data(Arch::HOST));
+            if image.t3os() {
+                h.update(UBUNTU_T3OS);
+            }
+        }
         Os::Arch => h.update(arch_build(Arch::HOST)),
         Os::Macos => {
             h.update(macos_setup(Arch::HOST));
@@ -1200,7 +1287,7 @@ pub fn outdated(image: &Image) -> Option<String> {
             format!(
                 "a newer one: {} image pull {}",
                 crate::setup::cmd_name(),
-                image.os
+                image.rolling()
             )
         } else {
             format!(
@@ -1325,7 +1412,8 @@ fn guest_info(inst: &Instance) -> Result<ImageInfo> {
     let script = match inst.os {
         Os::Ubuntu => {
             r#". /etc/os-release
-echo "version=$PRETTY_NAME"
+t3os=$(/usr/local/lib/t3os/release 2>/dev/null)
+echo "version=$PRETTY_NAME${t3os:+, t3os $t3os}"
 echo "version_id=$VERSION_ID"
 echo "arch=$(dpkg --print-architecture)"
 echo "serial=$(sed -n 's/^serial: *//p' /etc/cloud/build.info 2>/dev/null)"
@@ -2281,7 +2369,8 @@ fn build_ubuntu(inst: &Instance) -> Result<()> {
             "-F",
             "qcow2",
             &inst.disk().to_string_lossy(),
-            "40G",
+            // The disk size t3os asks for.
+            if inst.image.t3os() { "64G" } else { "40G" },
         ],
     )?;
     qemu::create_vars(&inst.vars())?;
@@ -2481,6 +2570,36 @@ mod tests {
         // It travels with the image's config (push and pull serialize ImageInfo).
         let back: ImageInfo = serde_json::from_slice(&serde_json::to_vec(&info).unwrap()).unwrap();
         assert!(baked_with(&back, "aa"));
+    }
+
+    #[test]
+    fn a_published_t3os_image_is_set_up_where_it_is_pulled() {
+        use super::{ImageInfo, baked_with, guest_scripts_id, lacks_setup, published_info};
+        for (name, baked) in [
+            ("t3os", false),
+            ("t3os-20261225", false),
+            ("ubuntu-26.04", true),
+        ] {
+            let image: super::Image = name.parse().unwrap();
+            let id = guest_scripts_id(&image);
+            let info = ImageInfo {
+                base_guest_scripts: id.clone(),
+                ..Default::default()
+            };
+            let published = published_info(&image, &info);
+            assert_eq!(baked_with(&published, &id), baked, "{name}");
+            // No VM is made from the pulled copy until its setup ran (`clone_image_disk`).
+            assert_eq!(lacks_setup(&image, Some(&published)), !baked, "{name}");
+            assert_eq!(lacks_setup(&image, None), !baked, "{name}");
+            assert!(!lacks_setup(&image, Some(&info)), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_changed_t3os_setup_asks_for_a_new_image() {
+        let id = |name: &str| super::base_setup_id(&name.parse().unwrap());
+        assert_ne!(id("t3os"), id("ubuntu-26.04"));
+        assert_eq!(id("t3os"), id("t3os-20261225"));
     }
 
     #[test]

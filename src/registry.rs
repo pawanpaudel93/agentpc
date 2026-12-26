@@ -113,20 +113,11 @@ pub fn push(image: &Image) -> Result<()> {
 
     log!("compressing the {image} image");
     let disk = work.join("disk.qcow2");
-    run(
-        "qemu-img",
-        &[
-            "convert",
-            "-c",
-            "-O",
-            "qcow2",
-            // Smaller to download and faster to unpack than the default, zlib in 64 KB clusters.
-            "-o",
-            "compression_type=zstd,cluster_size=256K",
-            &image.disk().to_string_lossy(),
-            &disk.to_string_lossy(),
-        ],
-    )?;
+    if image.t3os() {
+        image::write_t3os_for_push(image, &disk)?;
+    } else {
+        image::compress(&image.disk(), &disk)?;
+    }
     // Parts keep each blob small enough for reliable uploads and parallel downloads.
     let st = Command::new("split")
         .args(["-b", PART_SIZE, "-a", "3", "disk.qcow2", "disk.qcow2.part-"])
@@ -142,7 +133,8 @@ pub fn push(image: &Image) -> Result<()> {
         info.built = crate::instance::local_date();
         image::write_info(image, &info)?;
     }
-    std::fs::write(work.join("config.json"), serde_json::to_vec(&info)?)?;
+    let published = image::published_info(image, &info);
+    std::fs::write(work.join("config.json"), serde_json::to_vec(&published)?)?;
     drop(image_lock);
 
     let mut parts: Vec<String> = std::fs::read_dir(&work)?

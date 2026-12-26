@@ -284,6 +284,6 @@ Released $TAG: https://github.com/$REPO/releases/tag/$TAG
 Follow-ups:
   MCP Registry: mcp-publisher login github && mcp-publisher publish dist/server.json
                 (brew install mcp-publisher)
-  Linux images (separate): oras login ghcr.io, then for each of ubuntu, ubuntu-x86apps, arch and arch-x86apps:
+  Linux images (separate): oras login ghcr.io, then for each of ubuntu, ubuntu-x86apps, t3os, arch and arch-x86apps:
                            agentpc image build <image> && agentpc image push <image>
 EOF

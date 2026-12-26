@@ -318,6 +318,11 @@ that act, it is marked destructive, and driver updates inside a VM stay blocked.
   -ExclusionPath C:\work`. The guest is ARM64; x64 and x86 programs run through Windows' Prism
   emulation (roughly 2–4× slower), but x64 drivers and kernel-mode software don't. Prefer an
   ARM64 build when one exists.
+- **t3os** (T3 Code, Claude Code, Codex and a private screen per agent, on Ubuntu 26.04): `create_vm(os:
+  "t3os")`, 8 GB; the first one downloads the image, or builds it (~10 min) if none is published. T3 Code is installed
+  but not started: `t3 up --lan --yes`, then `forward_port` 3773 and `t3 pair` for the pairing link.
+  The user signs in to the agents themselves. Its agent screens are separate X displays; the
+  desktop tools here see the usual desktop. `t3os doctor` checks the guest.
 - **x86 Linux programs** (x86_64 and i386) need an x86apps VM: `create_vm(os: "ubuntu" or
   "arch", version: "x86apps")`. FEX translates them to arm64, about 2× slower (JIT runtimes like
   Node 6–7×); run them directly (`./tool`). Go programs work. x86 containers work with `docker
@@ -347,7 +352,7 @@ that act, it is marked destructive, and driver updates inside a VM stay blocked.
   instead of repairing a broken one. Don't reset, stop, restore or delete a VM you didn't
   create unless the user asks.
 - Don't create instances you won't use, and `delete_vm` your instances when done.
-  Each running VM takes 4 GB (ubuntu, arch) or 8 GB (windows, macos) of RAM.
+  Each running VM takes 4 GB (ubuntu, arch) or 8 GB (windows, macos, ubuntu t3os) of RAM.
 - To set something up once and start many VMs from it: set up your VM, `checkpoint_vm` it,
   then `create_vm(from_checkpoint: "<vm>/<label>", name: ...)` for each new VM. Each one is
   independent (its own disk, owner, size and `offline`), boots cold (Windows takes a normal
@@ -440,12 +445,20 @@ that act, it is marked destructive, and driver updates inside a VM stay blocked.
   does the same with the same patch and an unpacked x86 Arch Linux root filesystem (no multiarch;
   `fex-pacman` installs x86 packages into it in a chroot). QEMU for those VMs loads `src/hvf_tso.c` (built by
   `build.rs`) to turn on the CPU's TSO mode; after each boot `ops` tells FEX which mode it got.
+  On `ubuntu-26.04-t3os`, `guests/ubuntu/t3os.sh` runs after `prepare.sh` (t3os keeps the Chrome that
+  installs) and follows t3os's own setup with its newest release: its `build.sh`, `late.sh`, first
+  boot and `desktop.sh`, with stand-ins for the USB stick, so a new t3os needs only a new image
+  build. Don't add edits that depend on the text of its files. Nothing that identifies one machine
+  may stay in the image (T3 Code's `~/.t3/userdata`, Tailscale's state, Codex's `installation_id`):
+  all VMs would share it. A change to `t3os.sh` reaches a new image only, not an existing one.
+  Claude Code, Chrome (Playwright's Chromium too) and T3 Code (it contains Cursor's SDK) may not be
+  shared, and t3os has each PC get them from their makers, so `image push` takes them out of the published copy, and the guest setup installs them again after a pull.
   Shell helpers the Linux guest scripts install (the FEX systemd generator, FEXBash's `sudo`,
   `fex-unit`, the dpkg maintainer-script wrappers, the `.deb` opener) are files in
   `guests/helpers/`, uploaded to `/tmp/agentpc-helpers` before the scripts run and tested
   without a VM by `scripts/test-guest-helpers.sh` (CI runs it with dash and bash).
   Changes take effect on the next `agentpc image build`, which refuses while VMs of that image exist.
-  What guests download is pinned: FEX by tag and commit, the x86 root filesystems and
+  What guests download is pinned (except t3os and its tools: always the newest): FEX by tag and commit, the x86 root filesystems and
   cua-driver's installers and binaries by sha256. Bumping cua-driver means `CUA_DRIVER_VERSION`
   in `image.rs` plus the version and sha256s in each guest's setup (a unit test checks the
   versions); builds and snapshots refuse a guest running another version.

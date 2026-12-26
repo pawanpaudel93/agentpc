@@ -7,6 +7,7 @@ Run after changing an image, a guest script or the desktop driver:
     scripts/smoke.py --bin target/release/agentpc            # ubuntu and windows
     scripts/smoke.py --bin target/release/agentpc --os ubuntu
     scripts/smoke.py --bin target/release/agentpc --os x86apps  # ubuntu-x86apps (not a default)
+    scripts/smoke.py --bin target/release/agentpc --os t3os     # (not a default)
     scripts/smoke.py --bin target/release/agentpc --os arch     # Arch Linux ARM (not a default)
     scripts/smoke.py --bin target/release/agentpc --os arch-x86apps  # (not a default)
     scripts/smoke.py --bin target/release/agentpc --os macos    # (not a default; needs its image)
@@ -1361,6 +1362,30 @@ def ubuntu(m, vm, r):
     lifecycle(m, vm, r, "ubuntu")
 
 
+def t3os(m, vm, r):
+    """Ubuntu with t3os on it. Its `google-chrome` opens Chrome on an agent's screen."""
+    t3os_tools(m, vm, r)
+    linux(m, vm, r, "google-chrome-stable", "Chrome")
+    observation(m, vm, r)
+    lifecycle(m, vm, r, "t3os", t3os_tools)
+
+
+def t3os_tools(m, vm, r):
+    """The programs a downloaded image installs again, and no identity that VMs would share."""
+    for label, command in {
+        "Claude Code, Codex and T3 Code are installed":
+            "bash -lc 'claude --version && codex --version && t3 --version'",
+        "Chrome and Playwright's Chromium are installed":
+            "google-chrome-stable --version && ls -d ~/.cache/ms-playwright/chromium-*",
+        "the agent screens answer": "t3os-space list",
+        "T3 Code, Tailscale, Codex and Claude Code have no identity yet":
+            "set -e; test \"$(ls -A ~/.t3/userdata)\" = settings.json; test ! -e ~/.codex/installation_id; "
+            "test -z \"$(sudo ls -A /var/lib/tailscale)\"; jq -e '(.userID // .machineID) == null' ~/.claude.json",
+    }.items():
+        ok, out = m.tool("run_command", name=vm, command=command, timeout=60)
+        r.check(label, ok, out[-300:])
+
+
 def deb_double_click(m, vm, r, arch, machine):
     """Opening a .deb from the desktop (a double-click, i.e. xdg-open) installs it with apt in a
     terminal window. With `machine`, the package's preinst refuses any other `uname -m`."""
@@ -1475,9 +1500,10 @@ def linux(m, vm, r, browser, label):
     )
 
 
-def lifecycle(m, vm, r, guest):
+def lifecycle(m, vm, r, guest, tools=None):
     """Jobs, files, forwards, checkpoints and reset on `vm`, then offline mode and a
-    non-default size in two more VMs (each deleted as soon as it's checked). Guest paths
+    non-default size in two more VMs (each deleted as soon as it's checked). `tools` checks what
+    the image adds in the last one, which boots from the image's own disk. Guest paths
     are under the home directory: /tmp on Arch is a tmpfs, cleared at every boot."""
     def sh(command, name=vm, **kw):
         return m.tool("run_command", name=name, command=command, **kw)
@@ -1663,6 +1689,8 @@ def lifecycle(m, vm, r, guest):
             ok, out = sh("nproc; awk '/MemTotal/ {print int($2 / 1048576 + 0.5)}' /proc/meminfo", name=extra)
             nums = [w for w in out.split() if w.isdigit()]
             r.check("the guest sees 2 CPUs and ~6 GB", ok and nums[-2:] == ["2", "6"], out[:200])
+            if tools:
+                tools(m, extra, r)
     finally:
         m.tool("delete_vm", name=extra)
 
@@ -2317,10 +2345,10 @@ def reap_stale_vms(binary):
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--bin", default="agentpc", help="agentpc binary to test")
-    ap.add_argument("--os", default="ubuntu,windows", help="comma-separated: ubuntu,windows,macos,x86apps,arch,arch-x86apps")
+    ap.add_argument("--os", default="ubuntu,windows", help="comma-separated: ubuntu,windows,macos,x86apps,t3os,arch,arch-x86apps")
     a = ap.parse_args()
     names = [o.strip() for o in a.os.split(",") if o.strip()]
-    known = {"ubuntu", "windows", "macos", "x86apps", "arch", "arch-x86apps"}
+    known = {"ubuntu", "windows", "macos", "x86apps", "t3os", "arch", "arch-x86apps"}
     if not names or any(n not in known for n in names):
         ap.error(f"--os takes one or more of: {', '.join(sorted(known))}")
 
@@ -2354,6 +2382,7 @@ def main():
                     "windows": windows,
                     "macos": macos,
                     "x86apps": x86apps,
+                    "t3os": t3os,
                     "arch": arch,
                     "arch-x86apps": lambda m, vm, r: x86apps(m, vm, r, "arch"),
                 }[os_name](m, vm, r)

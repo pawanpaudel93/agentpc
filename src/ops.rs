@@ -1014,7 +1014,7 @@ fn why_not_ready(inst: &Instance) -> String {
 pub fn clone_disk(inst: &Instance) -> Result<()> {
     let image = &inst.image;
     // A RAM snapshot only restores into a VM of the size it was captured at.
-    let live = image.has_snapshot() && inst.size() == inst.os.default_size();
+    let live = image.has_snapshot() && inst.size() == image.default_size();
     let (base, vars) = if live {
         (image.snapshot_disk(), image.snapshot_vars())
     } else {
@@ -1215,8 +1215,8 @@ pub fn create(
 ) -> Result<String> {
     // Checked before a download or build that can take minutes; rechecked below for races.
     Instance::check_size(memory, cpus)?;
-    precheck(image.os, name, memory, cpus)?;
-    if !image.exists() {
+    precheck(image, name, memory, cpus)?;
+    if !image.exists() || crate::image::unfinished(image) {
         provision_image(image)?;
     }
     let (inst, _instance_lock) = reserve(image, name, memory, cpus, offline)?;
@@ -1233,14 +1233,20 @@ pub fn create(
 }
 
 /// What every create checks before any work: the name, and the Mac's memory and disk.
-fn precheck(os: Os, name: Option<&str>, memory: Option<u32>, cpus: Option<u32>) -> Result<()> {
+fn precheck(
+    image: &Image,
+    name: Option<&str>,
+    memory: Option<u32>,
+    cpus: Option<u32>,
+) -> Result<()> {
+    let os = image.os;
     if let Some(n) = name {
         check_name(n)?;
         if crate::instance::instances_dir().join(n).exists() {
             bail!("instance '{n}' exists");
         }
     }
-    let default = os.default_size();
+    let default = image.default_size();
     if os == Os::Macos {
         let (min_mem, min_cpus) = crate::vz::MIN_SIZE;
         if memory.unwrap_or(default.0) < min_mem || cpus.unwrap_or(default.1) < min_cpus {
@@ -1342,7 +1348,7 @@ pub fn create_from_checkpoint(
         )
     })?;
     let cp = validate_source(&source, &from.label, want_image)?;
-    precheck(source.os, name, memory, cpus)?;
+    precheck(&source.image, name, memory, cpus)?;
     ensure_space_to_copy(&cp.join(source.os.disk_name()), 4, "create a VM")?;
     let (inst, _instance_lock) = reserve(&source.image, name, memory, cpus, offline)?;
     fill_or_discard(&inst, || {
@@ -1516,9 +1522,14 @@ fn records_cleared(out: &Output) -> Result<()> {
 
 /// `clone_disk` under the image lock, so a build, pull or snapshot can't replace the files
 /// it picks and clones mid-way. Take it after `creation_lock` is dropped: builds hold the
-/// image lock and then take `creation_lock` for their scratch VM.
+/// image lock and then take `creation_lock` for their scratch VM. A pull that ran since `create`
+/// looked may have left an image that still has to be set up; the next `create` does that.
 fn clone_image_disk(inst: &Instance) -> Result<()> {
-    let _lock = crate::instance::image_lock(&inst.image)?;
+    let image = &inst.image;
+    let _lock = crate::instance::image_lock(image)?;
+    if crate::image::unfinished(image) {
+        bail!("the {image} image was just replaced and isn't set up yet; run create again");
+    }
     clone_disk(inst)
 }
 
@@ -1568,6 +1579,10 @@ fn provision_image(image: &Image) -> Result<()> {
 pub(crate) fn fetch_image_locked(image: &Image) -> Result<()> {
     // Another create may have fetched it while this one waited for the lock.
     if image.exists() {
+        if crate::image::unfinished(image) {
+            log!("finishing the setup of the downloaded {image} image");
+            return crate::image::snapshot_locked(image);
+        }
         return Ok(());
     }
     crate::image::check_variant(image, Arch::HOST)?;
@@ -1591,6 +1606,7 @@ pub(crate) fn fetch_image_locked(image: &Image) -> Result<()> {
             Os::Arch if image.x86_apps() => 10,
             Os::Arch => 6,
             _ if image.x86_apps() => 8,
+            _ if image.t3os() => 10,
             _ => 3,
         };
         log!("{what} failed ({e:#}); building it locally instead (~{minutes} min)");
@@ -3248,7 +3264,7 @@ mod tests {
     #[test]
     fn a_macos_vm_smaller_than_apple_allows_is_refused_up_front() {
         for (memory, cpus) in [(Some(2), None), (Some(3), Some(4)), (None, Some(1))] {
-            let e = precheck(Os::Macos, None, memory, cpus).unwrap_err();
+            let e = precheck(&"macos".parse().unwrap(), None, memory, cpus).unwrap_err();
             assert!(e.to_string().contains("at least 4 GB"), "{e}");
         }
     }
