@@ -403,7 +403,7 @@ doing anything, and carry on past a failure (exit status 1 if any failed). Every
 
 | Command | Description |
 | --- | --- |
-| `agentpc image pull <image>` | Download a published image, e.g. `ubuntu`, `ubuntu-22.04`, `ubuntu-x86apps`, `t3os`, `arch`, `arch-x86apps` or a pinned `ubuntu-24.04-YYYYMMDD` / `arch-rolling-YYYYMMDD`. Pulling again after a failure resumes, reusing the parts already verified |
+| `agentpc image pull <image>` | Download a published image, e.g. `ubuntu`, `ubuntu-22.04`, `ubuntu-x86apps`, `t3os`, `arch`, `arch-x86apps` or a pinned `ubuntu-24.04-YYYYMMDD` / `arch-rolling-YYYYMMDD`. Pulling again after a failure continues where the download stopped |
 | `agentpc image build <image> [--iso <path>]` | Build an image locally (Ubuntu ~3 min, Arch ~6 min, `ubuntu-x86apps` ~8 min, `arch-x86apps` and `t3os` ~10 min, Windows ~12 min + ISO download, macOS ~11 min + ~18 GB download; for macOS `--iso` takes a restore image, `.ipsw`). macOS on x86_64 Linux needs `--accept-apple-license`, and its `--iso` is a `BaseSystem.dmg` |
 | `agentpc image ls` (`list`) | List local images with their OS versions |
 | `agentpc image info <image>` | Version, source, build date and desktop server of an image |
@@ -422,7 +422,7 @@ doing anything, and carry on past a failure (exit status 1 if any failed). Every
 | `agentpc doctor` | Check prerequisites, with the macOS and QEMU versions (warns below macOS 15, where x86apps VMs get emulated TSO, and below QEMU 9.0; on Linux QEMU below 8.2 is a failure) |
 | `agentpc clean [-n]` | Free disk space: downloads fetched again when needed (ISOs, cloud images, macOS restore images, the ~830 MB Arch Linux ARM tarball), leftovers of interrupted builds, pulls or checkpoints, and other versions' TSO libraries. Never touches images or VMs, and keeps what a running build, pull or push uses ("kept …"); lists images no VM uses |
 | `agentpc uninstall [--keep-data] [-y]` | Remove agentpc (see [Uninstalling](#uninstalling)) |
-| `agentpc completions <shell>` | Print tab completion for bash, zsh or fish, e.g. `agentpc completions zsh > ~/.zfunc/_agentpc` |
+| `agentpc completions <shell>` | Print tab completion for bash, zsh, fish, elvish or PowerShell, e.g. `agentpc completions zsh > ~/.zfunc/_agentpc` |
 
 ## Images
 
@@ -524,6 +524,7 @@ registry-side immutable tags, a tag check and creation are not atomic.
 | `AGENTPC_APPLE_SMC_KEY` | what the file `~/.agentpc/apple-smc-key` holds | macOS on Linux only: the key itself, from your own Apple computer (see [macOS on Linux](#macos-on-linux)) |
 | `AGENTPC_IMAGE_REPO` | `ghcr.io/pawanpaudel93/agentpc` | Package for `image pull`/`push` (tagged by image name) |
 | `WIN_ISO` | an earlier download, a matching ISO in `~/Downloads`, else a download | Windows ISO used by `image build windows-…` without `--iso` |
+| `AGENTPC_KEEP_RUNNING` | unset | `1` keeps VMs running when the MCP session that started them ends |
 
 Each VM gets its own ports on `127.0.0.1`, derived from its slot number `n` (an existing VM
 moves to its new ports the next time it starts):
@@ -599,9 +600,9 @@ The guest login is `agent` / `agent` for the desktop and `sudo`; SSH takes only 
   desktop tool call gives up after 120 s, and a viewer that won't start no longer fails a VM
   start. The browser viewer (noVNC) is downloaded against a pinned checksum.
 - **Image distribution.** Ubuntu and Arch images are OCI artifacts on GitHub Container Registry: a
-  compressed qcow2 split into 64 MB parts, downloaded in parallel and checksum-verified. A pull
-  checks free disk space first; an interrupted one keeps its verified parts, and pulling again
-  resumes from them. Every layer and the image config are checked against their manifest
+  compressed qcow2 split into 64 MB parts, downloaded ten at a time and checksum-verified. A pull
+  checks free disk space first. A dropped connection continues where its part stopped, and so does
+  pulling again after an interrupted download. Every layer and the image config are checked against their manifest
   digest and size, and the joined disk must pass `qemu-img check` before it replaces the
   current image.
 - **Pinned downloads.** What an image build fetches is pinned and verified: FEX by tag and
@@ -638,7 +639,7 @@ The guest login is `agent` / `agent` for the desktop and `sudo`; SSH takes only 
   disk layout, newer kernel and network watchdog, and its install ping is off.
 - **Agent-ready guests.** Each time a snapshot is captured, a prepare script turns off what
   interrupts unattended work (Windows SmartScreen, updates, first-run and tip pop-ups; Ubuntu's
-  background apt jobs; Arch's pacman timers; macOS's automatic updates, security ones
+  background apt jobs and SSH welcome text; Arch's pacman timers; macOS's automatic updates, security ones
   included, and its screen lock) and installs Google Chrome on Ubuntu for
   cua-driver's browser tools (Arch's image ships Chromium).
 
