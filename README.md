@@ -499,7 +499,7 @@ name. Windows and macOS images can't be redistributed:
 | `ubuntu-24.04-YYYYMMDD` | One specific build (pinned; can't be built locally) | `agentpc image pull ubuntu-24.04-YYYYMMDD` |
 | `ubuntu-24.04-x86apps` | Newest build of Ubuntu 24.04 with x86 programs | `agentpc image pull ubuntu-x86apps` |
 | `ubuntu-24.04-x86apps-YYYYMMDD` | One specific build (pinned; can't be built locally) | `agentpc image pull ubuntu-24.04-x86apps-YYYYMMDD` |
-| `ubuntu-26.04-t3os` | Newest build of t3os, without Claude Code and Chrome: as with t3os itself, your computer gets those from their makers, while it sets up the download | `agentpc image pull t3os` |
+| `ubuntu-26.04-t3os` | Newest build of t3os, without Claude Code, T3 Code and Chrome: as with t3os itself, your computer gets those from their makers, while it sets up the download | `agentpc image pull t3os` |
 | `ubuntu-26.04-t3os-YYYYMMDD` | One specific build (pinned; can't be built locally) | `agentpc image pull t3os-YYYYMMDD` |
 | `arch-rolling` | Newest build of Arch Linux ARM (also tagged `arch`) | `agentpc image pull arch` |
 | `arch-rolling-YYYYMMDD` | One specific build (pinned; can't be built locally) | `agentpc image pull arch-rolling-YYYYMMDD` |

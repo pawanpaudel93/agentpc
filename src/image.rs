@@ -474,14 +474,14 @@ fn scratch_clone(image: &Image) -> Result<BuildGuard> {
     Ok(guard)
 }
 
-/// Write a t3os image's disk, compressed, to `to` without Claude Code and Chrome (also the one
-/// Playwright downloads as its Chromium), whose licenses don't allow sharing copies: like t3os,
-/// each computer gets them from their makers. The guest setup installs them again where the
-/// image is pulled.
+/// Write a t3os image's disk, compressed, to `to` without the programs whose licenses don't allow
+/// sharing copies: Claude Code, Chrome (also the one Playwright downloads as its Chromium) and
+/// T3 Code, which contains Cursor's SDK and Anthropic's. Like t3os, each computer gets them from
+/// their makers: the guest setup installs them again where the image is pulled.
 pub(crate) fn write_t3os_for_push(image: &Image, to: &Path) -> Result<()> {
     let guard = scratch_clone(image)?;
     let inst = &guard.inst;
-    log!("booting {image} to take Claude Code and Chrome out of the published copy");
+    log!("booting {image} to take Claude Code, T3 Code and Chrome out of the published copy");
     qemu::start(inst, &[])?;
     wait_ready(inst, Duration::from_secs(image.os.boot_timeout()))?;
     // A deleted file's data stays on the disk until fstrim drops it.
@@ -492,7 +492,8 @@ pub(crate) fn write_t3os_for_push(image: &Image, to: &Path) -> Result<()> {
          runuser -u agent -- env XDG_RUNTIME_DIR=/run/user/$(id -u agent) \
          systemctl --user stop t3os-update-agents.timer t3os-update-agents.service\n\
          apt-get -o DPkg::Lock::Timeout=300 remove -y -q --allow-change-held-packages google-chrome-stable >/dev/null\n\
-         rm -rf .local/bin/claude .local/share/claude .local/state/claude .cache/claude .cache/ms-playwright\n\
+         rm -rf .local/bin/claude .local/share/claude .local/state/claude .cache/claude \
+         .local/bin/t3 .t3/runtime .cache/t3code .cache/ms-playwright\n\
          sync\nfstrim /\n",
         "push",
     )?;

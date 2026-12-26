@@ -163,19 +163,22 @@ agent_systemctl() {
 }
 agent_systemctl stop t3os-update-agents.timer t3os-update-agents.service
 
-# A downloaded image comes without Claude Code and Chrome, which may not be shared (`agentpc image
-# push` leaves them out). prepare.sh installs Chrome; this is how t3os installs Claude Code.
-if [ ! -x /home/agent/.local/bin/claude ]; then
+# A downloaded image comes without the programs that may not be shared (`agentpc image push` leaves
+# them out): Claude Code, Chrome, which prepare.sh installs, and T3 Code, which has parts of others
+# in it. This is how t3os installs them.
+install_missing() { # name, program, command
+    [ ! -x "$2" ] || return 0
     log=$(mktemp)
-    if ! runuser -l agent -c 'set -o pipefail
-        curl -fsSL --retry 5 https://downloads.claude.ai/claude-code-releases/bootstrap.sh | bash -s latest' \
-        >"$log" 2>&1 || [ ! -x /home/agent/.local/bin/claude ]; then
-        echo "t3os: installing Claude Code failed:" >&2
+    if ! runuser -l agent -c "set -o pipefail; $3" >"$log" 2>&1 || [ ! -x "$2" ]; then
+        echo "t3os: installing $1 failed:" >&2
         tail -n 40 "$log" >&2
         exit 1
     fi
     rm -f "$log"
-fi
+}
+install_missing "Claude Code" /home/agent/.local/bin/claude \
+    'curl -fsSL --retry 5 https://downloads.claude.ai/claude-code-releases/bootstrap.sh | bash -s latest'
+install_missing "T3 Code" /home/agent/.local/bin/t3 'curl -fsSL --retry 5 https://t3.codes/install.sh | sh'
 
 # Playwright's Chromium is Google's build too, so it is also missing there. t3os's script installs
 # what is missing; as in t3os, a failed download of this one stops nothing.
