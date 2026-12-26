@@ -440,7 +440,7 @@ full name when the release matters, e.g. in test harnesses.
 | `ubuntu-<release>` | Any release in [cloud-images.ubuntu.com/releases](https://cloud-images.ubuntu.com/releases/), e.g. `22.04`, `26.04` | `image build ubuntu-22.04`, or `image pull` if published |
 | `ubuntu-x86apps` = `ubuntu-24.04-x86apps` | Ubuntu 24.04 that also runs x86_64 and i386 Linux programs (see [x86_64 Linux programs](#x86_64-linux-programs)) | `image pull` (automatic on first `create`; built locally, ~8 min, if the download fails) or `image build ubuntu-x86apps` |
 | `ubuntu-22.04-x86apps` | 22.04 with x86 programs (x86apps is for 22.04 and 24.04 only) | `image build ubuntu-22.04-x86apps`, or `image pull` if published |
-| `t3os` = `ubuntu-26.04-t3os` | Ubuntu 26.04 with [t3os](https://github.com/pingdotgg/t3os): T3 Code, Claude Code, Codex and a screen per agent (see [t3os](#t3os)) | built locally on first `create` (~15 min), or `image build t3os` |
+| `t3os` = `ubuntu-26.04-t3os` | Ubuntu 26.04 with [t3os](https://github.com/pingdotgg/t3os): T3 Code, Claude Code, Codex and a screen per agent (see [t3os](#t3os)) | `image pull` if published (tried on first `create`; else built locally, ~10 min), or `image build t3os` |
 | `arch` = `arch-rolling` | [Arch Linux ARM](https://archlinuxarm.org) (a community port of Arch), installed from its aarch64 tarball in an Ubuntu helper VM | `image pull` (automatic on first `create`; built locally, ~6 min, if the download fails) or `image build arch` (needs the Ubuntu image, fetched if missing) |
 | `arch-x86apps` = `arch-rolling-x86apps` | Arch Linux ARM that also runs x86_64 and i386 Linux programs (see [x86_64 Linux programs](#x86_64-linux-programs)) | `image pull` (automatic on first `create`; built locally, ~10 min, if the download fails) or `image build arch-x86apps` |
 | `windows-11-25h2` (`windows`) | Windows 11 25H2 (Home/Pro), 7.3 GB ISO from Microsoft | `image build windows` |
@@ -499,6 +499,8 @@ name. Windows and macOS images can't be redistributed:
 | `ubuntu-24.04-YYYYMMDD` | One specific build (pinned; can't be built locally) | `agentpc image pull ubuntu-24.04-YYYYMMDD` |
 | `ubuntu-24.04-x86apps` | Newest build of Ubuntu 24.04 with x86 programs | `agentpc image pull ubuntu-x86apps` |
 | `ubuntu-24.04-x86apps-YYYYMMDD` | One specific build (pinned; can't be built locally) | `agentpc image pull ubuntu-24.04-x86apps-YYYYMMDD` |
+| `ubuntu-26.04-t3os` | Newest build of t3os, without Claude Code, whose license doesn't allow sharing it: setting up the download installs it | `agentpc image pull t3os` |
+| `ubuntu-26.04-t3os-YYYYMMDD` | One specific build (pinned; can't be built locally) | `agentpc image pull t3os-YYYYMMDD` |
 | `arch-rolling` | Newest build of Arch Linux ARM (also tagged `arch`) | `agentpc image pull arch` |
 | `arch-rolling-YYYYMMDD` | One specific build (pinned; can't be built locally) | `agentpc image pull arch-rolling-YYYYMMDD` |
 | `arch-rolling-x86apps` | Newest build of Arch Linux ARM with x86 programs | `agentpc image pull arch-x86apps` |
@@ -780,7 +782,8 @@ and agentpc is not affiliated with it.
   agentpc's viewer. Their VNC password is `agent`.
 - A VM gets 8 GB of memory, 4 CPUs and a 64 GB disk, which is what t3os asks for in a VM.
 - **A new t3os release** needs a new image, not a new agentpc: delete the VMs of the old one and
-  run `agentpc image build t3os`, which always takes the newest release. To keep a VM, ask
+  run `agentpc image build t3os`, which always takes the newest release (a published image has
+  the one of its day). To keep a VM, ask
   an agent in it to update t3os (`t3os update`). `t3os info` shows both versions.
 - **Not in it:** t3os's disk layout, its newer kernel and its network watchdog. Its install ping is
   off.
@@ -927,7 +930,7 @@ describes the code layout for contributors and coding agents.
    the release notes grouped from the Conventional Commit subjects since the last tag), then
    asks before it commits `chore: release vX.Y.Z`, tags `vX.Y.Z`, pushes `main` and the tag,
    and creates the GitHub Release. `--dry-run` stops after building `dist/`.
-2. Publish the Linux images (`ubuntu`, `ubuntu-x86apps`, `arch` and `arch-x86apps`): log `oras` in with a
+2. Publish the Linux images (`ubuntu`, `ubuntu-x86apps`, `t3os`, `arch` and `arch-x86apps`): log `oras` in with a
    token that can write packages (`gh auth refresh -s write:packages`, then
    `gh auth token | oras login ghcr.io -u <user> --password-stdin`), then for each image run
    `agentpc image build <image>` and `agentpc image push <image>`. A push uploads 64 MB parts,

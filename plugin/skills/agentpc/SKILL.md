@@ -360,7 +360,7 @@ pinned driver's schema). Tools that act still go through `use_desktop_tool`.
   `rolling-x86apps-YYYYMMDD` to pin a published build)
   downloads the Arch image on first use, or builds it locally (~6 min) if the download fails.
 - **t3os** (T3 Code, Claude Code, Codex and a private screen per agent, on Ubuntu 26.04): `create_vm(os:
-  "t3os")`, 8 GB; the first one builds the image (~15 min). T3 Code is installed
+  "t3os")`, 8 GB; the first one downloads the image, or builds it (~10 min) if none is published. T3 Code is installed
   but not started: `t3 up --lan --yes`, then `forward_port` 3773 and `t3 pair` for the pairing link.
   The user signs in to the agents themselves. Its agent screens are separate X displays; the
   desktop tools here see the usual desktop. `t3os doctor` checks the guest.

@@ -258,7 +258,7 @@ enum Cmd {
 #[derive(Subcommand)]
 enum ImageCmd {
     /// Build an image locally by installing the OS (Ubuntu ~3 min, Arch ~6 min, ubuntu-x86apps ~8 min,
-    /// arch-x86apps ~10 min, t3os ~15 min, Windows ~12 min, macOS ~11 min)
+    /// arch-x86apps ~10 min, t3os ~10 min, Windows ~12 min, macOS ~11 min)
     #[command(after_help = "\
 Images are <os>-<version>; a bare os means the default version.
   ubuntu-<release>            any release at cloud-images.ubuntu.com/releases (default 24.04)

@@ -146,6 +146,20 @@ EOF
     echo "$want" > "$stamp"
 fi
 
+# A downloaded image comes without Claude Code, which may not be shared (`agentpc image push` leaves
+# it out). This is how t3os installs it.
+if [ ! -x /home/agent/.local/bin/claude ]; then
+    log=$(mktemp)
+    if ! runuser -l agent -c 'set -o pipefail
+        curl -fsSL --retry 5 https://downloads.claude.ai/claude-code-releases/bootstrap.sh | bash -s latest' \
+        >"$log" 2>&1 || [ ! -x /home/agent/.local/bin/claude ]; then
+        echo "t3os: installing Claude Code failed:" >&2
+        tail -n 40 "$log" >&2
+        exit 1
+    fi
+    rm -f "$log"
+fi
+
 # Claude Code gives itself ids when it runs, as desktop.sh and t3os's hourly update make it do. VMs
 # would share them, so each makes its own.
 runuser -u agent -- sh -c 'cd /home/agent && umask 077 && rm -rf .claude/backups &&

@@ -319,7 +319,7 @@ that act, it is marked destructive, and driver updates inside a VM stay blocked.
   emulation (roughly 2–4× slower), but x64 drivers and kernel-mode software don't. Prefer an
   ARM64 build when one exists.
 - **t3os** (T3 Code, Claude Code, Codex and a private screen per agent, on Ubuntu 26.04): `create_vm(os:
-  "t3os")`, 8 GB; the first one builds the image (~15 min). T3 Code is installed
+  "t3os")`, 8 GB; the first one downloads the image, or builds it (~10 min) if none is published. T3 Code is installed
   but not started: `t3 up --lan --yes`, then `forward_port` 3773 and `t3 pair` for the pairing link.
   The user signs in to the agents themselves. Its agent screens are separate X displays; the
   desktop tools here see the usual desktop. `t3os doctor` checks the guest.
@@ -450,6 +450,8 @@ that act, it is marked destructive, and driver updates inside a VM stay blocked.
   boot and `desktop.sh`, with stand-ins for the USB stick, so a new t3os needs only a new image
   build. Don't add edits that depend on the text of its files. Nothing that identifies one machine
   may stay in the image (T3 Code's `~/.t3/userdata`, Tailscale's state): all VMs would share it.
+  Claude Code's license doesn't allow sharing copies, so `image push` takes it out of the published
+  copy, and `t3os.sh` installs it again when a pull sets the image up.
   Shell helpers the Linux guest scripts install (the FEX systemd generator, FEXBash's `sudo`,
   `fex-unit`, the dpkg maintainer-script wrappers, the `.deb` opener) are files in
   `guests/helpers/`, uploaded to `/tmp/agentpc-helpers` before the scripts run and tested

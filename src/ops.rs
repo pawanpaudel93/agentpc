@@ -1597,7 +1597,7 @@ pub(crate) fn fetch_image_locked(image: &Image) -> Result<()> {
             Os::Arch if image.x86_apps() => 10,
             Os::Arch => 6,
             _ if image.x86_apps() => 8,
-            _ if image.t3os() => 15,
+            _ if image.t3os() => 10,
             _ => 3,
         };
         log!("{what} failed ({e:#}); building it locally instead (~{minutes} min)");

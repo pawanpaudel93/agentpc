@@ -460,11 +460,8 @@ pub fn snapshot(image: &Image) -> Result<()> {
     snapshot_locked(image)
 }
 
-/// Apply this agentpc's guest setup (`prepare_guest`) to the image's base disk: boot a clone,
-/// run it, shut down cleanly and make that disk the base. VMs of a non-default size boot from
-/// the base rather than the snapshot, so it must have what the snapshot has (and an Arch
-/// build's base never ran the guest setup at all). Runs before every snapshot.
-fn bake_base(image: &Image) -> Result<()> {
+/// The hidden VM a build uses, as a fresh clone of the image (replacing an interrupted run's).
+fn scratch_clone(image: &Image) -> Result<BuildGuard> {
     let name = format!("_build-{image}");
     if instances_dir().join(&name).is_dir() {
         if let Ok(old) = Instance::load(&name) {
@@ -473,8 +470,58 @@ fn bake_base(image: &Image) -> Result<()> {
         std::fs::remove_dir_all(instances_dir().join(&name))?;
     }
     let guard = BuildGuard::new(Instance::create_scratch(&name, image)?);
+    clone_image(&guard.inst, image)?;
+    Ok(guard)
+}
+
+/// Write a t3os image's disk, compressed, to `to` without Claude Code, whose license doesn't
+/// allow sharing copies. `t3os.sh` installs it again where the image is pulled.
+pub(crate) fn write_t3os_for_push(image: &Image, to: &Path) -> Result<()> {
+    let guard = scratch_clone(image)?;
     let inst = &guard.inst;
-    clone_image(inst, image)?;
+    log!("booting {image} to take Claude Code out of the published copy");
+    qemu::start(inst, &[])?;
+    wait_ready(inst, Duration::from_secs(image.os.boot_timeout()))?;
+    // A deleted file's data stays on the disk until fstrim drops it.
+    run_guest_script(
+        inst,
+        "set -eu\ncd /home/agent\n\
+         rm -rf .local/bin/claude .local/share/claude .local/state/claude .cache/claude\n\
+         sync\nfstrim /\n",
+        "push",
+    )?;
+    qemu::stop(inst)?;
+    compress(&inst.disk(), to)?;
+    std::fs::remove_dir_all(&inst.dir)?;
+    guard.keep();
+    Ok(())
+}
+
+/// Write a copy of a disk for `image push`.
+pub(crate) fn compress(from: &Path, to: &Path) -> Result<()> {
+    run(
+        "qemu-img",
+        &[
+            "convert",
+            "-c",
+            "-O",
+            "qcow2",
+            // Smaller to download and faster to unpack than the default, zlib in 64 KB clusters.
+            "-o",
+            "compression_type=zstd,cluster_size=256K",
+            &from.to_string_lossy(),
+            &to.to_string_lossy(),
+        ],
+    )
+}
+
+/// Apply this agentpc's guest setup (`prepare_guest`) to the image's base disk: boot a clone,
+/// run it, shut down cleanly and make that disk the base. VMs of a non-default size boot from
+/// the base rather than the snapshot, so it must have what the snapshot has (and an Arch
+/// build's base never ran the guest setup at all). Runs before every snapshot.
+fn bake_base(image: &Image) -> Result<()> {
+    let guard = scratch_clone(image)?;
+    let inst = &guard.inst;
     log!("booting {image} to apply this agentpc's guest setup to its disk");
     qemu::start(inst, &[])?;
     wait_ready(inst, Duration::from_secs(image.os.boot_timeout()))?;
