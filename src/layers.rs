@@ -839,6 +839,11 @@ mod tests {
     /// `<root>/images/ubuntu-24.04.qcow2` (1 MB of 1s) and the instances `a`, whose disk is an
     /// overlay on it as `ops::clone_disk` makes one, and the empty `b`. None without QEMU's tools.
     fn fixture(name: &str) -> Option<(PathBuf, Instance, Instance)> {
+        if crate::host::MACOS {
+            // `suited` never layers a Mac's disks, so these paths can't run here.
+            eprintln!("a Mac's disks are never layered; skipped");
+            return None;
+        }
         if crate::qemu::which("qemu-img").is_none() || crate::qemu::which("qemu-io").is_none() {
             eprintln!("no qemu-img and qemu-io here; skipped");
             return None;

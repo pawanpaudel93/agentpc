@@ -806,8 +806,10 @@ mod tests {
 
     #[test]
     fn a_foreign_listener_keeps_the_port_without_a_key_rotation_or_spawn() {
-        let viewer = fixture("foreign");
-        let _foreign = std::net::TcpListener::bind(("127.0.0.1", viewer.port)).unwrap();
+        let mut viewer = fixture("foreign");
+        // Hold the port from the start: one the fixture freed can be taken by a parallel test.
+        let _foreign = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        viewer.port = _foreign.local_addr().unwrap().port();
         let err = viewer
             .ensure(
                 || panic!("must not prepare"),

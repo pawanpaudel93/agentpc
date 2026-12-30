@@ -1290,7 +1290,7 @@ mod tests {
         assert!(super::wait_unlocked(&path, Duration::from_secs(10)).unwrap());
         release.join().unwrap();
         // It keeps no lock of its own.
-        assert!(super::try_lock(&path).is_some());
+        assert!(super::freed(&path));
         std::fs::remove_file(&path).unwrap();
     }
 
