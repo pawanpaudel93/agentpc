@@ -15,7 +15,9 @@ said about `x86apps`, FEX and Prism, and Ubuntu and Arch images are built on fir
 i386 programs on Ubuntu first need `sudo dpkg --add-architecture i386 && sudo apt update`, then their
 libraries (`libc6:i386`). Without KVM (most cloud machines) `list_vms` has a `containers` note: Ubuntu and Arch VMs then run as containers, at full speed,
 but share the computer's kernel (no kernel modules, not for hostile programs), and `checkpoint_vm` saves their disk only. Windows and macOS VMs
-there, and all when the note is `emulated`, run in software emulation, many times slower: give commands longer timeouts or run them in the background, and make few VMs.
+there, and all when the note is `emulated`, run in software emulation, many times slower: give commands longer timeouts or run them in the background, and make few VMs. On Windows there, `launch_app` may
+give up on a name: pass the program's `path` (`C:\Windows\System32\notepad.exe`) instead, and find its window with
+`list_windows` without a `pid`, as such a program may hand over to another process.
 A checkpoint pauses a running VM while its memory is saved, on ext4 too: its
 disk is not copied. Space a deleted checkpoint held there can be freed a while later, as the VM runs.
 Rarely (a slow disk, much data) `checkpoint_vm` is refused after 2 minutes because the VM's disk files are

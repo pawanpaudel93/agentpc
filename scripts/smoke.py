@@ -59,6 +59,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 CALL_TIMEOUT = 900  # create_vm of a Windows image that needs a snapshot can take minutes
+SLOW = False  # a Windows guest without KVM, in software emulation: set by windows()
 
 
 # Output hygiene. A lifecycle reply (create_vm, start_vm, reset_vm, restore_vm, checkpoint_vm,
@@ -292,7 +293,7 @@ def stdout(out):
 
 def poll(fn, seconds=30, every=2):
     """Call fn until it returns something truthy or time runs out; returns the last value."""
-    end = time.time() + seconds
+    end = time.time() + seconds * (6 if SLOW else 1)
     while True:
         value = fn()
         if value or time.time() >= end:
@@ -610,7 +611,7 @@ def execution_checks(m, vm, r, windows):
         unrelated = "pgrep -fx 'sleep 4814' | wc -l"
         leftover = "pgrep -fx 'sleep 4815' | wc -l"
     try:
-        timeout = 2
+        timeout = 20 if SLOW else 2  # long enough for the payload to have begun
         began = time.monotonic()
         res = run(payload, timeout=timeout)
         took = time.monotonic() - began
@@ -1909,7 +1910,8 @@ def windows_lifecycle(m, vm, r):
     def ps(command, **kw):
         return m.tool("run_command", name=vm, command=command, **kw)
 
-    ok, out = ps("& \"$env:windir\\System32\\OpenSSH\\sshd.exe\" -T | Select-String -Pattern '^(passwordauthentication|kbdinteractiveauthentication) '")
+    # Windows' own server, or the one an image built without KVM gets instead.
+    ok, out = ps("& (Get-CimInstance Win32_Service -Filter \"Name='sshd'\").PathName.Trim('\"') -T | Select-String -Pattern '^(passwordauthentication|kbdinteractiveauthentication) '")
     r.check("windows: sshd takes keys only (no password logins)", ok and "passwordauthentication no" in out and "kbdinteractiveauthentication no" in out, out[-200:])
 
     ok, out = ps("Start-Sleep 2; 'smoke-job-done'", background=True)
@@ -2026,6 +2028,9 @@ def windows_lifecycle(m, vm, r):
 
 
 def windows(m, vm, r):
+    global SLOW
+    listing = json.loads(m.tool("list_vms")[1])
+    SLOW = bool(listing.get("containers") or listing.get("emulated"))
     ok, out = m.tool("run_command", name=vm, command="$PSVersionTable.PSEdition")
     r.check("run_command runs PowerShell", ok and "Desktop" in out, out[:200])
     gateway_checks(m, vm, r)
@@ -2049,13 +2054,21 @@ def windows(m, vm, r):
         out[:300],
     )
 
-    ok, app = m.desktop(vm, "launch_app", name="notepad")
+    # In software emulation the driver gives up looking for an app by its name.
+    app = {"path": r"C:\Windows\System32\notepad.exe"} if SLOW else {"name": "notepad"}
+    ok, app = m.desktop(vm, "launch_app", **app)
     pid = app.get("pid") if isinstance(app, dict) else None
     if not r.check("launch_app starts Notepad", ok and pid, str(app)[:200]):
         return
     time.sleep(3)
-    _, w = m.desktop(vm, "list_windows", pid=pid)
-    wins = w.get("windows", []) if isinstance(w, dict) else []
+
+    def shown():
+        _, w = m.desktop(vm, "list_windows", **({} if SLOW else {"pid": pid}))
+        return [x for x in (w.get("windows", []) if isinstance(w, dict) else [])
+                if not SLOW or x.get("app_name") == "Notepad.exe"]
+    wins = poll(shown, 10)
+    if SLOW and wins:  # that notepad.exe only starts the app, a process of its own
+        pid = wins[0]["pid"]
     titles = [x.get("title", "") for x in wins]
     r.check("no Notepad first-run tip", "PopupHost" not in titles, str(titles))
     main = next((x for x in wins if "Notepad" in x.get("title", "")), None)
