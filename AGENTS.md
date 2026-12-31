@@ -14,7 +14,7 @@ computer guests are x86_64 too: x64 Windows and x86 Linux programs run directly,
 said about `x86apps`, FEX and Prism, and Ubuntu and Arch images are built on first use, not downloaded.
 i386 programs on Ubuntu first need `sudo dpkg --add-architecture i386 && sudo apt update`, then their
 libraries (`libc6:i386`). Without KVM (most cloud machines) `list_vms` has a `containers` note: Ubuntu and Arch VMs then run as containers, at full speed,
-but share the computer's kernel (no kernel modules, not for hostile programs), and `checkpoint_vm` saves their disk only. Windows VMs
+but share the computer's kernel (no kernel modules, not for hostile programs), and `checkpoint_vm` saves their disk only. Windows and macOS VMs
 there, and all when the note is `emulated`, run in software emulation, many times slower: give commands longer timeouts or run them in the background, and make few VMs.
 A checkpoint pauses a running VM while its memory is saved, on ext4 too: its
 disk is not copied. Space a deleted checkpoint held there can be freed a while later, as the VM runs.
@@ -312,8 +312,8 @@ that act, it is marked destructive, and driver updates inside a VM stay blocked.
   a firewall rule for it). An offline VM can't reach `10.0.2.2` but forwarded TCP ports still
   work (UDP forwards don't: its network drops the guest's UDP). Every VM's own address is
   `10.0.2.15`, so a service that advertises its address advertises the same one from each VM;
-  peers elsewhere reach it only through a forward. On a Linux host, Ubuntu and Arch
-  guests get its proxy (`https_proxy`, …) and added certificates at each start. Other guests, and all on a Mac, inherit no
+  peers elsewhere reach it only through a forward. On a Linux host, Ubuntu, Arch and
+  Windows guests get its proxy (`https_proxy`, …) and added certificates at each start. macOS guests, and all on a Mac, inherit no
   proxy; set `HTTP(S)_PROXY` and import a corporate CA in the guest itself (on
   macOS in a Terminal on its desktop, since the password dialog can't be answered over SSH: `sudo
   security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain <cert>`).
@@ -411,7 +411,7 @@ that act, it is marked destructive, and driver updates inside a VM stay blocked.
   `ci:` or `chore:`, then a short imperative subject; add a brief bullet body only if needed.
 - Rust, single binary `agentpc` (CLI + MCP server). `src/main.rs` is the CLI; modules:
   `instance` (VMs, images, on-disk layout), `qemu`, `mapped` (a saved VM's memory as a file; `src/hugemem.c`, built by `build.rs`, is loaded into QEMU to copy it into huge pages, or to map it when memory is short), `vz` (macOS VMs, see below), `ops` (lifecycle),
-  `hostnet` (the Linux host's proxy and added certificates, given to Linux guests at each start and
+  `hostnet` (the Linux host's proxy and added certificates, given to Linux and Windows guests at each start and
   to a build's VM only while it works: they must never end up in an image),
   `guest` (guest scripts for the checkpoint flush, job-record cleanup and each start's settings),
   `shared_ssh` (the SSH connections a Linux VM's commands share: each command first checks in the
@@ -452,7 +452,7 @@ that act, it is marked destructive, and driver updates inside a VM stay blocked.
   too. `AGENTPC_CONTAINERS=0` emulates them instead; test both after changing a guest's setup.
 - `src/wim.rs` copies Windows' files to a new disk itself where the installer would be emulated; then
   `guests/windows/fill.cmd`, the answer file's first command in Windows PE, does the rest of what Setup would (boot
-  files, drivers, scripts). If either fails, the build starts over with a blank disk and lets Setup install Windows as elsewhere.
+  files, drivers, scripts), and leaves out apps that take an emulated computer over 30 minutes to prepare. If either fails, the build starts over with a blank disk and lets Setup install Windows as elsewhere.
 - `guests/ubuntu/`, `guests/arch/` and `guests/windows/` are written for ARM64; the `*_X86_64*`
   tables in `image.rs` list what an x86_64 guest gets instead (bump cua-driver's checksums there
   too). x86_64 images have their own registry

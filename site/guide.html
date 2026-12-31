@@ -104,7 +104,7 @@
                 <tr><th>Requirement</th><th>Details</th></tr>
               </thead>
               <tbody>
-                <tr><td>Hardware</td><td>Apple Silicon Mac, M1 or later (tested on M4), or an x86_64 or ARM64 Linux computer (tested on x86_64). Linux needs KVM for fast Windows and macOS VMs; without it, as on most cloud machines, an agentpc newer than 0.2.2 runs Ubuntu and Arch ones as containers at full speed, and Windows in software emulation, many times slower.</td></tr>
+                <tr><td>Hardware</td><td>Apple Silicon Mac, M1 or later (tested on M4), or an x86_64 or ARM64 Linux computer (tested on x86_64). Linux needs KVM for fast Windows and macOS VMs; without it, as on most cloud machines, an agentpc newer than 0.2.2 runs Ubuntu and Arch ones as containers at full speed, and Windows (and, untried, macOS) in software emulation, many times slower.</td></tr>
                 <tr><td>macOS version</td><td>On a Mac: a version QEMU supports: the current one and, for up to two years, the previous one (tested on macOS 15).</td></tr>
                 <tr><td>Runtime</td><td>QEMU, from Homebrew on a Mac (the installer adds Homebrew too if needed) or the distribution's packages on Linux (8.2 or newer). The installer handles it.</td></tr>
                 <tr><td>Memory</td><td>4 GB per running Ubuntu or Arch VM, 8 GB per running Windows, macOS or t3os VM.</td></tr>
@@ -265,7 +265,7 @@
                 </tr>
                 <tr>
                   <td>Through a corporate proxy</td>
-                  <td>On a Linux host, Ubuntu and Arch guests get its proxy (<code translate="no">https_proxy</code>, <code translate="no">http_proxy</code>, <code translate="no">no_proxy</code>) and the certificates added to its trusted ones (needs an agentpc newer than 0.2.2). Other guests, and all on a Mac, inherit no proxy. Set <code translate="no">HTTP_PROXY</code>/<code translate="no">HTTPS_PROXY</code> in the guest and import your root CA (<code translate="no">Import-Certificate</code> on Windows, <code translate="no">update-ca-certificates</code> on Ubuntu, <code translate="no">sudo trust anchor --store &lt;cert&gt;</code> on Arch, <code translate="no">sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain &lt;cert&gt;</code> on macOS, in a Terminal on its desktop: its password dialog can't be answered over SSH).</td>
+                  <td>On a Linux host, Ubuntu, Arch and Windows guests get its proxy (<code translate="no">https_proxy</code>, <code translate="no">http_proxy</code>, <code translate="no">no_proxy</code>) and the certificates added to its trusted ones (needs an agentpc newer than 0.2.2). macOS guests, and all on a Mac, inherit no proxy. Set <code translate="no">HTTP_PROXY</code>/<code translate="no">HTTPS_PROXY</code> in the guest and import your root CA (<code translate="no">Import-Certificate</code> on Windows, <code translate="no">update-ca-certificates</code> on Ubuntu, <code translate="no">sudo trust anchor --store &lt;cert&gt;</code> on Arch, <code translate="no">sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain &lt;cert&gt;</code> on macOS, in a Terminal on its desktop: its password dialog can't be answered over SSH).</td>
                 </tr>
               </tbody>
             </table>

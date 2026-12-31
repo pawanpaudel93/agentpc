@@ -140,7 +140,7 @@ than 0.2.2 works there too. It picks the way by itself, and the tools are the sa
 | --- | --- | --- |
 | Ubuntu, Arch | directly on the computer's processor, as a **container** with the same disk, desktop and network | full |
 | Windows | in QEMU's software emulation | many times slower than with KVM |
-| macOS | not without KVM | |
+| macOS (x86_64 computers) | in QEMU's software emulation, **not yet tried with macOS itself**: see [macOS on Linux](#macos-on-linux) | many times slower than with KVM |
 
 `agentpc doctor` says which way VMs run and what is missing, and `list_vms` and each start tell the agent.
 
@@ -168,7 +168,7 @@ computer's kernel, because only a guest's kernel needs KVM. So:
 - They need root, `/dev/fuse`, `/dev/net/tun`, loop devices, and `qemu-storage-daemon` (it comes with QEMU) and
   `e2fsprogs`. Where one is missing, Ubuntu and Arch VMs run in emulation too.
 
-**Emulation** is used for Windows, and for all with `AGENTPC_CONTAINERS=0`:
+**Emulation** is used for Windows and macOS, and for all with `AGENTPC_CONTAINERS=0`:
 
 - **Build the image beforehand**, in the machine's setup and not in an agent's first `create_vm`. Keep `~/.agentpc` if
   the machine is thrown away after each session, or it is built again.
@@ -177,7 +177,8 @@ computer's kernel, because only a guest's kernel needs KVM. So:
 - One VM uses up to 4 of the computer's cores. Run few at once.
 - **Windows**: install two more packages before `agentpc image build windows` (`sudo apt install wimtools ntfs-3g`). With
   them, and what containers need, agentpc copies Windows' files to its disk itself. Without them Windows' installer does,
-  which takes over an hour longer.
+  which takes over an hour longer. Such an image also leaves out apps that take long to prepare (Xbox, Teams, Widgets,
+  Outlook and others; the Store has them), and its SSH server is Microsoft's own release, not Windows Update's.
 
 An image built without KVM has no snap, and no "command not found" hints: `sudo systemctl unmask --now snapd.socket
 snapd.service` brings snap back in an emulated VM. VMs get the computer's proxy and certificates, see
@@ -758,12 +759,13 @@ Mac's network (a VPN or proxy configured on the Mac applies to a VM's outbound t
 - **Offline VMs** (`--offline` / `offline: true`) can't reach `10.0.2.2` or the internet, but
   TCP ports you forward from the Mac still reach them. UDP forwards don't work there: the
   offline network drops every UDP datagram the guest sends, replies included.
-- **Proxy / CA on Linux hosts:** Ubuntu and Arch VMs get the proxy that agentpc's own environment names
+- **Proxy / CA on Linux hosts:** Ubuntu, Arch and Windows VMs get the proxy that agentpc's own environment names
   (`https_proxy`, `http_proxy` and `no_proxy`, in either case) and the certificates the computer's owner added to
   its trusted ones, at each start (needs an agentpc newer than 0.2.2). A proxy on the computer's own `127.0.0.1`
-  becomes `10.0.2.2` in the guest. Logins, `sudo`, `apt` and the browser use them; images never contain them.
+  becomes `10.0.2.2` in the guest. Logins, `sudo`, `apt` and the browser use them (on Windows new logins, the browsers, PowerShell and
+  services; a proxy with a login in its address only new logins); images never contain them.
   A proxy address with a login in it isn't handed over unless `AGENTPC_GUEST_PROXY=1` is set; `0` turns all of this off.
-- **Corporate proxy / CA elsewhere:** a guest inherits no proxy settings from a Mac, and Windows guests none at all. Set `HTTP_PROXY`
+- **Corporate proxy / CA elsewhere:** a guest inherits no proxy settings from a Mac, and macOS guests none at all. Set `HTTP_PROXY`
   and `HTTPS_PROXY` inside the guest, and import your corporate root CA with
   `Import-Certificate` (Windows), `update-ca-certificates` (Ubuntu),
   `sudo trust anchor --store <cert>` (Arch) or `sudo security add-trusted-cert -d -r trustRoot
@@ -828,7 +830,8 @@ already running — then rerun the command. If its reply was `connection_lost` w
 
 ### macOS on Linux
 
-Experimental: the build has only been run with a stand-in for macOS, not with macOS itself.
+Experimental: the build has only been run with a stand-in for macOS, not with macOS itself. Without KVM it is
+software emulation, which an agentpc newer than 0.2.2 tries: expect an install to take many hours.
 
 **Apple's license allows macOS only on Apple-branded computers**, and in VMs only on ones already
 running macOS. agentpc includes no Apple software; whether you may do this on your computer is for
@@ -836,8 +839,8 @@ you to know, and the build doesn't start without `--accept-apple-license`.
 
 An x86_64 computer needs:
 
-- a processor with AVX2 (Intel from 2013 on, AMD Ryzen), KVM, and 90 GB of free disk;
-- KVM set to ignore unknown processor registers: `echo 'options kvm ignore_msrs=1' | sudo tee
+- 90 GB of free disk, and for any speed KVM and a processor with AVX2 (Intel from 2013 on, AMD Ryzen);
+- KVM, where there is one, set to ignore unknown processor registers: `echo 'options kvm ignore_msrs=1' | sudo tee
   /etc/modprobe.d/agentpc-kvm.conf`, then restart;
 - the 64-character key from your Apple computer's SMC chip, in `~/.agentpc/apple-smc-key` or
   `$AGENTPC_APPLE_SMC_KEY`. agentpc doesn't include it.

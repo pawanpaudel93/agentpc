@@ -2607,7 +2607,12 @@ fn windows_setup_img(img: &Path, filled: bool) -> Result<()> {
 
 /// Write `img`, a FAT disk of `size` bytes named `label` holding `files` by path: a setup disk
 /// made without the operating system's own tools.
-fn fat_disk(img: &Path, label: &str, size: usize, files: &[(String, Vec<u8>)]) -> Result<()> {
+pub(crate) fn fat_disk(
+    img: &Path,
+    label: &str,
+    size: usize,
+    files: &[(String, Vec<u8>)],
+) -> Result<()> {
     use std::io::Write;
     let mut name = [b' '; 11];
     name[..label.len()].copy_from_slice(label.as_bytes());
