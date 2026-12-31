@@ -233,6 +233,7 @@ const UBUNTU_T3OS: &str = include_str!("../guests/ubuntu/t3os.sh");
 const FEX_PATCH: &str = include_str!("../guests/ubuntu/fex.patch");
 const WIN_FILL: &str = include_str!("../guests/windows/fill.cmd");
 const WIN_PREPARE: &str = include_str!("../guests/windows/prepare.ps1");
+const WIN_NATIVE: &str = include_str!("../guests/windows/native.ps1");
 /// Helpers the Linux guest scripts install (`guests/helpers/`), uploaded to
 /// /tmp/agentpc-helpers before they run. Kept as files so CI can test them without a VM.
 const LINUX_HELPERS: &[(&str, &str)] = &[
@@ -1302,6 +1303,10 @@ fn prepare_scripts(inst: &Instance) -> Result<()> {
         script = windows_prepare_here(&script);
     }
     run_guest_script(inst, &script, "prepare")?;
+    if inst.os == Os::Windows {
+        log!("compiling PowerShell for this Windows");
+        run_guest_script(inst, WIN_NATIVE, "native")?;
+    }
     if inst.image.t3os() {
         log!("setting up t3os (the first time it downloads its tools: 10+ min)");
         run_guest_script(inst, UBUNTU_T3OS, "t3os")?;
@@ -1429,6 +1434,9 @@ pub fn guest_scripts_id(image: &Image) -> String {
         }
     }
     h.update(prepare_script(image.os));
+    if image.os == Os::Windows {
+        h.update(WIN_NATIVE);
+    }
     h.finalize()[..8]
         .iter()
         .map(|b| format!("{b:02x}"))
@@ -2415,15 +2423,15 @@ fn windows_setup_files(filled: bool) -> Result<Vec<(String, Vec<u8>)>> {
 /// elsewhere, needs 10 minutes of a computer's work for it, and refuses a proxy that signs with a
 /// certificate of its own.
 fn windows_ssh_server() -> Result<PathBuf> {
-    const VERSION: &str = "v9.8.3.0p2-Preview";
+    const VERSION: &str = "v9.5.0.0p1-Beta";
     let (file, sha256) = match Arch::HOST {
         Arch::Arm64 => (
             "OpenSSH-ARM64.zip",
-            "9c1c2e346ea7c76ddbd7e82e231c014e9e30fd497550c727adcdfdb8ca08642d",
+            "e6a7e39266485eb98ce5396c61a9931e7826502c71bf5234dfdda5bee3882f23",
         ),
         Arch::X86_64 => (
             "OpenSSH-Win64.zip",
-            "0ca131f3a78f404dc819a6336606caec0db1663a692ccc3af1e90232706ada54",
+            "bd48fe985d400402c278c485db20e6a82bc4c7f7d8e0ef5a81128f523096530c",
         ),
     };
     let archive = cache_dir().join(format!("{VERSION}-{file}"));

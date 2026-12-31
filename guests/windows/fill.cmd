@@ -42,6 +42,17 @@ for /f "delims=" %%K in ('reg query "%APPS%"') do for /f "tokens=11 delims=\_" %
   for %%A in (%SKIP%) do if /i "%%A"=="%%N" call :step reg delete "%%K" /f
 )
 call :step reg unload HKLM\NEW || goto failed
+rem What scans and indexes files all the time costs an emulated computer most of its processor.
+rem Defender's own start types can only be changed from outside.
+call :step reg load HKLM\NEW W:\Windows\System32\config\SYSTEM || goto failed
+for %%S in (WinDefend WdFilter WdNisDrv WdNisSvc WdBoot MDCoreSvc SysMain WSearch DiagTrack) do (
+  reg query HKLM\NEW\ControlSet001\Services\%%S >nul 2>&1 && call :step reg add HKLM\NEW\ControlSet001\Services\%%S /v Start /t REG_DWORD /d 4 /f
+)
+call :step reg unload HKLM\NEW || goto failed
+rem A new user's first sign-in installs OneDrive, which prepare.ps1 turns off.
+call :step reg load HKLM\NEW W:\Users\Default\NTUSER.DAT || goto failed
+call :step reg delete HKLM\NEW\Software\Microsoft\Windows\CurrentVersion\Run /v OneDriveSetup /f
+call :step reg unload HKLM\NEW || goto failed
 
 call :step bcdboot W:\Windows /s S: /f UEFI || goto failed
 call :step xcopy "%FROM%\$OEM$\$$" W:\Windows /s /e /h /y /q || goto failed

@@ -791,7 +791,7 @@ elseif (Test-Path "{WINDOWS_CUA_DRIVER}") {{ if ((& "{WINDOWS_CUA_DRIVER}" statu
 elseif (Test-Path C:\uv\bin\windows-mcp.exe) {{ 'old' }}
 else {{ 'missing' }}"#
             );
-            let out = ssh_within(inst, &probe, Duration::from_secs(20));
+            let out = ssh_within(inst, &probe, patient(inst, READY_LIMIT));
             Ok(
                 match out
                     .as_ref()
@@ -1891,7 +1891,7 @@ fn wait_settled(inst: &Instance, untouched: bool, warm: bool, running: bool) -> 
         std::thread::scope(|s| {
             let settled = s.spawn(|| {
                 let start = Instant::now();
-                settle_guest(inst, untouched, READY_LIMIT).is_ok()
+                settle_guest(inst, untouched, patient(inst, READY_LIMIT)).is_ok()
                     && start.elapsed() < Duration::from_secs(2)
             });
             let took = wait_usable(inst, limit, warm, || ready(inst));
@@ -1901,7 +1901,7 @@ fn wait_settled(inst: &Instance, untouched: bool, warm: bool, running: bool) -> 
         (wait_usable(inst, limit, warm, || ready(inst)), false)
     };
     let took = took?;
-    if !settled && let Err(e) = settle_guest(inst, untouched, SETTLE_LIMIT) {
+    if !settled && let Err(e) = settle_guest(inst, untouched, patient(inst, SETTLE_LIMIT)) {
         log!("{}: {e}", inst.name);
     }
     Ok(took)
@@ -2262,7 +2262,9 @@ pub fn checkpoint(inst: &Instance, label: &str) -> Result<String> {
     }
     // Before the pause: a VM made from this checkpoint (create_vm from_checkpoint) boots cold
     // from its disk, which then has to hold what the guest still kept in its page cache.
-    let flush = flush_step(inst.running(), || flush_guest(inst, FLUSH_LIMIT));
+    let flush = flush_step(inst.running(), || {
+        flush_guest(inst, patient(inst, FLUSH_LIMIT))
+    });
     if let Flush::NotFlushed(why) = &flush {
         log!(
             "{}: the guest did not flush its writes ({why}); checkpointing anyway",
@@ -2621,6 +2623,11 @@ fn once_more(
 
 /// How long a guest may take to answer whether it is ready; and a Linux one, to be settled.
 const READY_LIMIT: Duration = Duration::from_secs(20);
+
+/// `limit`, and more for an emulated guest, where PowerShell alone can take 20 s to start.
+fn patient(inst: &Instance, limit: Duration) -> Duration {
+    limit * crate::container::patience(inst.os)
+}
 
 /// `READY_LIMIT`, and more the longer it takes: on a computer so busy that each login needs over
 /// 20 s, a guest that is ready would never be found to be.
