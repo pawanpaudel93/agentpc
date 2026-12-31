@@ -38,6 +38,7 @@ enum Link {
     Socket(UnixDatagram),
     /// The network card of a guest that runs as a container (see `container`), whose own VNC
     /// server answers on this port of the computer.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     Card(OwnedFd, u16),
 }
 
@@ -69,6 +70,7 @@ impl Network {
     }
 
     /// Start it for a container's network card, with `vnc_port` leading to its VNC server.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub fn for_card(config: Config, vnc_port: u16, card: OwnedFd) -> Result<Self> {
         Self::over(config, Link::Card(card, vnc_port))
     }

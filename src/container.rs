@@ -220,6 +220,7 @@ fn meminfo(limit: u64, used: u64, stat: &str) -> String {
 }
 
 /// The partition with the guest's root file system: its largest ext4 one.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn root_partition(disk: &std::fs::File, partitions: &[Partition]) -> Result<Partition> {
     use std::os::unix::fs::FileExt;
     partitions

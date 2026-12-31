@@ -1,4 +1,5 @@
 //! GUID partition tables, as this computer changes them on a guest's disk.
+#![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
 use std::os::unix::fs::FileExt;
 
