@@ -2437,10 +2437,16 @@ if (Test-Path "$d\{id}.exit") {{
   if ($n) {{ "job {id} had exited with code $code; stopped $n process(es) it left running" }} else {{ "job {id} already exited with code $code" }}
   {exited}exit 0
 }}
-if (-not $n -and ($fg -or ($t -and $t.LastRunTime.Year -gt 2000))) {{ "job {id} is not running"; exit 0 }}
+if (-not $n -and ($fg -or ($t -and $t.LastRunTime.Year -gt 2000))) {{ {ended}"job {id} is not running"; exit 0 }}
 Set-Content -Encoding ascii "$d\{id}.stopped" '{why}'
 if ($n) {{ "stopped job {id} ($n process(es))" }} else {{ "stopped job {id} before it started" }}"#,
         tasks = WINDOWS_TASKS,
+        // The command's wrapper found the tombstone and ended by itself, before the command started.
+        ended = if cancel {
+            format!("Set-Content -Encoding ascii \"$d\\{id}.stopped\" '{why}'; ")
+        } else {
+            String::new()
+        },
         prefix = if cancel {
             format!(
                 "try {{ [void][IO.Directory]::CreateDirectory($d); [IO.File]::WriteAllText(\"$d\\{id}.cancel\", '') }} catch {{ exit 5 }}\n\

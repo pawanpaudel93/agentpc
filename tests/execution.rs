@@ -768,6 +768,44 @@ fn a_windows_stop_that_cannot_list_processes_never_confirms() {
     );
 }
 
+/// A run stopped between its wrapper's record and its command: the wrapper has ended by itself, on
+/// the tombstone, before the stop looks for it. A slow (emulated) VM gets there at a short timeout.
+/// The record then says what stopped it, not "ended without an exit code".
+#[test]
+fn a_windows_run_stopped_just_before_its_command_is_recorded_as_stopped() {
+    if !have_pwsh() {
+        return;
+    }
+    let home = tempdir();
+    let real = home.join("agentpc-bg");
+    std::fs::create_dir_all(&real).unwrap();
+    for (ext, body) in [("fg", ""), ("pid", "999999999 1")] {
+        std::fs::write(real.join(format!("212.{ext}")), body).unwrap();
+    }
+    let list = "function Get-CimInstance { [pscustomobject]@{ ProcessId = [uint32]1; \
+                ParentProcessId = [uint32]0; CommandLine = 'x'; CreationDate = Get-Date } }\n";
+    let stop = |cancel| {
+        pwsh(
+            &home,
+            &format!("{list}{}", windows_stop_script(212, cancel)),
+        )
+    };
+    let stopped = real.join("212.stopped");
+    // stop_job on a run that ended without a record: not what ended it.
+    let out = stop(false);
+    let said = String::from_utf8_lossy(&out.stdout).to_string();
+    assert_eq!(out.status.code(), Some(0), "{said}");
+    assert!(!stopped.exists(), "{said}");
+    let out = stop(true);
+    let said = String::from_utf8_lossy(&out.stdout).to_string();
+    assert_eq!(
+        Cancel::from_stop(out.status.code(), false, &said, 45),
+        Cancel::Stopped { exited: None },
+        "{said}"
+    );
+    assert_eq!(std::fs::read_to_string(stopped).unwrap().trim(), "timeout");
+}
+
 /// Runs a Linux job script with HOME pointing at `home`, as far as it gets without /proc:
 /// the record checks before any process work.
 fn bash_in(home: &TempDir, script: &str) -> std::process::Output {
