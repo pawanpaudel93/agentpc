@@ -122,6 +122,16 @@ pub fn machine_type() -> String {
         .clone()
 }
 
+/// QEMU's version, as in `8.2.2`.
+pub fn version() -> Result<String> {
+    let out = Command::new(qemu_bin()?).arg("--version").output()?;
+    String::from_utf8_lossy(&out.stdout)
+        .split_once("version ")
+        .and_then(|(_, rest)| rest.split_whitespace().next())
+        .map(str::to_string)
+        .context("QEMU doesn't tell its version")
+}
+
 /// Sidecar next to a saved-state file recording the machine type it was captured on.
 fn machine_sidecar(state: &Path) -> PathBuf {
     let mut s = state.as_os_str().to_owned();
