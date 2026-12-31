@@ -3,6 +3,9 @@
 # on a fast computer. Windows itself would do this only after hours, and in every VM again.
 # Not critical: without it, commands only start slower.
 $ProgressPreference = 'SilentlyContinue'
+# What Windows would compile is mostly for programs few VMs run, and would keep this build and every
+# new VM busy for a long time.
+Get-ScheduledTask -TaskPath '\Microsoft\Windows\.NET Framework\' | Disable-ScheduledTask | Out-Null
 $modules = 'Microsoft.PowerShell.Management', 'Microsoft.PowerShell.Utility', 'Microsoft.PowerShell.Security', 'CimCmdlets'
 Import-Module $modules
 # Loads what these need, too.
@@ -28,6 +31,4 @@ while ($todo.Count -or $running.Count) {
     $done, $running = $running.Where({ $_.HasExited }, 'Split')
     $done | Where-Object ExitCode -ne 0 | ForEach-Object { "not compiled: $($_.Compiles) (exit code $($_.ExitCode))" }
 }
-# The rest of its list is for programs few VMs run, and would keep every new VM busy for a long time.
-Get-ScheduledTask -TaskPath '\Microsoft\Windows\.NET Framework\' | Disable-ScheduledTask | Out-Null
 exit 0

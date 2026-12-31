@@ -2397,11 +2397,15 @@ $ps = "$d\{id}.ps1"; $log = "$d\{id}.log"; $exit = "$d\{id}.exit"; $task = 'agen
 [IO.File]::WriteAllText($ps, [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{b64}')), (New-Object Text.UTF8Encoding $true))
 $inner = "& '$ps' *>&1 | Out-File -Encoding utf8 '$log'; `$c = `$LASTEXITCODE; if (`$null -eq `$c) {{ `$c = 0 }}; Set-Content -Encoding utf8 '$exit' `$c"
 # Headless, or the job's console is a window on the desktop for as long as it runs.
-$a = New-ScheduledTaskAction -Execute 'conhost.exe' -Argument "--headless powershell.exe -NoProfile -ExecutionPolicy Bypass -Command `"$inner`""
-$p = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Highest
-$s = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
-Register-ScheduledTask -TaskName $task -Action $a -Principal $p -Settings $s -Force | Out-Null
-Start-ScheduledTask -TaskName $task
+$ErrorActionPreference = 'Stop'
+$s = New-Object -ComObject Schedule.Service; $s.Connect(); $t = $s.NewTask(0)
+$a = $t.Actions.Create(0); $a.Path = 'conhost.exe'
+$a.Arguments = "--headless powershell.exe -NoProfile -ExecutionPolicy Bypass -Command `"$inner`""
+$t.Settings.ExecutionTimeLimit = 'PT0S'; $t.Settings.DisallowStartIfOnBatteries = $false; $t.Settings.StopIfGoingOnBatteries = $false
+# As the user at the desktop, with all its rights. 6: create or replace; 3: logged in.
+$t.Principal.RunLevel = 1
+$r = $s.GetFolder('\').RegisterTaskDefinition($task, $t, 6, $env:USERNAME, $null, 3)
+[void]$r.Run($null)
 $log"#
         )),
     }
@@ -2569,7 +2573,7 @@ async fn wait_for_service(
     let (inst, link, name, generation) = (&inst, &link, &req.name, &generation);
     readiness::wait(
         &req,
-        readiness::Pacing::DEFAULT,
+        readiness::Pacing::patient(crate::container::patience(inst.os)),
         |q, budget| {
             let q = q.clone();
             async move {
@@ -2600,7 +2604,7 @@ async fn guest_probe(
         Os::Macos => readiness::macos_probe_script(q, budget),
         Os::Windows => ops::windows_command(&readiness::windows_probe_script(q, budget)),
     };
-    let secs = (budget + readiness::Pacing::DEFAULT.transport)
+    let secs = (budget + readiness::Pacing::patient(crate::container::patience(inst.os)).transport)
         .as_secs_f64()
         .ceil() as u64;
     let raw = poll(inst, link, &script, secs)
@@ -2640,9 +2644,10 @@ async fn guest_job_now(
 ) -> jobs::JobStatus {
     let mut req = jobs::Request::new(name, id, 0, Duration::ZERO, None, generation.to_string());
     req.cap = 0;
+    let times = crate::container::patience(inst.os);
     let pacing = jobs::Pacing {
-        ceiling: budget + readiness::Pacing::DEFAULT.transport,
-        ..jobs::Pacing::DEFAULT
+        ceiling: budget + readiness::Pacing::patient(times).transport,
+        ..jobs::Pacing::patient(times)
     };
     jobs::observe(&req, pacing, |q, timeout| {
         guest_status(inst, link, id, q.clone(), timeout)
@@ -2683,7 +2688,8 @@ async fn job_status(a: JobArgs) -> CallToolResult {
     let req = jobs::Request::new(&a.name, a.id, a.tail_lines, wait, resume, generation);
     let link = poll_link(&inst);
     let (inst, link) = (&inst, &link);
-    jobs::observe(&req, jobs::Pacing::DEFAULT, |q, timeout| {
+    let pacing = jobs::Pacing::patient(crate::container::patience(inst.os));
+    jobs::observe(&req, pacing, |q, timeout| {
         guest_status(inst, link, a.id, q.clone(), timeout)
     })
     .await

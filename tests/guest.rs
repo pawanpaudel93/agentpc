@@ -293,30 +293,38 @@ fn the_windows_flush_parses() {
     parses_in_pwsh(WINDOWS_FLUSH);
 }
 
-/// Get-Volume and Write-VolumeCache exist only on Windows: stand-ins with their shape. Volumes
-/// C and D are fixed NTFS; E is removable, F is FAT32, and one fixed NTFS volume has no letter.
-const VOLUME_STUBS: &str = r#"function Get-Volume { [CmdletBinding()] param() @(
-  [pscustomobject]@{ DriveLetter = [char]'C'; DriveType = 'Fixed'; FileSystem = 'NTFS' },
-  [pscustomobject]@{ DriveLetter = [char]'D'; DriveType = 'Fixed'; FileSystem = 'NTFS' },
-  [pscustomobject]@{ DriveLetter = [char]'E'; DriveType = 'Removable'; FileSystem = 'NTFS' },
-  [pscustomobject]@{ DriveLetter = [char]'F'; DriveType = 'Fixed'; FileSystem = 'FAT32' },
-  [pscustomobject]@{ DriveLetter = $null; DriveType = 'Fixed'; FileSystem = 'NTFS' }) }
+/// `fsutil` and Write-VolumeCache exist only on Windows: stand-ins. Drives C and D are fixed NTFS;
+/// E is removable, F is FAT32 and G an empty card reader. `fsutil` fails for `$global:old`, like
+/// one that can't flush, and both for `$global:failOn`.
+const VOLUME_STUBS: &str = r#"function Drive($Name, $DriveType, $DriveFormat, $IsReady = $true) { [pscustomobject]@{ Name = $Name; DriveType = $DriveType; DriveFormat = $DriveFormat; IsReady = $IsReady } }
+$global:drives = @((Drive 'C:\' Fixed NTFS), (Drive 'D:\' Fixed NTFS), (Drive 'E:\' Removable NTFS), (Drive 'F:\' Fixed FAT32), (Drive 'G:\' Fixed $null $false))
 $global:flushed = @()
-function Write-VolumeCache { [CmdletBinding()] param($DriveLetter) if ("$DriveLetter" -eq $global:failOn) { throw "flush of $DriveLetter failed" }; $global:flushed += "$DriveLetter" }"#;
+function fsutil { if ("$args" -notmatch '^volume flush ([A-Z]):$') { throw "fsutil $args" }; $l = $Matches[1]; $global:LASTEXITCODE = [int]($l -in $global:old, $global:failOn); if (-not $global:LASTEXITCODE) { $global:flushed += $l } }
+function Write-VolumeCache { [CmdletBinding()] param($DriveLetter) if ("$DriveLetter" -eq $global:failOn) { throw "flush of $DriveLetter failed" }; $global:flushed += "cache $DriveLetter" }"#;
+
+/// Whether the flush succeeds, and what it printed, after `set`.
+fn windows_flush(set: &str) -> (bool, String) {
+    let drives = "[IO.DriveInfo]::GetDrives()";
+    assert!(WINDOWS_FLUSH.contains(drives));
+    pwsh_run(
+        &format!("$global:old = ''; $global:failOn = ''\n{VOLUME_STUBS}\n{set}"),
+        &WINDOWS_FLUSH.replace(drives, "$global:drives"),
+        "\"FLUSHED $($global:flushed -join ',')\"",
+        None,
+    )
+}
 
 #[test]
 fn the_windows_flush_writes_every_fixed_ntfs_volume_and_nothing_else() {
     if !have_pwsh() {
         return;
     }
-    let (ok, out) = pwsh_run(
-        &format!("$global:failOn = ''\n{VOLUME_STUBS}"),
-        WINDOWS_FLUSH,
-        "\"FLUSHED $($global:flushed -join ',')\"",
-        None,
-    );
+    let (ok, out) = windows_flush("");
     assert!(ok, "{out}");
     assert!(out.contains("FLUSHED C,D"), "{out}");
+    let (ok, out) = windows_flush("$global:old = 'C'");
+    assert!(ok, "{out}");
+    assert!(out.contains("FLUSHED cache C,D"), "{out}");
 }
 
 #[test]
@@ -324,14 +332,11 @@ fn a_failing_windows_flush_exits_nonzero() {
     if !have_pwsh() {
         return;
     }
-    let (ok, out) = pwsh_run(
-        &format!("$global:failOn = 'D'\n{VOLUME_STUBS}"),
-        WINDOWS_FLUSH,
-        "\"FLUSHED $($global:flushed -join ',')\"",
-        None,
-    );
-    assert!(!ok, "{out}");
-    assert!(!out.contains("FLUSHED"), "{out}");
+    for set in ["$global:failOn = 'D'", "$global:drives = @()"] {
+        let (ok, out) = windows_flush(set);
+        assert!(!ok, "{out}");
+        assert!(!out.contains("FLUSHED"), "{out}");
+    }
 }
 
 // =============================================================================================

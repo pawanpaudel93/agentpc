@@ -2364,10 +2364,7 @@ fn a_windows_job_read_with_no_log_cap_returns_no_log_text() {
     std::fs::write(rec("exit"), "3\n").unwrap();
     let mut req = jobs::Request::new("vm", 7, 0, Duration::ZERO, None, "gen".into());
     req.cap = 0;
-    let script = format!(
-        "function Get-ScheduledTask {{ [CmdletBinding()] param($TaskName) $null }}\n{}",
-        jobs::windows_script(7, &req.query())
-    );
+    let script = jobs::windows_script(7, &req.query());
     let (mut cmd, _cache) = pwsh_command();
     let started = Instant::now();
     let out = cmd
@@ -2384,10 +2381,7 @@ fn a_windows_job_read_with_no_log_cap_returns_no_log_text() {
     let text = String::from_utf8_lossy(&out.stdout).into_owned();
     // Control: with the ordinary cap the same script does return the log's bytes (base64).
     let full = jobs::Request::new("vm", 7, 50, Duration::ZERO, None, "gen".into());
-    let script = format!(
-        "function Get-ScheduledTask {{ [CmdletBinding()] param($TaskName) $null }}\n{}",
-        jobs::windows_script(7, &full.query())
-    );
+    let script = jobs::windows_script(7, &full.query());
     let (mut cmd, _cache) = pwsh_command();
     let ctl = cmd
         .args(["-NoProfile", "-NonInteractive", "-Command", &script])

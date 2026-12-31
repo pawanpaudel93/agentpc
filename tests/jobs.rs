@@ -906,7 +906,7 @@ fn a_failed_pwsh_run_reports_how_it_ended_but_never_its_output() {
 /// `<profile>\agentpc-bg\<id>.<ext>` beside the profile directory.
 struct Windows {
     home: TempDir,
-    /// The scheduled-task stub: what Get-ScheduledTask returns for any job (a state name),
+    /// The scheduled-task stub: the state Task Scheduler has for any job (a state name),
     /// or none.
     task: Option<&'static str>,
 }
@@ -943,16 +943,33 @@ impl Windows {
             .unwrap();
     }
 
-    /// Get-ScheduledTask and its info exist only on Windows: stand-ins with the same shape.
+    /// Task Scheduler exists only on Windows: a stand-in with the same shape, or none, which is
+    /// what a script here finds by itself.
     fn stub(&self) -> String {
-        match self.task {
-            None => "function Get-ScheduledTask { [CmdletBinding()] param($TaskName) $null }\n"
-                .to_string(),
-            Some(state) => format!(
-                "function Get-ScheduledTask {{ [CmdletBinding()] param($TaskName) [pscustomobject]@{{ State = '{state}' }} }}\n\
-                 function Get-ScheduledTaskInfo {{ param([Parameter(ValueFromPipeline)]$t) process {{ [pscustomobject]@{{ LastRunTime = [datetime]'1999-11-30' }} }} }}\n"
-            ),
-        }
+        let Some(state) = self.task else {
+            return String::new();
+        };
+        let state = match state {
+            "Disabled" => 1,
+            "Queued" => 2,
+            "Ready" => 3,
+            "Running" => 4,
+            other => panic!("{other}"),
+        };
+        format!(
+            r#"function New-Object {{ param($TypeName, $ArgumentList, $ComObject)
+  if (-not $ComObject) {{
+    if ($PSBoundParameters.ContainsKey('ArgumentList')) {{ return ,(Microsoft.PowerShell.Utility\New-Object $TypeName $ArgumentList) }}
+    return ,(Microsoft.PowerShell.Utility\New-Object $TypeName)
+  }}
+  $s = [pscustomobject]@{{}}
+  $s | Add-Member ScriptMethod Connect {{ }}
+  $s | Add-Member ScriptMethod GetFolder {{ $this }}
+  $s | Add-Member ScriptMethod GetTask {{ [pscustomobject]@{{ State = {state}; LastRunTime = [datetime]'1999-11-30' }} }}
+  $s
+}}
+"#
+        )
     }
 
     fn run(&self, id: u64, q: &Query) -> GuestReport {

@@ -113,33 +113,18 @@ else exit 3; fi"#,
     )
 }
 
-/// PowerShell 5.1: write the pending data of every fixed NTFS volume with a drive letter (the
-/// system drive if none is listed) to disk: `Write-VolumeCache`, or where that cmdlet is
-/// missing, `FlushFileBuffers` on the volume handle (Windows' documented way to flush a whole
-/// volume). Exits nonzero if a volume could not be flushed.
-pub const WINDOWS_FLUSH: &str = r#"$vols = @(Get-Volume -ErrorAction SilentlyContinue | Where-Object { $_.DriveType -eq 'Fixed' -and $_.FileSystem -eq 'NTFS' -and $_.DriveLetter })
-if (-not $vols.Count) { $vols = @([pscustomobject]@{ DriveLetter = "$env:SystemDrive".TrimEnd(':') }) }
-if (Get-Command Write-VolumeCache -ErrorAction SilentlyContinue) {
-  foreach ($v in $vols) { Write-VolumeCache -DriveLetter $v.DriveLetter -ErrorAction Stop }
-} else {
-  Add-Type -TypeDefinition @"
-using System; using System.Runtime.InteropServices;
-public static class AgentpcFlush {
-  [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
-  static extern IntPtr CreateFileW(string name, uint access, uint share, IntPtr sa, uint disposition, uint flags, IntPtr template);
-  [DllImport("kernel32.dll", SetLastError = true)]
-  static extern bool FlushFileBuffers(IntPtr handle);
-  [DllImport("kernel32.dll")]
-  static extern bool CloseHandle(IntPtr handle);
-  public static bool Volume(string letter) {
-    IntPtr h = CreateFileW("\\\\.\\" + letter + ":", 0x40000000, 3, IntPtr.Zero, 3, 0, IntPtr.Zero);
-    if (h == new IntPtr(-1)) return false;
-    try { return FlushFileBuffers(h); } finally { CloseHandle(h); }
-  }
+/// PowerShell 5.1: write the pending data of every fixed NTFS volume with a drive letter to disk
+/// with `fsutil volume flush` (Windows' documented way to flush a whole volume), or where that
+/// fails, `Write-VolumeCache`: loading that cmdlet alone takes seconds, and half a minute in
+/// emulation. Exits nonzero if a volume could not be flushed.
+pub const WINDOWS_FLUSH: &str = r#"$found = 0
+foreach ($v in [IO.DriveInfo]::GetDrives()) {
+  if ($v.DriveType -ne 'Fixed' -or -not $v.IsReady -or $v.DriveFormat -ne 'NTFS') { continue }
+  $letter = $v.Name.Substring(0, 1); $found++
+  fsutil volume flush "${letter}:" | Out-Null
+  if ($LASTEXITCODE) { Write-VolumeCache -DriveLetter $letter -ErrorAction Stop }
 }
-"@
-  foreach ($v in $vols) { if (-not [AgentpcFlush]::Volume("$($v.DriveLetter)")) { exit 1 } }
-}"#;
+if (-not $found) { exit 1 }"#;
 
 /// The line both job-record scripts print once agentpc's job records are gone.
 pub const CLEARED: &str = "AGENTPC_CLEARED";
@@ -223,10 +208,12 @@ pub fn macos_settle(ms: u128, zone: Option<&str>) -> String {
 }
 
 /// `ops::settle_guest`'s script for Windows. `known` is the zone's Windows name when an earlier
-/// guest looked it up; `network` is `hostnet::windows_command`.
+/// guest looked it up; `network` is `hostnet::windows_command`. `ms` was the time when PowerShell
+/// was asked for; it can take seconds to get here.
 pub fn windows_settle(ms: u128, zone: Option<&str>, known: Option<&str>, network: &str) -> String {
     let mut s = format!(
-        "try {{ Set-Date -Date ([DateTimeOffset]::FromUnixTimeMilliseconds({ms}).LocalDateTime) \
+        "try {{ $up = (Get-Date) - [Diagnostics.Process]::GetCurrentProcess().StartTime; \
+         Set-Date -Date ([DateTimeOffset]::FromUnixTimeMilliseconds({ms}).LocalDateTime + $up) \
          -ErrorAction Stop | Out-Null }} catch {{ [Console]::Error.WriteLine($_); '{CLOCK_FAILED}' }}\n"
     );
     s += &format!(

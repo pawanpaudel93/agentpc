@@ -2013,7 +2013,11 @@ if ([IO.File]::Exists("$__agentpc_d\{id}.cancel")) {{ exit {WRAPPER_CANCELLED} }
 {exiting}
 [Console]::Error.Write([string][char]30 + "agentpc-started:{id}`n")"#,
         gc = WINDOWS_GC,
-        exiting = windows_exit_record(id),
+        exiting = if may_exit(script) {
+            windows_exit_record(id)
+        } else {
+            String::new()
+        },
     );
     let body = format!("{script}\n$__agentpc_ok = $?");
     format!(
@@ -2026,6 +2030,25 @@ if ([IO.File]::Exists("$__agentpc_d\{id}.cancel")) {{ exit {WRAPPER_CANCELLED} }
         enc(&prelude),
         enc(&body),
     )
+}
+
+/// Whether a PowerShell script may end with an `exit` of its own: it has one, or can run text that
+/// has. Being ready for that (`windows_exit_record`) takes a quarter of the time of a short
+/// command. One missed here still reports its exit code: only a 255 is then ambiguous.
+fn may_exit(script: &str) -> bool {
+    let s = script.to_ascii_lowercase();
+    [
+        "exit",
+        "iex",
+        "invoke-",
+        "import-",
+        ".ps",
+        "scriptblock",
+        "`",
+        "frombase64",
+    ]
+    .iter()
+    .any(|w| s.contains(w))
 }
 
 /// An explicit `exit N` in the payload ends PowerShell before the wrapper writes `<id>.exit`,
@@ -2186,6 +2209,12 @@ fn stopped_word(cause: Option<StopCause>) -> &'static str {
         Some(StopCause::RequestCancelled) => "request_cancelled",
     }
 }
+
+/// PowerShell: the task folder agentpc's background jobs are in, and the names of `State`'s values.
+/// The `ScheduledTask` cmdlets do the same, but only loading them takes several times as long as
+/// everything else a status check does.
+pub const WINDOWS_TASKS: &str = r#"function JobTasks { $s = New-Object -ComObject Schedule.Service; $s.Connect(); $s.GetFolder('\') }
+$tstates = 'Unknown', 'Disabled', 'Queued', 'Ready', 'Running'"#;
 
 /// stop_job's bash for job `id`, or (`cancel`) the cancellation of a timed-out foreground
 /// execution. Exit codes: 0 when none of the job's identified processes is left (stopped,
@@ -2353,13 +2382,14 @@ pub fn windows_stop_for(id: u64, cause: Option<StopCause>) -> String {
     format!(
         r#"$d = "$env:USERPROFILE\agentpc-bg"; $task = 'agentpc-bg-{id}'
 {prefix}$fg = Test-Path "$d\{id}.fg"
-$t = if (-not $fg) {{ Get-ScheduledTask -TaskName $task -ErrorAction SilentlyContinue }}
+{tasks}
+$t = if (-not $fg) {{ try {{ (JobTasks).GetTask($task) }} catch {{ }} }}
 if (-not (Test-Path "$d\{id}.log") -and -not $t -and -not $fg) {{
   try {{ [void][IO.Directory]::CreateDirectory($d); [IO.File]::WriteAllText("$d\{id}.cancel", '') }} catch {{ }}
   "no such job {id} (nothing has recorded itself under that id; a foreground run_command given this id can no longer start)"; exit 3
 }}
 if ($fg) {{ [IO.File]::WriteAllText("$d\{id}.cancel", '') }}
-if ($t) {{ Disable-ScheduledTask -TaskName $task -ErrorAction SilentlyContinue | Out-Null }}
+if ($t) {{ try {{ $t.Enabled = $false }} catch {{ }} }}
 $known = @{{}}
 $rec = "$((Get-Content "$d\{id}.pid" -ErrorAction SilentlyContinue))".Trim() -split ' '
 if ($rec.Count -eq 2 -and $rec[0] -match '^\d+$' -and $rec[1] -match '^\d+$') {{ $known[[uint32]$rec[0]] = [int64]$rec[1] }}
@@ -2390,7 +2420,7 @@ for ($i = 0; $i -lt 10; $i++) {{
   $live = Live
   if (-not $live.Count) {{ break }}
   foreach ($q in $live) {{ $stopped[$q.ProcessId] = 1; Stop-Process -Id $q.ProcessId -Force -ErrorAction SilentlyContinue }}
-  if ($i -eq 0 -and $t) {{ Stop-ScheduledTask -TaskName $task -ErrorAction SilentlyContinue }}
+  if ($i -eq 0 -and $t) {{ try {{ $t.Stop(0) }} catch {{ }} }}
   Start-Sleep -Milliseconds 300
 }}
 $left = Live
@@ -2407,9 +2437,10 @@ if (Test-Path "$d\{id}.exit") {{
   if ($n) {{ "job {id} had exited with code $code; stopped $n process(es) it left running" }} else {{ "job {id} already exited with code $code" }}
   {exited}exit 0
 }}
-if (-not $n -and ($fg -or ($t -and ($t | Get-ScheduledTaskInfo).LastRunTime.Year -gt 2000))) {{ "job {id} is not running"; exit 0 }}
+if (-not $n -and ($fg -or ($t -and $t.LastRunTime.Year -gt 2000))) {{ "job {id} is not running"; exit 0 }}
 Set-Content -Encoding ascii "$d\{id}.stopped" '{why}'
 if ($n) {{ "stopped job {id} ($n process(es))" }} else {{ "stopped job {id} before it started" }}"#,
+        tasks = WINDOWS_TASKS,
         prefix = if cancel {
             format!(
                 "try {{ [void][IO.Directory]::CreateDirectory($d); [IO.File]::WriteAllText(\"$d\\{id}.cancel\", '') }} catch {{ exit 5 }}\n\
@@ -2963,6 +2994,22 @@ mod tests {
         s.feed(&vec![b'z'; SCAN_LIMIT + 1]);
         assert_eq!(s.start, Some(Start::Unknown));
         assert!(s.pending.is_empty());
+    }
+
+    #[test]
+    fn only_a_script_that_may_exit_by_itself_is_watched_for_it() {
+        for quiet in ["hostname", "Get-ChildItem C:\\ | Select-Object -First 3"] {
+            assert!(!may_exit(quiet), "{quiet}");
+        }
+        for script in [
+            "whoami; EXIT 3",
+            ". C:\\t\\setup.ps1",
+            "iex $x",
+            "e`xit 3",
+            "Import-Module .\\m",
+        ] {
+            assert!(may_exit(script), "{script}");
+        }
     }
 
     #[test]

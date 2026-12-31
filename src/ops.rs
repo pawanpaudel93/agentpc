@@ -1892,7 +1892,7 @@ fn wait_settled(inst: &Instance, untouched: bool, warm: bool, running: bool) -> 
             let settled = s.spawn(|| {
                 let start = Instant::now();
                 settle_guest(inst, untouched, patient(inst, READY_LIMIT)).is_ok()
-                    && start.elapsed() < Duration::from_secs(2)
+                    && start.elapsed() < patient(inst, Duration::from_secs(2))
             });
             let took = wait_usable(inst, limit, warm, || ready(inst));
             (took, settled.join().unwrap_or(false))
