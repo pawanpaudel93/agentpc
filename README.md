@@ -103,8 +103,10 @@ To build from source instead, see [Development](#development).
 The same installer works on x86_64 and ARM64 Linux, and `agentpc update` too. The binary is static, so it
 doesn't depend on the distribution.
 
-- **KVM.** VMs need `/dev/kvm`: virtualization turned on in the computer's firmware settings, or nested
+- **KVM.** VMs are fast with `/dev/kvm`: virtualization turned on in the computer's firmware settings, or nested
   virtualization in a VM. If you may not use it, `agentpc doctor` says how to join the `kvm` group.
+  Where there is none, as on most cloud machines and in containers, VMs run in software emulation instead:
+  see [Cloud machines without KVM](#cloud-machines-without-kvm).
 - **QEMU 8.2 or newer** (Ubuntu 24.04, Debian 13). The installer gets it, with its UEFI firmware, `qemu-img`, the
   OpenSSH client and `xz`, from `apt`, `dnf` (Fedora; RHEL and its rebuilds don't package this QEMU), `pacman` or `zypper`. It prints the command before
   running it; without one of these or `sudo` it says what to install.
@@ -128,6 +130,36 @@ doesn't depend on the distribution.
   releases need `--iso <path>`. Unpacking the drivers needs `xz`.
 - macOS VMs are written for x86_64 computers only, and **not yet tried on a real one**. See
   [macOS on Linux](#macos-on-linux).
+
+### Cloud machines without KVM
+
+Most cloud machines, and the ones coding agents get, are VMs themselves and have no `/dev/kvm`. There agentpc
+(newer than 0.2.2) runs Ubuntu, Arch and Windows VMs in QEMU's software emulation. It needs no setting, and the tools are the same: `agentpc doctor`
+warns about it, and `list_vms` and each start tell the agent. But programs in a VM run
+many times slower than with KVM, which no setting of agentpc's can change. So use KVM where you can get it.
+
+Measured on a 4-core, 15 GB cloud machine without KVM, with Ubuntu 24.04:
+
+| Step | Time |
+| --- | --- |
+| Build the image (once) | ~27 min |
+| New VM, or `reset_vm` | ~6 s |
+| `run_command` | ~0.4 s |
+| Screenshot | under 0.1 s |
+| Checkpoint / restore | ~2 s / ~4 s |
+| Start a stopped VM | ~70 s |
+| Open a web page in Chrome | ~30 s |
+| Read that page with `get_window_state` | ~11 s |
+
+- **Build the image beforehand**: run `agentpc image build ubuntu` in the machine's setup, not in an agent's first
+  `create_vm`. Keep `~/.agentpc` if the machine is thrown away after each session, or it is built again.
+- **Checkpoint a VM that is set up**, and restore it, instead of repeating slow installs. Stopping one is what costs a slow start.
+- Give `run_command` a longer `timeout` or `background: true`, and `get_window_state` a `timeout_ms` of 30000 for a browser window.
+- One VM uses up to 4 of the computer's cores. Run few at once.
+- An image built without KVM has no snap, and no "command not found" hints: they take minutes in emulation. `sudo systemctl unmask --now
+  snapd.socket snapd.service` brings snap back.
+- **Internet through a proxy**: VMs get the computer's proxy and certificates, see [Networking](#networking).
+- **macOS** VMs need KVM. Windows takes hours to install this way, and is untried; so are ARM64 computers.
 
 ## Quick start
 
@@ -703,7 +735,12 @@ Mac's network (a VPN or proxy configured on the Mac applies to a VM's outbound t
 - **Offline VMs** (`--offline` / `offline: true`) can't reach `10.0.2.2` or the internet, but
   TCP ports you forward from the Mac still reach them. UDP forwards don't work there: the
   offline network drops every UDP datagram the guest sends, replies included.
-- **Corporate proxy / CA:** a guest inherits no proxy settings from the Mac. Set `HTTP_PROXY`
+- **Proxy / CA on Linux hosts:** Ubuntu and Arch VMs get the proxy that agentpc's own environment names
+  (`https_proxy`, `http_proxy` and `no_proxy`, in either case) and the certificates the computer's owner added to
+  its trusted ones, at each start (needs an agentpc newer than 0.2.2). A proxy on the computer's own `127.0.0.1`
+  becomes `10.0.2.2` in the guest. Logins, `sudo`, `apt` and the browser use them; images never contain them.
+  A proxy address with a login in it isn't handed over unless `AGENTPC_GUEST_PROXY=1` is set; `0` turns all of this off.
+- **Corporate proxy / CA elsewhere:** a guest inherits no proxy settings from a Mac, and Windows guests none at all. Set `HTTP_PROXY`
   and `HTTPS_PROXY` inside the guest, and import your corporate root CA with
   `Import-Certificate` (Windows), `update-ca-certificates` (Ubuntu),
   `sudo trust anchor --store <cert>` (Arch) or `sudo security add-trusted-cert -d -r trustRoot

@@ -606,6 +606,7 @@ fn launch(
     std::fs::write(d.join("machine"), &machine)?;
     crate::image::check_arch(&inst.image)?;
     crate::host::check_acceleration()?;
+    let emulated = crate::host::emulated();
     if incoming.is_none() {
         fit_vars(inst)?;
     }
@@ -615,10 +616,12 @@ fn launch(
         crate::macos_x86::check_host()?;
         (crate::macos_x86::cpu()?, crate::macos_x86::smp(cpus))
     } else {
-        let cpu = match inst.os {
-            Os::Windows => crate::host::windows_cpu(Arch::HOST, crate::host::MACOS),
-            _ => "host",
-        };
+        let cpu = crate::host::guest_cpu(
+            Arch::HOST,
+            crate::host::MACOS,
+            emulated,
+            inst.os == Os::Windows,
+        );
         (cpu.into(), cpus.to_string())
     };
     // Before `qemu_args` below writes a file that must not stay behind.
@@ -710,7 +713,8 @@ fn launch(
             Err(e) => log!("{}: small memory pages only ({e:#})", inst.name),
         }
     }
-    let host_args = crate::host::machine_args(Arch::HOST, crate::host::MACOS, &machine, &cpu);
+    let host_args =
+        crate::host::machine_args(Arch::HOST, crate::host::MACOS, emulated, &machine, &cpu);
     cmd.args(host_args)
         .args(&args)
         .arg("-drive")

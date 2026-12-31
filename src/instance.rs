@@ -132,10 +132,11 @@ impl Os {
 
     /// Seconds a cold boot may take before the desktop and its control server answer.
     pub fn boot_timeout(self) -> u64 {
-        match self {
+        let limit = match self {
             Os::Windows | Os::Macos => 300,
             Os::Ubuntu | Os::Arch => 180,
-        }
+        };
+        limit * u64::from(crate::host::patience())
     }
 }
 

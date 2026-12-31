@@ -1,0 +1,118 @@
+#!/bin/sh
+# Gives a Linux guest its host's way to the internet (src/hostnet.rs): the proxy settings and the
+# certificates to trust in the argument, base64 of `name=value` lines and then PEM certificates.
+# Run as root at each start, with nothing to do when they are the ones the guest has. What an
+# earlier start gave and the argument doesn't hold is taken back. AGENTPC_ROOT is for tests.
+set -eu
+root=${AGENTPC_ROOT:-}
+state=$root/etc/agentpc-host-network
+new=$(printf %s "${1:-}" | base64 -d)
+if [ -f "$state" ] && [ "$(cat "$state")" = "$new" ]; then exit 0; fi
+
+environment=$root/etc/environment
+bashrc=$root/etc/bash.bashrc
+exports=$root/etc/agentpc-host-network.env
+sudoers=$root/etc/sudoers.d/agentpc-host-network
+apt=$root/etc/apt/apt.conf.d/95agentpc-host-network
+policy=agentpc-host-network.json
+debian=$root/usr/local/share/ca-certificates
+arch=$root/etc/ca-certificates/trust-source/anchors
+bundle=$root/etc/ssl/certs/ca-certificates.crt
+start='# agentpc: the host network settings, written at each start'
+end='# agentpc: end'
+
+# --- take back the last ones ---
+had=
+for f in "$debian"/agentpc-host-*.crt "$arch"/agentpc-host-*.crt; do
+    [ -e "$f" ] || continue
+    had=1
+    rm -f "$f"
+done
+for f in "$environment" "$bashrc"; do
+    if [ -f "$f" ]; then sed -i "/^$start\$/,/^$end\$/d" "$f"; fi
+done
+rm -f "$state" "$exports" "$sudoers" "$apt" \
+    "$root/etc/opt/chrome/policies/managed/$policy" "$root/etc/chromium/policies/managed/$policy"
+if [ -n "$had" ]; then
+    if [ -d "$arch" ]; then update-ca-trust; else update-ca-certificates --fresh >/dev/null; fi
+fi
+[ -n "$new" ] || exit 0
+
+# --- the certificates ---
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+printf '%s\n' "$new" | awk -v dir="$tmp" '
+    /^-----BEGIN CERTIFICATE-----$/ { n++ }
+    n { print > (dir "/agentpc-host-" n ".crt") }
+    /^-----END CERTIFICATE-----$/ { close(dir "/agentpc-host-" n ".crt") }'
+certificates=
+for f in "$tmp"/agentpc-host-*.crt; do
+    [ -e "$f" ] || continue
+    certificates="$certificates${certificates:+,}\"$(sed '/^-----/d' "$f" | tr -d '\n')\""
+    name=$(basename "$f" .crt)
+    if [ -d "$arch" ]; then
+        install -m 644 "$f" "$arch/$name.crt"
+        continue
+    fi
+    # What update-ca-certificates would do, without its going through all the others (seconds in
+    # an emulated guest). A later run of it keeps these, as they are in its folder.
+    install -D -m 644 "$f" "$debian/$name.crt"
+    ln -sf "$debian/$name.crt" "$root/etc/ssl/certs/$name.pem"
+    hash=$(openssl x509 -subject_hash -noout -in "$f")
+    i=0
+    while [ -e "$root/etc/ssl/certs/$hash.$i" ]; do i=$((i + 1)); done
+    ln -s "$name.pem" "$root/etc/ssl/certs/$hash.$i"
+    cat "$f" >> "$bundle"
+done
+if [ -n "$certificates" ] && [ -d "$arch" ]; then update-ca-trust; fi
+
+# --- the environment of logins, sudo, desktop terminals and apt ---
+proxies=$(printf '%s\n' "$new" | sed -n '/^-----BEGIN/q; /^[a-z_]*_proxy=/p')
+value() { printf '%s\n' "$proxies" | sed -n "s/^$1=//p"; }
+{
+    for name in http_proxy https_proxy no_proxy; do
+        v=$(value "$name")
+        [ -n "$v" ] || continue
+        printf '%s=%s\n' "$name" "$v" "$(echo "$name" | tr '[:lower:]' '[:upper:]')" "$v"
+    done
+    # Programs that bring their own list of certificates.
+    if [ -n "$certificates" ]; then
+        for name in SSL_CERT_FILE REQUESTS_CA_BUNDLE NODE_EXTRA_CA_CERTS; do
+            echo "$name=/etc/ssl/certs/ca-certificates.crt"
+        done
+    fi
+} > "$tmp/env"
+install -m 644 "$tmp/env" "$exports"
+{ echo "$start"; cat "$tmp/env"; echo "$end"; } >> "$environment"
+{ echo "$start"; echo "set -a; . /etc/agentpc-host-network.env; set +a"; echo "$end"; } >> "$bashrc"
+echo "Defaults env_keep += \"$(sed 's/=.*//' "$tmp/env" | tr '\n' ' ')\"" > "$tmp/sudoers"
+install -D -m 440 "$tmp/sudoers" "$sudoers"
+if [ -d "$(dirname "$apt")" ] && [ -n "$proxies" ]; then
+    for scheme in http https; do
+        v=$(value "${scheme}_proxy")
+        [ -z "$v" ] || echo "Acquire::$scheme::Proxy \"$v\";"
+    done > "$apt"
+fi
+
+# --- the browser, which looks at none of these ---
+servers=
+for scheme in http https; do
+    v=$(value "${scheme}_proxy")
+    [ -z "$v" ] || servers="$servers${servers:+;}$scheme=$v"
+done
+{
+    printf '{'
+    if [ -n "$certificates" ]; then printf '"CACertificates": [%s]' "$certificates"; fi
+    if [ -n "$servers" ]; then
+        if [ -n "$certificates" ]; then printf ', '; fi
+        printf '"ProxySettings": {"ProxyMode": "fixed_servers", "ProxyServer": "%s", "ProxyBypassList": "%s"}' \
+            "$servers" "$(value no_proxy)"
+    fi
+    printf '}\n'
+} > "$tmp/$policy"
+for dir in "$root/etc/opt/chrome/policies/managed" "$root/etc/chromium/policies/managed"; do
+    install -D -m 644 "$tmp/$policy" "$dir/$policy"
+done
+
+# Last: a run cut short does it all again.
+printf '%s\n' "$new" > "$state"

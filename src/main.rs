@@ -6,6 +6,7 @@ mod execution;
 mod fetch;
 mod guest;
 mod host;
+mod hostnet;
 mod image;
 mod instance;
 mod jobs;

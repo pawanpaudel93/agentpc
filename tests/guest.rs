@@ -542,9 +542,15 @@ fn run_linux_settle(script: &str, fail: &str) -> (String, String) {
 
 #[test]
 fn a_linux_guest_is_settled_in_one_script_and_each_step_reports_its_own_failure() {
-    let script = linux_settle("true", Some("Asia/Kathmandu"), Some("hardware"));
+    let script = linux_settle(
+        "true",
+        Some("Asia/Kathmandu"),
+        Some("hardware"),
+        "sudo host-network",
+    );
     let calls = "date -s @1700000000.042\n\
                  /usr/local/sbin/agentpc-fex-tso hardware\n\
+                 host-network\n\
                  timedatectl set-timezone Asia/Kathmandu\n";
     let failures = |said: &str| {
         said_lines(said)
@@ -560,8 +566,10 @@ fn a_linux_guest_is_settled_in_one_script_and_each_step_reports_its_own_failure(
     assert_eq!(did, calls);
     let (said, _) = run_linux_settle(&script, "/usr/local/sbin/agentpc-fex-tso");
     assert_eq!(failures(&said), [FEX_FAILED]);
+    let (said, _) = run_linux_settle(&script, "host-network");
+    assert_eq!(failures(&said), [NETWORK_FAILED]);
     // Zone already applied, not an x86apps guest: only the clock.
-    let (_, did) = run_linux_settle(&linux_settle("true", None, None), "");
+    let (_, did) = run_linux_settle(&linux_settle("true", None, None, "true"), "");
     assert_eq!(did, "date -s @1700000000.042\n");
     // The time only once the guest is ready, after what a login may print.
     assert_eq!(said_lines(&said).next(), Some(TIME_WANTED));

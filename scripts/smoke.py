@@ -1452,15 +1452,19 @@ def linux(m, vm, r, browser, label):
     )
     r.check(f"{label} shows the page", win is not None, str(titles))
     if win:
+        # Without KVM the driver takes ~11 s to walk Chrome's window.
+        _, listing = m.tool("list_vms")
+        limit = 30000 if json.loads(listing).get("emulated") else 5000
+
         def page_text():
             _, s = m.desktop(
                 vm, "get_window_state", pid=pid, window_id=win["window_id"],
-                include_screenshot=False, query="documentation", timeout_ms=5000,
+                include_screenshot=False, query="documentation", timeout_ms=limit,
             )
             return isinstance(s, dict) and any(
                 e.get("in_web_content") for e in s.get("elements", [])
             )
-        r.check("get_window_state reads the page's text", poll(page_text, 20))
+        r.check("get_window_state reads the page's text", poll(page_text, max(20, 3 * limit // 1000)))
         compact_observation(m, vm, r, pid, win["window_id"], query="documentation")
 
     # Driving a page with the browser tools, in the driver's own isolated browser.

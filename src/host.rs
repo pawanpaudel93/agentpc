@@ -185,9 +185,14 @@ fn start_ticks(stat: &str) -> Option<&str> {
 
 /// This computer's processor model, from `/proc/cpuinfo`. Saved memory holds what the guest found
 /// out about it, so it only comes back on the same one. None on a Mac, or when it isn't said.
+///
+/// An emulated processor is QEMU's own, the same on every computer.
 pub fn cpu_model() -> Option<String> {
     if MACOS {
         return None;
+    }
+    if emulated() {
+        return Some("software emulation".into());
     }
     model_in(&std::fs::read_to_string("/proc/cpuinfo").ok()?)
 }
@@ -428,8 +433,47 @@ impl Arch {
 const HYPERV: &str =
     "host,hv-relaxed,hv-vapic,hv-spinlocks=0xfff,hv-vpindex,hv-synic,hv-time,hv-stimer";
 
+/// Whether VMs run in QEMU's software emulation (TCG) because this computer has no KVM: a cloud
+/// machine that is itself a VM without nested virtualization, or a container without `/dev/kvm`.
+/// Asked each time, as the KVM module can be loaded while the MCP server runs. A device that is
+/// there but can't be opened is not this: `check_acceleration` says how to get access.
+pub fn emulated() -> bool {
+    !MACOS && !Path::new(KVM).exists()
+}
+
+const KVM: &str = "/dev/kvm";
+
+/// What brings KVM to a computer that has none, where anything does.
+pub const KVM_HINT: &str = "turn on virtualization in the computer's firmware settings, or nested \
+                            virtualization if this is a VM";
+
+/// How much longer to wait for a guest to boot or be set up: emulated ones take several times
+/// longer.
+pub fn patience() -> u32 {
+    if emulated() { 8 } else { 1 }
+}
+
+/// QEMU's `-cpu` for an emulated guest: all it can emulate, but not what is slower emulated than
+/// done another way: 5-level page tables, and copying memory with one instruction, which QEMU does
+/// byte by byte; on ARM64 the standard pointer authentication.
+fn emulated_cpu(arch: Arch) -> &'static str {
+    match arch {
+        Arch::Arm64 => "max,pauth-impdef=on",
+        Arch::X86_64 => "max,la57=off,erms=off,fsrm=off",
+    }
+}
+
+/// QEMU's `-cpu` for a guest other than macOS.
+pub fn guest_cpu(arch: Arch, macos: bool, emulated: bool, windows: bool) -> &'static str {
+    match (emulated, windows) {
+        (true, _) => emulated_cpu(arch),
+        (false, true) => windows_cpu(arch, macos),
+        (false, false) => "host",
+    }
+}
+
 /// QEMU's `-cpu` for a Windows guest.
-pub fn windows_cpu(arch: Arch, macos: bool) -> &'static str {
+fn windows_cpu(arch: Arch, macos: bool) -> &'static str {
     match (arch, macos) {
         (Arch::X86_64, false) => HYPERV,
         _ => "host",
@@ -438,7 +482,13 @@ pub fn windows_cpu(arch: Arch, macos: bool) -> &'static str {
 
 /// The QEMU options that depend on the host: `machine` with its accelerator and `cpu`, and what
 /// makes the two machine types alike.
-pub fn machine_args(arch: Arch, macos: bool, machine: &str, cpu: &str) -> Vec<String> {
+pub fn machine_args(
+    arch: Arch,
+    macos: bool,
+    emulated: bool,
+    machine: &str,
+    cpu: &str,
+) -> Vec<String> {
     let (options, accel) = match (arch, macos) {
         (Arch::Arm64, true) => (",highmem=on", "hvf"),
         // `max` is the newest interrupt controller the host's KVM offers. QEMU otherwise prefers
@@ -447,6 +497,8 @@ pub fn machine_args(arch: Arch, macos: bool, machine: &str, cpu: &str) -> Vec<St
         (Arch::X86_64, true) => ("", "hvf"),
         (Arch::X86_64, false) => ("", "kvm"),
     };
+    // One thread for each of the guest's processors, which is not the default everywhere.
+    let accel = if emulated { "tcg,thread=multi" } else { accel };
     let mut args = vec![
         "-machine".to_string(),
         format!("{machine}{options}"),
@@ -469,12 +521,13 @@ pub fn machine_args(arch: Arch, macos: bool, machine: &str, cpu: &str) -> Vec<St
     args
 }
 
-/// Fail, saying what to do, if QEMU couldn't use the host's virtualization.
+/// Fail, saying what to do, if the host's virtualization is there but QEMU couldn't use it.
+/// Without any, VMs are `emulated`.
 pub fn check_acceleration() -> Result<()> {
-    if MACOS {
+    if MACOS || emulated() {
         return Ok(());
     }
-    check_kvm(Path::new("/dev/kvm"))
+    check_kvm(Path::new(KVM))
 }
 
 fn check_kvm(device: &Path) -> Result<()> {
@@ -490,8 +543,7 @@ fn check_kvm(device: &Path) -> Result<()> {
             device.display()
         ),
         Err(e) if e.kind() == ErrorKind::NotFound => bail!(
-            "KVM is not available ({} is missing); turn on virtualization in the computer's \
-             firmware settings, or nested virtualization if this is a VM",
+            "KVM is not available ({} is missing); {KVM_HINT}",
             device.display()
         ),
         Err(e) => bail!("KVM is not available ({}: {e})", device.display()),
@@ -660,7 +712,7 @@ mod tests {
     #[test]
     fn a_mac_keeps_its_machine_options() {
         assert_eq!(
-            machine_args(Arch::Arm64, true, "virt-11.1", "host"),
+            machine_args(Arch::Arm64, true, false, "virt-11.1", "host"),
             [
                 "-machine",
                 "virt-11.1,highmem=on",
@@ -823,10 +875,16 @@ mod tests {
     }
 
     #[test]
-    fn linux_hosts_use_kvm() {
+    fn linux_hosts_use_kvm_or_else_emulation() {
         for arch in [Arch::Arm64, Arch::X86_64] {
-            let args = machine_args(arch, false, arch.machine(), "host");
-            assert_eq!(args[2..4], ["-accel", "kvm"], "{arch:?}");
+            let args = |emulated| machine_args(arch, false, emulated, arch.machine(), "x");
+            assert_eq!(args(false)[2..4], ["-accel", "kvm"], "{arch:?}");
+            assert_eq!(args(true)[2..4], ["-accel", "tcg,thread=multi"]);
+            // An emulated guest can't be given the host's processor, nor KVM's Hyper-V interface.
+            for windows in [false, true] {
+                assert!(guest_cpu(arch, false, true, windows).starts_with("max,"));
+                assert!(guest_cpu(arch, false, false, windows).starts_with("host"));
+            }
         }
     }
 

@@ -13,7 +13,7 @@ throwaway sandboxes.
 ## If the tools are missing
 
 If the agentpc tools (`list_vms`, `create_vm`, ...) aren't available, the `agentpc` binary isn't installed or isn't on `PATH`.
-Tell the user to install it (Apple Silicon Mac, or x86_64 or ARM64 Linux with KVM), then restart the session:
+Tell the user to install it (Apple Silicon Mac, or x86_64 or ARM64 Linux, fast only with KVM), then restart the session:
 
 ```sh
 curl -fsSL https://agentpc.pawanpaudel.com.np/install.sh | sh
@@ -326,7 +326,11 @@ pinned driver's schema). Tools that act still go through `use_desktop_tool`.
 - **x64 apps run, slower.** Windows is ARM64; x64 and x86 programs (installers, desktop apps,
   CLIs) run through Windows' built-in Prism emulation, roughly 2–4× slower than native. x64
   drivers, kernel-mode software and anti-cheat don't. Prefer an ARM64 build when one exists.
-- **Proxy / corporate CA.** The guest inherits no Mac proxy; set `HTTP(S)_PROXY` inside it and
+- **No KVM (most cloud machines, containers).** `list_vms` has an `emulated` note: VMs run in software
+  emulation, many times slower. Give commands longer timeouts or run them in the background, wait longer
+  for windows, and make few VMs. (Needs an agentpc newer than 0.2.2; older ones refuse to start VMs there.)
+- **Proxy / corporate CA.** On a Linux host, Ubuntu and Arch guests get its proxy (`https_proxy`, …) and added
+  certificates at each start (agentpc newer than 0.2.2). Other guests, and all on a Mac, inherit no proxy; set `HTTP(S)_PROXY` inside it and
   import a corporate root with `Import-Certificate` (Windows), `update-ca-certificates` (Ubuntu),
   `sudo trust anchor --store <cert>` (Arch) or `sudo security add-trusted-cert -d -r trustRoot -k
   /Library/Keychains/System.keychain <cert>` (macOS, in a Terminal on its desktop: its password dialog

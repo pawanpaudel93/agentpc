@@ -124,6 +124,11 @@ fn valid_smc_key(key: &str) -> Result<&str> {
 
 /// Fail, saying what to do, where macOS can't run in QEMU.
 pub fn check_host() -> Result<()> {
+    ensure!(
+        !crate::host::emulated(),
+        "macOS VMs need KVM, which this computer doesn't have (/dev/kvm is missing); {}",
+        crate::host::KVM_HINT
+    );
     #[cfg(target_arch = "x86_64")]
     ensure!(
         std::is_x86_feature_detected!("avx2"),

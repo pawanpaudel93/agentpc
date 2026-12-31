@@ -1,8 +1,8 @@
 //! Instance lifecycle shared by the CLI and the MCP gateway.
 
 use crate::guest::{
-    CLOCK_FAILED, FEX_FAILED, TIME_WANTED, ZONE_FAILED, ZONE_NAME, linux_settle, macos_settle,
-    said_lines, windows_settle,
+    CLOCK_FAILED, FEX_FAILED, NETWORK_FAILED, TIME_WANTED, ZONE_FAILED, ZONE_NAME, linux_settle,
+    macos_settle, said_lines, windows_settle,
 };
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -975,6 +975,17 @@ pub fn wait_ready(inst: &Instance, timeout: Duration) -> Result<Duration> {
     wait_usable(inst, timeout, false, || ready(inst))
 }
 
+/// `wait_ready`, with a `check` of a guest that isn't ready yet, whose error ends the wait.
+pub fn wait_ready_unless(
+    inst: &Instance,
+    timeout: Duration,
+    check: impl Fn(&Instance) -> Result<()>,
+) -> Result<Duration> {
+    wait_usable(inst, timeout, false, || {
+        Ok(ready(inst)? || check(inst).map(|()| false)?)
+    })
+}
+
 /// `wait_ready`; `warm` says the guest should answer already (it was resumed, or was up), and
 /// `ready` asks it.
 fn wait_usable(
@@ -1043,14 +1054,18 @@ fn poll_ready(
         if start.elapsed() > timeout {
             return Ok(Waited::TimedOut);
         }
-        std::thread::sleep(ready_pause(start.elapsed()));
+        std::thread::sleep(ready_pause(start.elapsed(), crate::host::patience()));
     }
 }
 
 /// The pause between readiness checks: a fortieth of the time waited so far, so a VM is noticed
-/// soon after it's ready without a long image build being asked several times a second.
-fn ready_pause(waited: Duration) -> Duration {
-    (waited / 40).clamp(Duration::from_millis(100), Duration::from_secs(2))
+/// soon after it's ready without a long image build being asked several times a second. In an
+/// emulated guest each login takes a second or two of the build's own time, so it is asked less.
+fn ready_pause(waited: Duration, patience: u32) -> Duration {
+    (waited / 40).clamp(
+        Duration::from_millis(100),
+        Duration::from_secs(2) * patience,
+    )
 }
 
 /// How long to wait for the guest's SSH greeting. Short at first, since a connection made before
@@ -1732,7 +1747,7 @@ pub(crate) fn fetch_image_locked(image: &Image) -> Result<()> {
             _ if image.x86_apps() => 8,
             _ if image.t3os() => 10,
             _ => 3,
-        };
+        } * crate::host::patience();
         log!("{what} failed ({e:#}); building it locally instead (~{minutes} min)");
         crate::image::build_locked(image, None)?;
     }
@@ -1818,8 +1833,16 @@ fn boot_from(inst: &Instance, state: Option<&Path>) -> Result<String> {
     if let Some(state) = state.filter(|_| warm && !running) {
         crate::mapped::derive_later(inst, state);
     }
+    if crate::host::emulated() {
+        note += &format!("\n  note: {EMULATED}");
+    }
     Ok(info(inst) + &note + &macos_notes(inst))
 }
+
+/// What an agent should know where VMs have no KVM.
+const EMULATED: &str = "this computer has no KVM, so VMs run in software emulation: programs in \
+                        them take many times longer. Give commands longer timeouts, or run them \
+                        in the background";
 
 /// Wait until a VM that was started (or was `running`) is usable and has what it needs from this
 /// computer (see `settle_guest`). A failure of the latter is only logged.
@@ -2429,7 +2452,8 @@ const SETTLE_LIMIT: Duration = Duration::from_secs(60);
 ///   resume skips it, and a fresh disk clears the record;
 /// - in an x86apps guest, whether this run's CPU is in TSO mode (qemu::hardware_tso), so FEX
 ///   stops emulating x86 memory ordering only when that's safe. Every boot, since a snapshot
-///   or checkpoint may come from a run in the other mode.
+///   or checkpoint may come from a run in the other mode;
+/// - in a Linux guest, this computer's proxy and certificates (see `hostnet`).
 ///
 /// Best-effort: a step that fails stops no other. The error says which did (an unknown zone is
 /// ignored), or that the guest didn't answer within `limit`; asking again is harmless.
@@ -2510,6 +2534,7 @@ impl Settling {
         let failed: Vec<&str> = [
             (CLOCK_FAILED, "the clock"),
             (FEX_FAILED, "FEX's memory model"),
+            (NETWORK_FAILED, "this computer's proxy and certificates"),
         ]
         .into_iter()
         .filter(|(failed, _)| said_lines(&said).any(|l| l == *failed))
@@ -2538,7 +2563,12 @@ fn ready_and_settled(
     limit: Duration,
 ) -> Option<std::result::Result<(), String>> {
     let settling = Settling::new(inst, untouched);
-    let script = linux_settle(&linux_ready(), settling.zone.as_deref(), settling.fex);
+    let script = linux_settle(
+        &linux_ready(),
+        settling.zone.as_deref(),
+        settling.fex,
+        &crate::hostnet::command(),
+    );
     let mut ssh = Command::new("ssh");
     ssh.args(ssh_args(inst, &script)).stderr(Stdio::piped());
     // The guest asks for the time only once it is ready to set it: a login can take seconds, and
@@ -2925,9 +2955,11 @@ pub fn list_json() -> Result<String> {
             })
         })
         .collect();
-    Ok(serde_json::to_string_pretty(
-        &json!({"instances": instances, "images": images}),
-    )?)
+    let mut all = json!({"instances": instances, "images": images});
+    if crate::host::emulated() {
+        all["emulated"] = json!(EMULATED);
+    }
+    Ok(serde_json::to_string_pretty(&all)?)
 }
 
 pub fn list_table() -> Result<String> {
@@ -3728,10 +3760,14 @@ mod tests {
 
     #[test]
     fn readiness_checks_slow_down_as_the_wait_grows() {
-        let pause = |s| ready_pause(Duration::from_secs(s));
+        let pause = |s| ready_pause(Duration::from_secs(s), 1);
         assert_eq!(pause(0), Duration::from_millis(100));
         assert_eq!(pause(10), Duration::from_millis(250));
         assert_eq!(pause(2700), Duration::from_secs(2));
+        assert_eq!(
+            ready_pause(Duration::from_secs(400), 8),
+            Duration::from_secs(10)
+        );
     }
 
     #[test]
@@ -3763,7 +3799,7 @@ mod tests {
     #[test]
     fn a_ready_guest_gets_the_time_when_it_asks_and_no_earlier() {
         let script = |ready: &str| {
-            crate::guest::linux_settle(ready, None, None)
+            crate::guest::linux_settle(ready, None, None, "true")
                 .replace("sudo date -s", "echo date")
                 .replace(">/dev/null", "")
         };

@@ -435,6 +435,7 @@ pub(crate) fn build_locked(image: &Image, iso: Option<PathBuf>) -> Result<()> {
     if os == Os::Ubuntu {
         info.base_guest_scripts = guest_scripts_id(image);
     }
+    crate::hostnet::take_back(&guard.inst)?;
     promote_image(&guard.inst)?;
     // The image disk is written and the build VM removed; snapshot_locked guards its own VM.
     guard.keep();
@@ -558,7 +559,9 @@ fn bake_base(image: &Image) -> Result<()> {
     log!("booting {image} to apply this agentpc's guest setup to its disk");
     qemu::start(inst, &[])?;
     wait_ready(inst, Duration::from_secs(image.os.boot_timeout()))?;
+    crate::hostnet::lend(inst)?;
     prepare_guest(inst)?;
+    crate::hostnet::take_back(inst)?;
     qemu::stop(inst)?;
     let (disk, vars) = (image.disk(), image.vars());
     wait_for_space(
@@ -671,6 +674,8 @@ fn capture(image: &Image) -> Result<()> {
         .flatten();
     qemu::start(inst, &[])?;
     let took = wait_ready(inst, Duration::from_secs(os.boot_timeout()))?;
+    // Stays in the snapshot, which never leaves this computer, so that VMs start with it.
+    crate::hostnet::lend(inst)?;
     prepare_guest(inst)?;
     // Let post-logon startup finish so clones don't all redo it after resuming.
     let settle = match os {
@@ -948,6 +953,11 @@ fn has_compressed_clusters(disk: &Path) -> bool {
         .is_none_or(|v| v["compressed-clusters"].as_u64().unwrap_or(0) > 0)
 }
 
+/// `qemu-img create` options for a disk that a Linux guest's build works on. QEMU only drops what
+/// fstrim gives back in whole clusters, so with the usual 64 KB ones a small file that was deleted
+/// can stay readable in the image. These are as small as the guest's own blocks.
+const BUILD_DISK: &str = "cluster_size=4k";
+
 /// Give a scratch VM a disk on top of `image`'s (a qcow2 overlay) and a copy of its vars.
 fn clone_image(inst: &Instance, image: &Image) -> Result<()> {
     if image.os.in_vz() {
@@ -968,6 +978,12 @@ fn clone_image(inst: &Instance, image: &Image) -> Result<()> {
             &format!("../../images/{image}.qcow2"),
             "-F",
             "qcow2",
+            "-o",
+            if image.os.is_linux() {
+                BUILD_DISK
+            } else {
+                "cluster_size=64k"
+            },
             &inst.disk().to_string_lossy(),
         ],
     )?;
@@ -1005,6 +1021,8 @@ fn build_arch(image: &Image, name: &str) -> Result<()> {
             "-q",
             "-f",
             "qcow2",
+            "-o",
+            BUILD_DISK,
             &target.to_string_lossy(),
             "40G",
         ],
@@ -1028,8 +1046,12 @@ fn build_arch(image: &Image, name: &str) -> Result<()> {
     );
     let took = wait_ready(inst, Duration::from_secs(Os::Ubuntu.boot_timeout()))?;
     log!("{} ready in {}s", inst.name, took.as_secs());
+    crate::hostnet::lend(inst)?;
     let script = inst.dir.join("build.sh");
-    std::fs::write(&script, arch_build(Arch::HOST))?;
+    std::fs::write(
+        &script,
+        crate::hostnet::in_arch_build(&arch_build(Arch::HOST))?,
+    )?;
     crate::ops::upload(inst, &script, "/tmp/agentpc-arch-build.sh")?;
     let cached = seed_alarm_cache(inst)?;
     let tarball = run_arch_build(inst)?;
@@ -2128,9 +2150,16 @@ fn build_windows(inst: &Instance, iso: &Path) -> Result<()> {
     ];
     qemu::start_windows_installer(inst, &extra)?;
     answer_cd_prompt(inst);
-    log!("installing Windows (~12 min)");
+    if crate::host::emulated() {
+        log!("installing Windows in software emulation, as there is no KVM: this takes hours");
+    } else {
+        log!("installing Windows (~12 min)");
+    }
     // Under nested virtualization an install can take over 90 minutes.
-    let took = wait_ready(inst, Duration::from_secs(3 * 3600))?;
+    let took = wait_ready(
+        inst,
+        Duration::from_secs(3 * 3600) * crate::host::patience(),
+    )?;
     log!("{} ready in {}s", inst.name, took.as_secs());
     Ok(())
 }
@@ -2427,12 +2456,17 @@ pub(crate) fn fix_dot_entries(disk: &mut [u8]) {
 
 /// Write the disk cloud-init reads Ubuntu's first-boot setup from. It looks for the name `cidata`
 /// on an ISO or a FAT disk.
-fn ubuntu_seed(inst: &Instance, user_data: &str) -> Result<PathBuf> {
+/// `network`, for a Linux computer only, is a script beside them: cloud-init keeps a copy of the
+/// user data in the image, where this must not be.
+fn ubuntu_seed(inst: &Instance, user_data: &str, network: Option<&str>) -> Result<PathBuf> {
     let meta_data = "instance-id: ubuntu-agent\nlocal-hostname: ubuntu-agent\n";
     if !crate::host::MACOS {
         let img = inst.dir.join("seed.img");
-        let files = [("user-data", user_data), ("meta-data", meta_data)]
-            .map(|(name, text)| (name.to_string(), text.as_bytes().to_vec()));
+        let files: Vec<_> = [("user-data", user_data), ("meta-data", meta_data)]
+            .into_iter()
+            .chain(network.map(|text| ("network.sh", text)))
+            .map(|(name, text)| (name.to_string(), text.as_bytes().to_vec()))
+            .collect();
         fat_disk(&img, "CIDATA", 1 << 20, &files).context("write the first-boot setup disk")?;
         return Ok(img);
     }
@@ -2456,6 +2490,81 @@ fn ubuntu_seed(inst: &Instance, user_data: &str) -> Result<PathBuf> {
         ],
     )?;
     Ok(iso)
+}
+
+/// What a build's first boot does before all else where VMs are emulated, in cloud-init's `bootcmd`:
+/// - leave out what takes minutes there and an agent's VM doesn't need: what Ubuntu runs after each
+///   `apt update` and `apt install` (the index behind "command not found" hints alone takes 2 min;
+///   notices, the software center's catalog, which services to restart), the manual pages' index,
+///   and services that look for snaps, multipath disks and news at each boot;
+/// - let the kernel read the time from the processor. It distrusts an emulated one's clock and
+///   asks a device instead, which leaves the guest's code each time.
+const EMULATED_FIRST_BOOT: &str = "cd /etc/apt/apt.conf.d && rm -f 20apt-esm-hook.conf 20packagekit \
+     50appstream 50command-not-found 99needrestart 99update-notifier; \
+     rm -f /var/lib/man-db/auto-update; \
+     echo force-unsafe-io > /etc/dpkg/dpkg.cfg.d/agentpc-emulated; \
+     systemctl mask --now --no-block snapd.service snapd.socket snapd.seeded.service \
+     multipathd.service multipathd.socket pollinate.service motd-news.timer; \
+     echo GRUB_CMDLINE_LINUX_DEFAULT=\\\"\\$GRUB_CMDLINE_LINUX_DEFAULT tsc=reliable\\\" \
+     > /etc/default/grub.d/99-agentpc-emulated.cfg; update-grub";
+
+/// Runs `ubuntu_seed`'s network script in a build's first boot.
+const NETWORK_FIRST_BOOT: &str =
+    "d=$(mktemp -d) && mount -o ro /dev/disk/by-label/CIDATA $d && sh $d/network.sh; umount $d";
+
+/// Written by a build's first boot when it can't make an image.
+const FAILED: &str = "/var/lib/cloud/agent-failed";
+
+/// The cloud-init user data for one build. What differs from the file is only here, as images
+/// made with another version of it count as outdated (`base_setup_id`): the key, what `first` runs
+/// before anything is downloaded, and a file that ends the wait when the desktop driver could
+/// not be installed.
+fn first_boot(user_data: &str, key: &str, first: &[&str]) -> Result<String> {
+    let edit = |text: String, from: &str, to: String| {
+        if !text.contains(from) {
+            bail!("the first-boot setup has no {from:?}");
+        }
+        Ok(text.replacen(from, &to, 1))
+    };
+    let text = user_data.replace("__SSH_KEY__", &format!("\"{key}\""));
+    // A JSON string is a YAML one, on one line.
+    let mut bootcmd = String::new();
+    for command in first {
+        bootcmd += &format!("  - {}\n", serde_json::to_string(command)?);
+    }
+    let text = if first.is_empty() {
+        text
+    } else {
+        edit(
+            text,
+            "\npackage_update: ",
+            format!("\nbootcmd:\n{bootcmd}\npackage_update: "),
+        )?
+    };
+    edit(
+        text,
+        "rm -rf \"$d\"' || exit 1\n",
+        format!("rm -rf \"$d\"' || {{ touch {FAILED}; exit 1; }}\n"),
+    )
+}
+
+/// Fail if a build's first boot gave up.
+fn check_first_boot(inst: &Instance) -> Result<()> {
+    let out = crate::ops::ssh_within(
+        inst,
+        &format!(
+            "test -e {FAILED} && grep -v '^ci-info' /var/log/cloud-init-output.log | tail -n 15"
+        ),
+        Duration::from_secs(60),
+    );
+    match out {
+        Some(out) if out.status.success() => bail!(
+            "installing cua-driver, the desktop control server, failed in the build's VM; the end \
+             of its log:\n{}",
+            String::from_utf8_lossy(&out.stdout).trim()
+        ),
+        _ => Ok(()),
+    }
 }
 
 fn build_ubuntu(inst: &Instance) -> Result<()> {
@@ -2511,6 +2620,8 @@ fn build_ubuntu(inst: &Instance) -> Result<()> {
             &format!("../../cache/{file}"),
             "-F",
             "qcow2",
+            "-o",
+            BUILD_DISK,
             &inst.disk().to_string_lossy(),
             // The disk size t3os asks for.
             if inst.image.t3os() { "64G" } else { "40G" },
@@ -2519,9 +2630,16 @@ fn build_ubuntu(inst: &Instance) -> Result<()> {
     qemu::create_vars(&inst.vars())?;
 
     let pubkey = std::fs::read_to_string(public_key()).context("read SSH public key")?;
-    let user_data =
-        ubuntu_user_data(Arch::HOST).replace("__SSH_KEY__", &format!("\"{}\"", pubkey.trim()));
-    let seed = ubuntu_seed(inst, &user_data)?;
+    let network = crate::hostnet::first_boot();
+    let mut first = vec![];
+    if network.is_some() {
+        first.push(NETWORK_FIRST_BOOT);
+    }
+    if crate::host::emulated() {
+        first.push(EMULATED_FIRST_BOOT);
+    }
+    let user_data = first_boot(&ubuntu_user_data(Arch::HOST), pubkey.trim(), &first)?;
+    let seed = ubuntu_seed(inst, &user_data, network.as_deref())?;
     qemu::start(
         inst,
         &[
@@ -2529,8 +2647,12 @@ fn build_ubuntu(inst: &Instance) -> Result<()> {
             format!("file={},if=virtio,format=raw,readonly=on", seed.display()),
         ],
     )?;
-    log!("provisioning Ubuntu (~3 min)");
-    let took = wait_ready(inst, Duration::from_secs(2700))?;
+    log!("provisioning Ubuntu (~{} min)", 3 * crate::host::patience());
+    let took = crate::ops::wait_ready_unless(
+        inst,
+        Duration::from_secs(2700) * crate::host::patience(),
+        check_first_boot,
+    )?;
     log!("{} ready in {}s", inst.name, took.as_secs());
     Ok(())
 }
@@ -2629,6 +2751,28 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&state).unwrap(), "memory");
         assert!(super::machine_file(&state).exists());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_build_edits_the_first_boot_setup_not_its_file() {
+        let file = super::ubuntu_user_data(super::Arch::X86_64);
+        let made = |first: &[&str]| super::first_boot(&file, "ssh-ed25519 K", first);
+        let text = made(&[]).unwrap();
+        assert!(text.contains("ssh_authorized_keys: [\"ssh-ed25519 K\"]"));
+        assert!(text.contains("|| { touch /var/lib/cloud/agent-failed; exit 1; }\n"));
+        assert!(!text.contains("bootcmd:"));
+        let text = made(&[super::NETWORK_FIRST_BOOT, super::EMULATED_FIRST_BOOT]).unwrap();
+        let (_, list) = text.split_once("\nbootcmd:\n").unwrap();
+        let (list, _) = list.split_once("\n\npackage_update: true\n").unwrap();
+        let ran: Vec<String> = list
+            .lines()
+            .map(|l| serde_json::from_str(l.strip_prefix("  - ").unwrap()).unwrap())
+            .collect();
+        assert_eq!(ran[0], super::NETWORK_FIRST_BOOT);
+        let grub =
+            r#"echo GRUB_CMDLINE_LINUX_DEFAULT=\"\$GRUB_CMDLINE_LINUX_DEFAULT tsc=reliable\" >"#;
+        assert!(ran[1].contains(grub), "{}", ran[1]);
+        assert!(super::first_boot("packages:", "K", &["x"]).is_err());
     }
 
     #[test]

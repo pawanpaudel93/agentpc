@@ -406,9 +406,17 @@ pub fn doctor() -> Result<bool> {
             which("ssh").is_some() && which("ssh-keygen").is_some(),
             "install the OpenSSH client (openssh-client, openssh-clients or openssh)",
         );
-        let kvm = crate::host::check_acceleration();
-        let problem = kvm.as_ref().err().map(|e| e.to_string());
-        check("KVM", kvm.is_ok(), &problem.unwrap_or_default());
+        if crate::host::emulated() {
+            println!(
+                "  warn KVM — /dev/kvm is missing, so VMs run in software emulation, many times slower; \
+                 if you can, {}",
+                crate::host::KVM_HINT
+            );
+        } else {
+            let kvm = crate::host::check_acceleration();
+            let problem = kvm.as_ref().err().map(|e| e.to_string());
+            check("KVM", kvm.is_ok(), &problem.unwrap_or_default());
+        }
     }
     // hvf_tso.c needs macOS 15's Hypervisor API; older hosts fall back to FEX's emulation.
     if let Some(v) = &macos
