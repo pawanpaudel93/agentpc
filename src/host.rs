@@ -177,6 +177,18 @@ pub fn process_start(pid: u32) -> Option<String> {
     (out.status.success() && !s.is_empty()).then_some(s)
 }
 
+/// How long process `pid` has kept processors busy so far, on Linux.
+pub fn cpu_time(pid: i32) -> Option<std::time::Duration> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    Some(std::time::Duration::from_millis(busy_ticks(&stat)? * 10))
+}
+
+/// `utime` plus `stime` in a `/proc/<pid>/stat`, in hundredths of a second.
+fn busy_ticks(stat: &str) -> Option<u64> {
+    let mut f = stat.rsplit_once(')')?.1.split_whitespace().skip(11);
+    Some(f.next()?.parse::<u64>().ok()? + f.next()?.parse::<u64>().ok()?)
+}
+
 /// `starttime` in a `/proc/<pid>/stat`: ticks since the computer started. The process's name,
 /// in parentheses, can hold anything.
 fn start_ticks(stat: &str) -> Option<&str> {
@@ -790,6 +802,9 @@ mod tests {
         let stat = "7 (a) b (c) S 1 7 7 0 -1 4194560 1 0 0 0 0 0 0 0 20 0 1 0 12345 99 1";
         assert_eq!(start_ticks(stat), Some("12345"));
         assert_eq!(start_ticks("7 (a) S 1"), None);
+        let stat = "7 (a) b) S 1 2 3 4 5 6 7 8 9 10 250 31 0 0";
+        assert_eq!(busy_ticks(stat), Some(281));
+        assert_eq!(busy_ticks("7 (a) S 1"), None);
     }
 
     #[test]

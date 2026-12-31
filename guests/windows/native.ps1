@@ -8,10 +8,25 @@ Import-Module $modules
 # Loads what these need, too.
 Get-CimInstance Win32_Process -Filter "ProcessId=$PID" | ConvertTo-Json -Depth 1 | Out-Null
 $ngen = Join-Path ([Runtime.InteropServices.RuntimeEnvironment]::GetRuntimeDirectory()) 'ngen.exe'
-$loaded = [AppDomain]::CurrentDomain.GetAssemblies() | Where-Object { $_.GlobalAssemblyCache } | ForEach-Object FullName
-foreach ($name in $loaded) {
-    $out = & $ngen install $name /NoDependencies /nologo
-    if ($LASTEXITCODE -ne 0) { "not compiled: ${name}: $($out | Select-Object -Last 1)" }
+# Those with compiled code that this PowerShell could use have it loaded, as <name>.ni.dll.
+$native = (Get-Process -Id $PID).Modules.ModuleName
+$missing = [AppDomain]::CurrentDomain.GetAssemblies() |
+    Where-Object { $_.GlobalAssemblyCache -and "$($_.GetName().Name).ni.dll" -notin $native } |
+    Sort-Object { (Get-Item $_.Location).Length } -Descending | ForEach-Object FullName
+# One per processor at a time, the biggest first.
+$todo = [Collections.Queue]::new()
+$missing | ForEach-Object { $todo.Enqueue($_) }
+$running = @()
+while ($todo.Count -or $running.Count) {
+    while ($todo.Count -and $running.Count -lt [Environment]::ProcessorCount) {
+        $name = $todo.Dequeue()
+        $p = Start-Process $ngen "install `"$name`" /NoDependencies /nologo /silent" -WindowStyle Hidden -PassThru
+        $null = $p.Handle # or its exit code is lost
+        $running += $p | Add-Member Compiles $name -PassThru
+    }
+    Start-Sleep -Milliseconds 200
+    $done, $running = $running.Where({ $_.HasExited }, 'Split')
+    $done | Where-Object ExitCode -ne 0 | ForEach-Object { "not compiled: $($_.Compiles) (exit code $($_.ExitCode))" }
 }
 # The rest of its list is for programs few VMs run, and would keep every new VM busy for a long time.
 Get-ScheduledTask -TaskPath '\Microsoft\Windows\.NET Framework\' | Disable-ScheduledTask | Out-Null

@@ -27,7 +27,7 @@ goto partitions
 
 :start
 rem Preparing each of these apps takes an emulated computer up to a minute, and Widgets 12: leave
-rem them out. Their files stay on the disk, and the Store still offers them.
+rem them out. The Store still offers them. Windows prepares each app it has a folder of, listed or not.
 set "SKIP=Clipchamp.Clipchamp Microsoft.BingNews Microsoft.BingSearch Microsoft.BingWeather"
 set "SKIP=%SKIP% Microsoft.GamingApp Microsoft.GetHelp Microsoft.MicrosoftOfficeHub Microsoft.MicrosoftSolitaireCollection"
 set "SKIP=%SKIP% Microsoft.MicrosoftStickyNotes Microsoft.OutlookForWindows Microsoft.PowerAutomateDesktop Microsoft.Todos"
@@ -42,6 +42,7 @@ for /f "delims=" %%K in ('reg query "%APPS%"') do for /f "tokens=11 delims=\_" %
   for %%A in (%SKIP%) do if /i "%%A"=="%%N" call :step reg delete "%%K" /f
 )
 call :step reg unload HKLM\NEW || goto failed
+for %%A in (%SKIP%) do for /d %%D in ("W:\Program Files\WindowsApps\%%A_*") do call :step rd /s /q "%%D"
 rem What scans and indexes files all the time costs an emulated computer most of its processor.
 rem Defender's own start types can only be changed from outside.
 call :step reg load HKLM\NEW W:\Windows\System32\config\SYSTEM || goto failed

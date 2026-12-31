@@ -433,8 +433,9 @@ pub(crate) fn build_locked(image: &Image, iso: Option<PathBuf>) -> Result<()> {
     info.built = crate::instance::local_date();
     info.base_setup = base_setup_id(image);
     // `prepare_guest` ran on this very disk, so it needs no `bake_base`. Windows still gets one:
-    // its installer VM had another display device than its VMs.
-    if os == Os::Ubuntu {
+    // its installer VM had another display device than its VMs, so the first boot of each would
+    // install that. In emulation the extra boot costs more than it could ever save.
+    if os == Os::Ubuntu || (os == Os::Windows && crate::host::emulated()) {
         info.container = crate::container::wanted(os);
         info.base_guest_scripts = guest_scripts_id(image);
     }
@@ -714,6 +715,9 @@ fn capture(image: &Image) -> Result<()> {
     info.refresh(fresh);
     info.guest_scripts = guest_scripts_id(image);
     std::thread::sleep(Duration::from_secs(settle));
+    if crate::container::emulated(os) {
+        wait_quiet(inst, Duration::from_secs(settle) * crate::host::patience());
+    }
     if os == Os::Macos && crate::macos::setup_assistant_runs(inst)? {
         bail!(
             "the {image} image opens Setup Assistant over its desktop at login, and so will every \
@@ -820,6 +824,27 @@ fn capture(image: &Image) -> Result<()> {
     crate::mapped::derive_for_image(image);
     Ok(())
 }
+
+/// Wait up to `limit` until an emulated guest has little left to do: what its startup still does,
+/// for minutes, every VM resumed from its snapshot would do again.
+fn wait_quiet(inst: &Instance, limit: Duration) {
+    const LOOK: Duration = Duration::from_secs(10);
+    let busy = || crate::host::cpu_time(inst.pid()?);
+    let deadline = std::time::Instant::now() + limit;
+    let mut before = busy();
+    while std::time::Instant::now() < deadline {
+        std::thread::sleep(LOOK);
+        let now = busy();
+        match (before, now) {
+            (Some(a), Some(b)) if b.saturating_sub(a) > QUIET * LOOK.as_secs() as u32 => {}
+            _ => return,
+        }
+        before = now;
+    }
+}
+
+/// How long an idle emulated guest keeps processors busy, at most, in each second.
+const QUIET: Duration = Duration::from_millis(500);
 
 /// The machine-type sidecar `qemu::save_state` writes next to its state.
 fn machine_file(state: &Path) -> PathBuf {
