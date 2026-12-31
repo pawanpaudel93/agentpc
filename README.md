@@ -184,7 +184,7 @@ computer's kernel, because only a guest's kernel needs KVM. So:
   them, and what containers need, agentpc copies Windows' files to its disk itself. Without them Windows' installer does,
   which takes over an hour longer. Such an image also leaves out apps that take long to prepare (Xbox, Teams, Widgets,
   Outlook and others; the Store has them), **turns off Microsoft Defender** and file indexing, which take most of an
-  emulated processor, and its SSH server is Microsoft's own release, not Windows Update's.
+  emulated processor.
 
 An image built without KVM has no snap, and no "command not found" hints: `sudo systemctl unmask --now snapd.socket
 snapd.service` brings snap back in an emulated VM. VMs get the computer's proxy and certificates, see
@@ -684,6 +684,7 @@ The guest login is `agent` / `agent` for the desktop and `sudo`; SSH takes only 
 - **Windows build.** agentpc writes a small setup disk next to the ISO: an unattended-install
   answer file (adapted from [dockur/windows-arm](https://github.com/dockur/windows-arm)), Red
   Hat's ARM64 virtio drivers, and a first-logon script that installs OpenSSH and cua-driver (telemetry off).
+  On x86_64 Linux OpenSSH is Microsoft's own release (pinned), elsewhere Windows Update's, which takes about 10 minutes longer.
   Windows Setup then runs in QEMU with no clicks; if that script fails, the build stops at once
   (see `C:\OEM\failed.txt` and `C:\OEM\setup.log` in the guest) instead of timing out.
 - **macOS build.** Apple's installer writes the restore image to a new disk and agentpc creates the

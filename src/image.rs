@@ -2421,9 +2421,16 @@ fn windows_setup_files(filled: bool) -> Result<Vec<(String, Vec<u8>)>> {
         WIN_SETUP_COMPLETE.into(),
     ));
     let network = crate::hostnet::windows_first_logon();
-    let ssh_server = crate::host::emulated()
-        .then(windows_ssh_server)
-        .transpose()?;
+    // Not on a Mac or an ARM64 Linux computer with KVM, where no image was built this way yet.
+    let ssh_server = if crate::host::emulated() {
+        Some(windows_ssh_server()?)
+    } else if Arch::HOST == Arch::X86_64 {
+        windows_ssh_server()
+            .inspect_err(|e| log!("{e:#}; Windows Update installs its SSH server instead (slow)"))
+            .ok()
+    } else {
+        None
+    };
     for (name, body) in windows_oem(Arch::HOST) {
         let body = match name {
             "setup.ps1" => windows_setup_here(&body, network.is_some(), ssh_server.is_some())?,
@@ -2445,8 +2452,7 @@ fn windows_setup_files(filled: bool) -> Result<Vec<(String, Vec<u8>)>> {
 }
 
 /// Microsoft's OpenSSH for Windows, downloaded once into the cache. Windows Update, where it comes from
-/// elsewhere, needs 10 minutes of a computer's work for it, and refuses a proxy that signs with a
-/// certificate of its own.
+/// otherwise, needs 10 minutes for it, and refuses a proxy that signs with a certificate of its own.
 fn windows_ssh_server() -> Result<PathBuf> {
     const VERSION: &str = "v9.5.0.0p1-Beta";
     let (file, sha256) = match Arch::HOST {
