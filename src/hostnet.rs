@@ -1,4 +1,4 @@
-//! How this computer reaches the internet, handed to its Linux VMs: the proxy its programs are told
+//! How this computer reaches the internet, handed to its Linux and Windows VMs: the proxy its programs are told
 //! to use, and the certificates its owner made it trust. A cloud machine often has the internet
 //! only through such a proxy, which signs what it lets through with a certificate of its own.
 //! QEMU's network lets a VM's connections out as this computer's, so without these a VM there gets
@@ -9,6 +9,7 @@
 
 use std::path::Path;
 
+use crate::instance::Os;
 use crate::log;
 
 /// The guest's name for this computer in QEMU's network.
@@ -29,7 +30,11 @@ const ANCHORS: [&str; 4] = [
 /// The most that fits in one SSH command with the rest of it, before base64.
 const LIMIT: usize = 60_000;
 
+/// The same for Windows, where a command line has at most 32,767 characters.
+const WINDOWS_LIMIT: usize = 12_000;
+
 const APPLY: &str = include_str!("../guests/helpers/agentpc-host-network");
+const WINDOWS_APPLY: &str = include_str!("../guests/windows/host-network.ps1");
 
 #[derive(Debug, Default, PartialEq, Eq)]
 struct HostNet {
@@ -210,6 +215,33 @@ pub fn first_boot() -> Option<String> {
     (net != HostNet::default()).then(|| command_for(&net))
 }
 
+/// The PowerShell, for an administrator, that does what `command` does in a Windows guest.
+pub fn windows_command() -> String {
+    windows_command_for(HostNet::read())
+}
+
+fn windows_command_for(mut net: HostNet) -> String {
+    if net.certificates.iter().map(String::len).sum::<usize>() > WINDOWS_LIMIT {
+        log!("this computer trusts too many certificates of its own to give them to Windows VMs");
+        net.certificates.clear();
+    }
+    let settings = net.text();
+    let run = format!("& {{\n{WINDOWS_APPLY}\n}} '{}'", base64(&settings));
+    if settings.is_empty() {
+        return format!(
+            "if (Test-Path \"$env:ProgramData\\agentpc\\host-network.txt\") {{ {run} }}"
+        );
+    }
+    run
+}
+
+/// The same as a script file for a Windows build's first logon, which downloads some of the setup.
+/// None if there is nothing to give.
+pub fn windows_first_logon() -> Option<String> {
+    let net = HostNet::read();
+    (net != HostNet::default()).then(|| windows_command_for(net))
+}
+
 /// The Arch build script, with the settings its VM has given to the system it installs too, for as
 /// long as it works in there.
 pub fn in_arch_build(script: &str) -> anyhow::Result<String> {
@@ -237,12 +269,19 @@ fn base64(text: &str) -> String {
 
 /// Give a build's VM the settings while it works.
 pub fn lend(inst: &crate::instance::Instance) -> anyhow::Result<()> {
+    if inst.os == Os::Windows {
+        return run(inst, &crate::ops::windows_command(&windows_command()));
+    }
     run(inst, &command())
 }
 
 /// Take them back, before its disk becomes an image. A deleted file's data stays on the disk until
-/// fstrim drops it. A container's is run for it (`container`), which it may not do itself.
+/// fstrim drops it (Windows does so by itself). A container's is run for it (`container`), which it may not do itself.
 pub fn take_back(inst: &crate::instance::Instance) -> anyhow::Result<()> {
+    if inst.os == Os::Windows {
+        let command = windows_command_for(HostNet::default());
+        return run(inst, &crate::ops::windows_command(&command));
+    }
     let command = command_for(&HostNet::default());
     run(
         inst,
@@ -254,7 +293,7 @@ pub fn take_back(inst: &crate::instance::Instance) -> anyhow::Result<()> {
 }
 
 fn run(inst: &crate::instance::Instance, command: &str) -> anyhow::Result<()> {
-    if !inst.os.is_linux() {
+    if !inst.os.is_linux() && inst.os != Os::Windows {
         return Ok(());
     }
     let out = crate::ops::ssh(inst, command)?;

@@ -26,6 +26,23 @@ ping -n 4 127.0.0.1 >nul
 goto partitions
 
 :start
+rem Preparing each of these apps takes an emulated computer up to a minute, and Widgets 12: leave
+rem them out. Their files stay on the disk, and the Store still offers them.
+set "SKIP=Clipchamp.Clipchamp Microsoft.BingNews Microsoft.BingSearch Microsoft.BingWeather"
+set "SKIP=%SKIP% Microsoft.GamingApp Microsoft.GetHelp Microsoft.MicrosoftOfficeHub Microsoft.MicrosoftSolitaireCollection"
+set "SKIP=%SKIP% Microsoft.MicrosoftStickyNotes Microsoft.OutlookForWindows Microsoft.PowerAutomateDesktop Microsoft.Todos"
+set "SKIP=%SKIP% Microsoft.Windows.DevHome Microsoft.WindowsAlarms Microsoft.WindowsCamera Microsoft.WindowsFeedbackHub"
+set "SKIP=%SKIP% Microsoft.WindowsSoundRecorder Microsoft.Xbox.TCUI Microsoft.XboxGamingOverlay Microsoft.XboxIdentityProvider"
+set "SKIP=%SKIP% Microsoft.XboxSpeechToTextOverlay Microsoft.YourPhone Microsoft.ZuneMusic MicrosoftCorporationII.QuickAssist"
+set "SKIP=%SKIP% MicrosoftWindows.Client.WebExperience MicrosoftWindows.CrossDevice MSTeams"
+set "APPS=HKLM\NEW\Microsoft\Windows\CurrentVersion\Appx\AppxAllUserStore\Applications"
+call :step reg load HKLM\NEW W:\Windows\System32\config\SOFTWARE || goto failed
+rem A line is HKEY_LOCAL_MACHINE\NEW\...\Applications\<name>_<version>_...
+for /f "delims=" %%K in ('reg query "%APPS%"') do for /f "tokens=11 delims=\_" %%N in ("%%K") do (
+  for %%A in (%SKIP%) do if /i "%%A"=="%%N" call :step reg delete "%%K" /f
+)
+call :step reg unload HKLM\NEW || goto failed
+
 call :step bcdboot W:\Windows /s S: /f UEFI || goto failed
 call :step xcopy "%FROM%\$OEM$\$$" W:\Windows /s /e /h /y /q || goto failed
 call :step xcopy "%FROM%\$OEM$\$1" W:\ /s /e /h /y /q || goto failed

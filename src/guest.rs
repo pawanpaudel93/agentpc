@@ -223,11 +223,14 @@ pub fn macos_settle(ms: u128, zone: Option<&str>) -> String {
 }
 
 /// `ops::settle_guest`'s script for Windows. `known` is the zone's Windows name when an earlier
-/// guest looked it up.
-pub fn windows_settle(ms: u128, zone: Option<&str>, known: Option<&str>) -> String {
+/// guest looked it up; `network` is `hostnet::windows_command`.
+pub fn windows_settle(ms: u128, zone: Option<&str>, known: Option<&str>, network: &str) -> String {
     let mut s = format!(
         "try {{ Set-Date -Date ([DateTimeOffset]::FromUnixTimeMilliseconds({ms}).LocalDateTime) \
          -ErrorAction Stop | Out-Null }} catch {{ [Console]::Error.WriteLine($_); '{CLOCK_FAILED}' }}\n"
+    );
+    s += &format!(
+        "try {{ {network} }} catch {{ [Console]::Error.WriteLine($_); '{NETWORK_FAILED}' }}\n"
     );
     match (zone, known) {
         (None, _) => {}

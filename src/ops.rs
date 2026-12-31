@@ -2492,7 +2492,12 @@ fn settle_guest(
     let zone = settling.zone.as_deref();
     let cmd = match inst.os {
         Os::Macos => macos_settle(ms, zone),
-        _ => windows_command(&windows_settle(ms, zone, settling.windows_zone.as_deref())),
+        _ => windows_command(&windows_settle(
+            ms,
+            zone,
+            settling.windows_zone.as_deref(),
+            &crate::hostnet::windows_command(),
+        )),
     };
     let mut ssh = Command::new("ssh");
     ssh.args(ssh_args(inst, &cmd)).stderr(Stdio::piped());

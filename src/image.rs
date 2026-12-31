@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
 use crate::host::Arch;
@@ -1297,7 +1297,11 @@ fn prepare_scripts(inst: &Instance) -> Result<()> {
         run_guest_script(inst, script, "x86apps")?;
     }
     log!("applying agent defaults to {}", inst.os);
-    run_guest_script(inst, &prepare_script(inst.os), "prepare")?;
+    let mut script = prepare_script(inst.os);
+    if inst.os == Os::Windows {
+        script = windows_prepare_here(&script);
+    }
+    run_guest_script(inst, &script, "prepare")?;
     if inst.image.t3os() {
         log!("setting up t3os (the first time it downloads its tools: 10+ min)");
         run_guest_script(inst, UBUNTU_T3OS, "t3os")?;
@@ -2383,14 +2387,119 @@ fn windows_setup_files(filled: bool) -> Result<Vec<(String, Vec<u8>)>> {
         "$OEM$/$$/Setup/Scripts/SetupComplete.cmd".into(),
         WIN_SETUP_COMPLETE.into(),
     ));
+    let network = crate::hostnet::windows_first_logon();
+    let ssh_server = crate::host::emulated()
+        .then(windows_ssh_server)
+        .transpose()?;
     for (name, body) in windows_oem(Arch::HOST) {
+        let body = match name {
+            "setup.ps1" => windows_setup_here(&body, network.is_some(), ssh_server.is_some())?,
+            _ => body,
+        };
         files.push((format!("$OEM$/$1/OEM/{name}"), body.into_bytes()));
+    }
+    if let Some(script) = network {
+        files.push(("$OEM$/$1/OEM/host-network.ps1".into(), script.into_bytes()));
+    }
+    if let Some(archive) = ssh_server {
+        files.push(("$OEM$/$1/OEM/OpenSSH.zip".into(), std::fs::read(archive)?));
     }
     files.push((
         "$OEM$/$1/OEM/authorized_keys".into(),
         std::fs::read(public_key()).context("read SSH public key")?,
     ));
     Ok(files)
+}
+
+/// Microsoft's OpenSSH for Windows, downloaded once into the cache. Windows Update, where it comes from
+/// elsewhere, needs 10 minutes of a computer's work for it, and refuses a proxy that signs with a
+/// certificate of its own.
+fn windows_ssh_server() -> Result<PathBuf> {
+    const VERSION: &str = "v9.8.3.0p2-Preview";
+    let (file, sha256) = match Arch::HOST {
+        Arch::Arm64 => (
+            "OpenSSH-ARM64.zip",
+            "9c1c2e346ea7c76ddbd7e82e231c014e9e30fd497550c727adcdfdb8ca08642d",
+        ),
+        Arch::X86_64 => (
+            "OpenSSH-Win64.zip",
+            "0ca131f3a78f404dc819a6336606caec0db1663a692ccc3af1e90232706ada54",
+        ),
+    };
+    let archive = cache_dir().join(format!("{VERSION}-{file}"));
+    let _lock = crate::instance::lock(
+        &cache_dir().join(".openssh.lock"),
+        Some("waiting for another build's OpenSSH download"),
+    )?;
+    if archive.exists() && sha256_file(&archive)? == sha256 {
+        return Ok(archive);
+    }
+    log!("downloading OpenSSH for Windows");
+    let part = archive.with_extension("part");
+    run(
+        "curl",
+        &[
+            "-fsSL",
+            "--retry",
+            "3",
+            "--connect-timeout",
+            "30",
+            "--speed-limit",
+            "1024",
+            "--speed-time",
+            "120",
+            "-o",
+            &part.to_string_lossy(),
+            &format!(
+                "https://github.com/PowerShell/Win32-OpenSSH/releases/download/{VERSION}/{file}"
+            ),
+        ],
+    )?;
+    ensure!(
+        sha256_file(&part)? == sha256,
+        "OpenSSH for Windows: checksum mismatch"
+    );
+    std::fs::rename(&part, &archive)?;
+    Ok(archive)
+}
+
+/// `setup.ps1` for a build on this computer: one that first takes its `network` settings, or finds
+/// its `ssh_server` in C:\OEM. Not in the file itself, which would mark every existing image outdated.
+fn windows_setup_here(script: &str, network: bool, ssh_server: bool) -> Result<String> {
+    const FIRST: &str = "# Cosmetic: a machine-wide policy";
+    const SSH: &str =
+        "    Add-WindowsCapability -Online -Name OpenSSH.Server~~~~0.0.1.0 | Out-Null\n";
+    ensure!(
+        script.contains(FIRST) && script.contains(SSH),
+        "the Windows setup has another form"
+    );
+    let mut script = script.to_string();
+    if network {
+        let take = "Invoke-Critical 'the network settings of the computer agentpc runs on' {\n    \
+                    & C:\\OEM\\host-network.ps1\n    \
+                    Remove-Item C:\\OEM\\host-network.ps1\n}\n\n";
+        script = script.replacen(FIRST, &format!("{take}{FIRST}"), 1);
+    }
+    if ssh_server {
+        let install = r#"    tar.exe -xf C:\OEM\OpenSSH.zip -C $env:ProgramFiles
+    Assert-Exit 'unpacking OpenSSH'
+    Remove-Item C:\OEM\OpenSSH.zip
+    Get-Item "$env:ProgramFiles\OpenSSH-*" | Rename-Item -NewName OpenSSH
+    & "$env:ProgramFiles\OpenSSH\install-sshd.ps1"
+    New-Item -Path 'HKLM:\SOFTWARE\OpenSSH' -Force | Out-Null
+"#;
+        script = script.replacen(SSH, install, 1);
+    }
+    Ok(script)
+}
+
+/// `prepare.ps1`, which checks the SSH server's settings with the one that runs: `windows_ssh_server`
+/// isn't where Windows' own is.
+fn windows_prepare_here(script: &str) -> String {
+    script.replace(
+        r#""$env:windir\System32\OpenSSH\sshd.exe""#,
+        r#"(Get-CimInstance Win32_Service -Filter "Name='sshd'").PathName.Trim('"')"#,
+    )
 }
 
 /// The answer file whose first command in Windows PE starts the Windows that is on the disk. No
@@ -3112,6 +3221,16 @@ mod tests {
             .collect();
         assert_eq!(orders, ['1', '2', '3', '4', '5']);
         assert!(commands.contains("fill.cmd") && commands.contains("BypassTPMCheck"));
+
+        let here = windows_setup_here(WIN_SETUP, true, true).unwrap();
+        assert!(here.find("host-network.ps1") < here.find("cua-driver install"));
+        assert!(here.contains("install-sshd.ps1") && !here.contains("Add-WindowsCapability"));
+        assert_eq!(
+            windows_setup_here(WIN_SETUP, false, false).unwrap(),
+            WIN_SETUP
+        );
+        assert!(!windows_prepare_here(WIN_PREPARE).contains("OpenSSH\\sshd.exe"));
+
         let rest = |t: &str| t[t.find("</RunSynchronous>").unwrap()..].to_string();
         assert_eq!(rest(&filled), rest(WIN_AUTOUNATTEND));
         assert_eq!(windows_oem(Arch::Arm64)[1].1, WIN_SETUP);

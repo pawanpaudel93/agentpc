@@ -590,15 +590,16 @@ fn a_macos_guest_is_settled_the_same_way() {
 
 #[test]
 fn a_windows_guest_looks_its_zone_up_only_when_no_guest_has() {
-    let lookup = windows_settle(1, Some("Asia/Kathmandu"), None);
+    let lookup = windows_settle(1, Some("Asia/Kathmandu"), None, "");
     assert!(lookup.contains("AgentpcIcu]::Win('Asia/Kathmandu')"));
     let known = windows_settle(
         1_700_000_000_000,
         Some("Asia/Kathmandu"),
         Some("Nepal Standard Time"),
+        "",
     );
     assert!(known.contains("$w = 'Nepal Standard Time'") && !known.contains("Add-Type"));
-    assert!(!windows_settle(1, None, None).contains("tzutil"));
+    assert!(!windows_settle(1, None, None, "").contains("tzutil"));
 
     if !have_pwsh() {
         return;
@@ -622,7 +623,7 @@ fn a_windows_guest_looks_its_zone_up_only_when_no_guest_has() {
     // No icu.dll off Windows, so the lookup fails; the clock and the reply survive it.
     assert_eq!(run(&lookup, ok), ["clock 1970-01-01T00:00:00", ZONE_FAILED]);
     assert_eq!(
-        run(&windows_settle(1, None, None), ok),
+        run(&windows_settle(1, None, None, ""), ok),
         ["clock 1970-01-01T00:00:00"]
     );
 }
