@@ -1659,7 +1659,7 @@ fn provision_image(image: &Image) -> Result<()> {
                 .join(", ")
         ),
         Os::Windows => bail!(
-            "no {image} image yet; build it once (~12 min, downloads the ISO from Microsoft): \
+            "no {image} image yet; build it once (~14 min, downloads the ISO from Microsoft): \
              {} image build {image}",
             crate::setup::cmd_name()
         ),

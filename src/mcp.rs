@@ -215,7 +215,7 @@ Rules:
   -Action Allow). list_forwards /
   delete_forward manage them. From inside the guest, 10.0.2.2 reaches this computer.
 - Don't start a Windows image build yourself -- if no Windows image exists, ask the user to
-  build one (~12 min).
+  build one (~14 min).
 - Output from run_command is trimmed to the first and last 10,000 characters per stream
   (output_truncated says so); write big output to a file in the VM and download_file it.
 - Don't put real credentials or secrets into a VM; VMs are reachable from anything on this computer.

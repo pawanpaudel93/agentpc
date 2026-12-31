@@ -320,7 +320,7 @@ pinned driver's schema). Tools that act still go through `use_desktop_tool`.
 - **Windows Update is disabled** in the image, which breaks DISM/`Add-WindowsCapability` optional
   features (.NET 3.5, RSAT, language packs). Re-enable temporarily:
   `Set-Service wuauserv -StartupType Manual; Start-Service wuauserv`, then set it back to `Disabled`.
-- **Defender real-time protection is on** (only SmartScreen is disabled) and may quarantine freshly
+- **Defender real-time protection is on** (only SmartScreen is disabled; an image built without KVM has it off) and may quarantine freshly
   built or unsigned test binaries. Exclude a path: `Add-MpPreference -ExclusionPath C:\work`
   (Tamper Protection can block `Set-MpPreference -DisableRealtimeMonitoring $true`).
 - **x64 apps run, slower.** Windows is ARM64; x64 and x86 programs (installers, desktop apps,
@@ -402,7 +402,7 @@ pinned driver's schema). Tools that act still go through `use_desktop_tool`.
   create downloads the image, or builds it locally (~8 min Ubuntu, ~10 min Arch) if the
   download fails.
 - Windows images can't be downloaded. If `list_vms` shows no Windows image, ask the user to
-  build one once (~12 min) and don't start it yourself:
+  build one once (~14 min) and don't start it yourself:
   `agentpc image build windows` (downloads the official ISO from Microsoft, 7.3 GB). Other
   versions: `windows-11-24h2`, `windows-11-23h2` (on x86_64 Linux with `--iso <path>`). Pass `version` (e.g. `"11-24h2"`) when the
   Windows release matters; without it you get 25H2, or the newest Windows 11 image installed.

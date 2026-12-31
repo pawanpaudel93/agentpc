@@ -324,7 +324,7 @@ that act, it is marked destructive, and driver updates inside a VM stay blocked.
   -PassThru` and check `ExitCode`. Windows Update is disabled (`wuauserv` off + `NoAutoUpdate`),
   which blocks DISM/`Add-WindowsCapability`; re-enable with `Set-Service wuauserv -StartupType
   Manual; Start-Service wuauserv`, then set it back to `Disabled`. Defender real-time protection
-  is on (only SmartScreen is off) and may quarantine test binaries — `Add-MpPreference
+  is on (only SmartScreen is off; in an image built without KVM Defender is off too) and may quarantine test binaries — `Add-MpPreference
   -ExclusionPath C:\work`. The guest is ARM64; x64 and x86 programs run through Windows' Prism
   emulation (roughly 2–4× slower), but x64 drivers and kernel-mode software don't. Prefer an
   ARM64 build when one exists.
@@ -379,7 +379,7 @@ that act, it is marked destructive, and driver updates inside a VM stay blocked.
   on first use, or builds it locally (~6 min; ~10 min for x86apps) if the download fails.
   A dated version (`24.04-YYYYMMDD`, `rolling-YYYYMMDD`, …) is download-only, never built.
   A Windows image must be built by the user once:
-  `agentpc image build windows` (downloads the ISO; ~12 min), or another version
+  `agentpc image build windows` (downloads the ISO; ~14 min), or another version
   (`windows-11-24h2`, `windows-11-23h2`; `agentpc image build --help` lists them; on x86_64 Linux those need `--iso <path>`).
   So must a macOS image: `agentpc image build macos` (this Mac's own release; downloads ~18 GB
   from Apple, ~11 min, ~70 GB free disk with the download), or `macos-15`, `macos-26` (no newer than the Mac's).

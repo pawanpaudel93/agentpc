@@ -324,7 +324,7 @@ Stop-Service wuauserv; Set-Service wuauserv -StartupType Disabled</code></pre>
             </div>
             <h3>Windows: Defender is on</h3>
             <p>
-              Only SmartScreen is off. Defender may quarantine a fresh or unsigned test binary, so
+              Only SmartScreen is off (an image built without KVM has Defender off too). Defender may quarantine a fresh or unsigned test binary, so
               exclude your work directory:
             </p>
             <div class="code-panel">

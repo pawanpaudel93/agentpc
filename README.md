@@ -178,7 +178,8 @@ computer's kernel, because only a guest's kernel needs KVM. So:
 - **Windows**: install two more packages before `agentpc image build windows` (`sudo apt install wimtools ntfs-3g`). With
   them, and what containers need, agentpc copies Windows' files to its disk itself. Without them Windows' installer does,
   which takes over an hour longer. Such an image also leaves out apps that take long to prepare (Xbox, Teams, Widgets,
-  Outlook and others; the Store has them), and its SSH server is Microsoft's own release, not Windows Update's.
+  Outlook and others; the Store has them), **turns off Microsoft Defender** and file indexing, which take most of an
+  emulated processor, and its SSH server is Microsoft's own release, not Windows Update's.
 
 An image built without KVM has no snap, and no "command not found" hints: `sudo systemctl unmask --now snapd.socket
 snapd.service` brings snap back in an emulated VM. VMs get the computer's proxy and certificates, see
@@ -203,7 +204,7 @@ builds its own once. agentpc downloads the official Windows 11 ARM64 ISO from Mi
 (7.3 GB, checksum-verified) unless you already have one:
 
 ```sh
-agentpc image build windows    # once: download + ~12 min install; or pass --iso <path>
+agentpc image build windows    # once: download + ~14 min install; or pass --iso <path>
 agentpc create windows         # ~4 s per VM
 ```
 
@@ -463,7 +464,7 @@ doing anything, and carry on past a failure (exit status 1 if any failed). Every
 | Command | Description |
 | --- | --- |
 | `agentpc image pull <image>` | Download a published image, e.g. `ubuntu`, `ubuntu-22.04`, `ubuntu-x86apps`, `t3os`, `arch`, `arch-x86apps` or a pinned `ubuntu-24.04-YYYYMMDD` / `arch-rolling-YYYYMMDD`. Pulling again after a failure continues where the download stopped |
-| `agentpc image build <image> [--iso <path>]` | Build an image locally (Ubuntu ~3 min, Arch ~6 min, `ubuntu-x86apps` ~8 min, `arch-x86apps` and `t3os` ~10 min, Windows ~12 min + ISO download, macOS ~11 min + ~18 GB download; for macOS `--iso` takes a restore image, `.ipsw`). macOS on x86_64 Linux needs `--accept-apple-license`, and its `--iso` is a `BaseSystem.dmg` |
+| `agentpc image build <image> [--iso <path>]` | Build an image locally (Ubuntu ~3 min, Arch ~6 min, `ubuntu-x86apps` ~8 min, `arch-x86apps` and `t3os` ~10 min, Windows ~14 min + ISO download, macOS ~11 min + ~18 GB download; for macOS `--iso` takes a restore image, `.ipsw`). macOS on x86_64 Linux needs `--accept-apple-license`, and its `--iso` is a `BaseSystem.dmg` |
 | `agentpc image ls` (`list`) | List local images with their OS versions |
 | `agentpc image info <image>` | Version, source, build date and desktop server of an image |
 | `agentpc image rm <image>…` (`delete`) | Delete local images (refused while VMs, or a build, pull or snapshot, use one) |
@@ -706,7 +707,8 @@ The guest login is `agent` / `agent` for the desktop and `sudo`; SSH takes only 
 - **Agent-ready guests.** Each time a snapshot is captured, a prepare script turns off what
   interrupts unattended work (Windows SmartScreen, updates, first-run and tip pop-ups; Ubuntu's
   background apt jobs and SSH welcome text; Arch's pacman timers; macOS's automatic updates, security ones
-  included, and its screen lock) and installs Google Chrome on Ubuntu for
+  included, and its screen lock), compiles PowerShell for this very Windows (a new one recompiles it at every start, 5 s
+  each time; now a command takes under 1 s) and turns off Windows' tasks for that, and installs Google Chrome on Ubuntu for
   cua-driver's browser tools (Arch's image ships Chromium).
 
 ## Troubleshooting & guest tips
@@ -797,7 +799,7 @@ already running — then rerun the command. If its reply was `connection_lost` w
   Stop-Service wuauserv; Set-Service wuauserv -StartupType Disabled
   ```
 
-- **Defender real-time protection is on.** agentpc only disables SmartScreen, not Defender, so
+- **Defender real-time protection is on** (in an image built without KVM Defender is off). agentpc only disables SmartScreen, not Defender, so
   Defender may quarantine a freshly built or unsigned test binary. Exclude your work directory
   with `Add-MpPreference -ExclusionPath C:\work`, or turn real-time monitoring off with
   `Set-MpPreference -DisableRealtimeMonitoring $true` (Tamper Protection may block the latter).

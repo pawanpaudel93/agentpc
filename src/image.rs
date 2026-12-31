@@ -2229,7 +2229,7 @@ fn install_windows(inst: &Instance, iso: &Path, setup: &Path, filled: bool) -> R
             if filled { "about an hour" } else { "hours" }
         );
     } else {
-        log!("installing Windows (~12 min)");
+        log!("installing Windows (~14 min)");
     }
     // Under nested virtualization an install can take over 90 minutes.
     let took = wait_ready(
