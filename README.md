@@ -146,16 +146,19 @@ than 0.2.2 works there too. It picks the way by itself, and the tools are the sa
 
 Measured on a 4-core, 15 GB cloud machine without KVM, with Ubuntu 24.04:
 
-| Step | Container | Emulation |
-| --- | --- | --- |
-| Build the image (once) | ~2.5 min | ~25 min |
-| New VM, or `reset_vm` | ~2 s | ~6 s |
-| `run_command` | ~0.1 s | ~0.4 s |
-| Screenshot | under 0.1 s | under 0.1 s |
-| Checkpoint / restore | ~0.3 s / ~2 s | ~2 s / ~4 s |
-| Start a stopped VM | ~2 s | ~70 s |
-| Open a web page in Chrome | ~2 s | ~30 s |
-| agentpc's own test of all tools (`scripts/smoke.py`) | ~1 min 45 s | ~10 min |
+| Step | Ubuntu, container | Ubuntu, emulation | Windows, emulation |
+| --- | --- | --- | --- |
+| Build the image (once) | ~2.5 min | ~25 min | ~1 h 40 min |
+| New VM, or `reset_vm` | ~2 s | ~6 s | ~14 s |
+| `run_command` | ~0.1 s | ~0.4 s | ~6 s (a background job's start or status: ~9 s) |
+| Screenshot | under 0.1 s | under 0.1 s | under 0.1 s |
+| Checkpoint / restore | ~0.3 s / ~2 s | ~2 s / ~4 s | ~17 s / ~15 s |
+| Start a stopped VM | ~2 s | ~70 s | ~6 min |
+| Open a web page in Chrome | ~2 s | ~30 s | not measured |
+| agentpc's own test of all tools (`scripts/smoke.py`) | ~1 min 45 s | ~10 min | not made for it: its time limits are for KVM |
+
+A newer or specially compiled QEMU doesn't help: 11.2 built with every optimization started Windows more slowly than
+Ubuntu 24.04's 8.2 (~200 s and ~150 s until it answered SSH).
 
 **Containers.** The guest's own disk is started with its own systemd, users, desktop and network, but on this
 computer's kernel, because only a guest's kernel needs KVM. So:
@@ -175,7 +178,8 @@ computer's kernel, because only a guest's kernel needs KVM. So:
 - **Checkpoint a VM that is set up**, and restore it, instead of repeating slow installs. Stopping one is what costs a slow start.
 - Give `run_command` a longer `timeout` or `background: true`, and `get_window_state` a `timeout_ms` of 30000 for a browser window.
 - One VM uses up to 4 of the computer's cores. Run few at once.
-- **Windows**: install two more packages before `agentpc image build windows` (`sudo apt install wimtools ntfs-3g`). With
+- **Windows**: `launch_app` finds apps by name too slowly here and may give up; pass the program's `path` instead.
+- **Building Windows**: install two more packages before `agentpc image build windows` (`sudo apt install wimtools ntfs-3g`). With
   them, and what containers need, agentpc copies Windows' files to its disk itself. Without them Windows' installer does,
   which takes over an hour longer. Such an image also leaves out apps that take long to prepare (Xbox, Teams, Widgets,
   Outlook and others; the Store has them), **turns off Microsoft Defender** and file indexing, which take most of an
