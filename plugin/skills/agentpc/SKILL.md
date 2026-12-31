@@ -326,9 +326,12 @@ pinned driver's schema). Tools that act still go through `use_desktop_tool`.
 - **x64 apps run, slower.** Windows is ARM64; x64 and x86 programs (installers, desktop apps,
   CLIs) run through Windows' built-in Prism emulation, roughly 2–4× slower than native. x64
   drivers, kernel-mode software and anti-cheat don't. Prefer an ARM64 build when one exists.
-- **No KVM (most cloud machines, containers).** `list_vms` has an `emulated` note: VMs run in software
-  emulation, many times slower. Give commands longer timeouts or run them in the background, wait longer
-  for windows, and make few VMs. (Needs an agentpc newer than 0.2.2; older ones refuse to start VMs there.)
+- **No KVM (most cloud machines).** With a `containers` note in `list_vms`, Ubuntu and Arch VMs run as
+  containers: at full speed, but they share the computer's kernel (no kernel modules, not for hostile
+  programs), and `checkpoint_vm` copies their disk only, so `restore_vm` starts them anew. Windows VMs there,
+  and all with an `emulated` note, run in software emulation, many times slower: give commands longer
+  timeouts or run them in the background, wait longer for windows, and make few VMs. (Needs an agentpc
+  newer than 0.2.2; older ones refuse to start VMs there.)
 - **Proxy / corporate CA.** On a Linux host, Ubuntu and Arch guests get its proxy (`https_proxy`, …) and added
   certificates at each start (agentpc newer than 0.2.2). Other guests, and all on a Mac, inherit no proxy; set `HTTP(S)_PROXY` inside it and
   import a corporate root with `Import-Certificate` (Windows), `update-ca-certificates` (Ubuntu),

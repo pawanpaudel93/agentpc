@@ -241,12 +241,15 @@ pub fn lend(inst: &crate::instance::Instance) -> anyhow::Result<()> {
 }
 
 /// Take them back, before its disk becomes an image. A deleted file's data stays on the disk until
-/// fstrim drops it.
+/// fstrim drops it. A container's is run for it (`container`), which it may not do itself.
 pub fn take_back(inst: &crate::instance::Instance) -> anyhow::Result<()> {
     let command = command_for(&HostNet::default());
     run(
         inst,
-        &command.replace("| sudo sh;", "| sudo sh && sync && sudo fstrim /;"),
+        &command.replace(
+            "| sudo sh;",
+            "| sudo sh && sync && { [ -d /run/agentpc ] || sudo fstrim /; };",
+        ),
     )
 }
 

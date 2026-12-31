@@ -455,11 +455,14 @@ pub fn patience() -> u32 {
 
 /// QEMU's `-cpu` for an emulated guest: all it can emulate, but not what is slower emulated than
 /// done another way: 5-level page tables, and copying memory with one instruction, which QEMU does
-/// byte by byte; on ARM64 the standard pointer authentication.
+/// byte by byte; virtual machines of its own, on which Windows would run itself; on ARM64 the standard
+/// pointer authentication. And a promise that its clock runs evenly: without that, guests read the
+/// time from a device, which takes them out of emulated code each time. Nor SMAP: before QEMU
+/// 9.1 a program that returns with IRETQ, as Windows' own do, then faults forever.
 fn emulated_cpu(arch: Arch) -> &'static str {
     match arch {
         Arch::Arm64 => "max,pauth-impdef=on",
-        Arch::X86_64 => "max,la57=off,erms=off,fsrm=off",
+        Arch::X86_64 => "max,la57=off,erms=off,fsrm=off,svm=off,smap=off,invtsc=on",
     }
 }
 

@@ -255,7 +255,7 @@ say "Checking prerequisites (agentpc doctor)"
 
 if [ "$TARGET" = x86_64-unknown-linux-musl ]; then
   FIRST="builds the Ubuntu image, ~5 min" ISO=7.7
-  [ -e /dev/kvm ] || FIRST="builds the Ubuntu image, ~30 min without KVM"
+  [ -e /dev/kvm ] || FIRST="builds the Ubuntu image, ~3 min"
   ARCH_LINUX="Arch Linux (Chromium, pacman):"
 else
   FIRST="downloads the Ubuntu image" ISO=7.3

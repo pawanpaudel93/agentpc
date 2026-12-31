@@ -104,7 +104,7 @@
                 <tr><th>Requirement</th><th>Details</th></tr>
               </thead>
               <tbody>
-                <tr><td>Hardware</td><td>Apple Silicon Mac, M1 or later (tested on M4), or an x86_64 or ARM64 Linux computer (tested on x86_64). Linux needs KVM for fast VMs; without it, as on most cloud machines, an agentpc newer than 0.2.2 runs them in software emulation, many times slower.</td></tr>
+                <tr><td>Hardware</td><td>Apple Silicon Mac, M1 or later (tested on M4), or an x86_64 or ARM64 Linux computer (tested on x86_64). Linux needs KVM for fast Windows and macOS VMs; without it, as on most cloud machines, an agentpc newer than 0.2.2 runs Ubuntu and Arch ones as containers at full speed, and Windows in software emulation, many times slower.</td></tr>
                 <tr><td>macOS version</td><td>On a Mac: a version QEMU supports: the current one and, for up to two years, the previous one (tested on macOS 15).</td></tr>
                 <tr><td>Runtime</td><td>QEMU, from Homebrew on a Mac (the installer adds Homebrew too if needed) or the distribution's packages on Linux (8.2 or newer). The installer handles it.</td></tr>
                 <tr><td>Memory</td><td>4 GB per running Ubuntu or Arch VM, 8 GB per running Windows, macOS or t3os VM.</td></tr>

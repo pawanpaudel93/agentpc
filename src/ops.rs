@@ -1308,9 +1308,11 @@ pub fn create(
     precheck(image, name, memory, cpus)?;
     if !image.exists() || crate::image::unfinished(image) {
         provision_image(image)?;
-    } else if image.os.is_linux() && !image.has_snapshot() {
+    } else if lacks_quick_start(image) {
         let size = image.default_size();
-        if (memory.unwrap_or(size.0), cpus.unwrap_or(size.1)) == size {
+        if crate::container::wanted(image.os)
+            || (memory.unwrap_or(size.0), cpus.unwrap_or(size.1)) == size
+        {
             capture_missing_snapshot(image);
         }
     }
@@ -1674,6 +1676,16 @@ fn provision_image(image: &Image) -> Result<()> {
     }
 }
 
+/// Whether a Linux image is without what makes its VMs start fast: a snapshot, or what containers
+/// need (see `container`).
+fn lacks_quick_start(image: &Image) -> bool {
+    if crate::container::wanted(image.os) {
+        crate::image::lacks_container_setup(image)
+    } else {
+        image.os.is_linux() && !image.has_snapshot()
+    }
+}
+
 /// Take the snapshot an image lacks because its download was cut short after the disk: without
 /// one, every VM of it would boot. One that can't be taken now is left for the next create.
 fn capture_missing_snapshot(image: &Image) {
@@ -1684,12 +1696,16 @@ fn capture_missing_snapshot(image: &Image) {
     let take = || {
         let _lock = crate::instance::image_lock(image)?;
         // Another create may have taken it by now, or failed to, or made a VM the disk can't change under.
-        if image.has_snapshot() || failed_lately(&note) || !image.instances()?.is_empty() {
+        if !lacks_quick_start(image) || failed_lately(&note) || !image.instances()?.is_empty() {
             return Ok(());
         }
         // The disk uncompressed and the memory. Taking it would wait for this much.
         ensure_free_space(u64::from(image.default_size().0) + 6, "take a snapshot")?;
-        log!("{image} has no snapshot yet; taking it");
+        if crate::container::wanted(image.os) {
+            log!("{image} was made for VMs; preparing it for containers");
+        } else {
+            log!("{image} has no snapshot yet; taking it");
+        }
         let taken = crate::image::snapshot_downloaded(image);
         if taken.is_err() {
             std::fs::create_dir_all(crate::instance::cache_dir())?;
@@ -1747,7 +1763,7 @@ pub(crate) fn fetch_image_locked(image: &Image) -> Result<()> {
             _ if image.x86_apps() => 8,
             _ if image.t3os() => 10,
             _ => 3,
-        } * crate::host::patience();
+        } * crate::container::patience(image.os);
         log!("{what} failed ({e:#}); building it locally instead (~{minutes} min)");
         crate::image::build_locked(image, None)?;
     }
@@ -1790,6 +1806,8 @@ fn boot_from(inst: &Instance, state: Option<&Path>) -> Result<String> {
     let mut note = String::new();
     let mut warm = true;
     let running = inst.running();
+    // It would have to run in QEMU for that.
+    let state = state.filter(|_| running || !crate::container::wanted(inst.os));
     let untouched = !running && claim_first_boot(&inst.dir);
     if running {
         // Already up: a checkpoint interrupted mid-save can leave it paused. Nudge it on.
@@ -1833,7 +1851,9 @@ fn boot_from(inst: &Instance, state: Option<&Path>) -> Result<String> {
     if let Some(state) = state.filter(|_| warm && !running) {
         crate::mapped::derive_later(inst, state);
     }
-    if crate::host::emulated() {
+    if crate::container::runs(inst) {
+        note += &format!("\n  note: {CONTAINER}");
+    } else if crate::host::emulated() {
         note += &format!("\n  note: {EMULATED}");
     }
     Ok(info(inst) + &note + &macos_notes(inst))
@@ -1843,6 +1863,10 @@ fn boot_from(inst: &Instance, state: Option<&Path>) -> Result<String> {
 const EMULATED: &str = "this computer has no KVM, so VMs run in software emulation: programs in \
                         them take many times longer. Give commands longer timeouts, or run them \
                         in the background";
+
+/// The same of a Linux one there (see `container`).
+const CONTAINER: &str = "this computer has no KVM, so this VM runs as a container: at full speed, \
+                         but it shares this computer's kernel, and checkpoints save its disk only";
 
 /// Wait until a VM that was started (or was `running`) is usable and has what it needs from this
 /// computer (see `settle_guest`). A failure of the latter is only logged.
@@ -2188,9 +2212,9 @@ fn checkpoint_saved_text(label: &str, name: &str, memory: bool, flush: &Flush) -
     let saved = match (memory, flush) {
         (true, _) => format!("checkpoint {label} of {name} saved (disk and memory)"),
         (false, Flush::Stopped) => format!("checkpoint {label} of {name} saved (disk)"),
-        // Only a macOS VM (qemu::checkpoint).
+        // Only a macOS VM or a container (qemu::checkpoint).
         (false, _) => format!(
-            "checkpoint {label} of {name} saved (disk only: this {} can't save a macOS VM's \
+            "checkpoint {label} of {name} saved (disk only: this {} can't save this VM's \
              memory, so restore_vm boots it and what was running is not restored)",
             crate::host::NAME
         ),
@@ -2956,7 +2980,13 @@ pub fn list_json() -> Result<String> {
         })
         .collect();
     let mut all = json!({"instances": instances, "images": images});
-    if crate::host::emulated() {
+    if crate::container::wanted(Os::Ubuntu) {
+        all["containers"] = json!(
+            "this computer has no KVM. Ubuntu and Arch VMs run as containers: at full speed, but \
+             they share this computer's kernel, and checkpoints save the disk only. Windows and \
+             macOS VMs would run in software emulation, many times slower"
+        );
+    } else if crate::host::emulated() {
         all["emulated"] = json!(EMULATED);
     }
     Ok(serde_json::to_string_pretty(&all)?)

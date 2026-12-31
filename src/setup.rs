@@ -407,9 +407,19 @@ pub fn doctor() -> Result<bool> {
             "install the OpenSSH client (openssh-client, openssh-clients or openssh)",
         );
         if crate::host::emulated() {
+            let instead = match crate::container::usable() {
+                Ok(()) => {
+                    "so Ubuntu and Arch VMs run as containers, at full speed but sharing this \
+                           computer's kernel, and others in software emulation, many times slower"
+                        .to_string()
+                }
+                Err(e) => format!(
+                    "so VMs run in software emulation, many times slower (Ubuntu and Arch ones \
+                     can't run as containers instead: {e})"
+                ),
+            };
             println!(
-                "  warn KVM — /dev/kvm is missing, so VMs run in software emulation, many times slower; \
-                 if you can, {}",
+                "  warn KVM — /dev/kvm is missing, {instead}; if you can, {}",
                 crate::host::KVM_HINT
             );
         } else {

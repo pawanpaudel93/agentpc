@@ -31,6 +31,10 @@ done
 for f in "$environment" "$bashrc"; do
     if [ -f "$f" ]; then sed -i "/^$start\$/,/^$end\$/d" "$f"; fi
 done
+# The desktop session logs its environment.
+for f in "$root/home/agent/.xsession-errors" "$root/home/agent/.xsession-errors.old"; do
+    if [ -f "$f" ]; then : > "$f"; fi
+done
 rm -f "$state" "$exports" "$sudoers" "$apt" \
     "$root/etc/opt/chrome/policies/managed/$policy" "$root/etc/chromium/policies/managed/$policy"
 if [ -n "$had" ]; then

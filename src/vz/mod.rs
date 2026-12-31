@@ -14,10 +14,10 @@ mod host;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub mod net;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-mod qmp;
+pub mod qmp;
 pub mod rfb;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-mod ws;
+pub mod ws;
 
 use std::net::{IpAddr, TcpStream};
 use std::path::{Path, PathBuf};
@@ -48,9 +48,10 @@ pub const MAX_RUNNING: usize = 2;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 const CANT_SAVE: &str = "this Mac can't save a macOS VM's memory";
 
-/// Whether saving failed because this Mac can't do it, and not for a reason that may pass.
+/// Whether saving failed because this computer can't do it, and not for a reason that may pass.
 pub fn cant_save(e: &anyhow::Error) -> bool {
-    format!("{e:#}").contains(CANT_SAVE)
+    let why = format!("{e:#}");
+    why.contains(CANT_SAVE) || why.contains(crate::container::CANT_SAVE)
 }
 
 /// An address of this Mac's, other than loopback, on which `port` answers: then other machines
@@ -396,7 +397,7 @@ pub use elsewhere::{install_main, restore_image_main, run_main};
 
 /// The instance a helper's directory argument names.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-fn instance_of(dir: &Path) -> Result<Instance> {
+pub fn instance_of(dir: &Path) -> Result<Instance> {
     let name = dir.file_name().context("not an instance directory")?;
     let inst = Instance::load(&name.to_string_lossy())?;
     if inst.dir != dir.components().as_path() {

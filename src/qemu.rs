@@ -263,6 +263,13 @@ pub fn launch_macos(inst: &Instance, incoming: Option<&Path>, boot: crate::vz::B
     spawn(inst, cmd, Duration::from_secs(240))
 }
 
+/// Start a guest as a container (see `container::command`).
+pub fn start_container(inst: &Instance, second_disk: Option<&Path>) -> Result<()> {
+    ensure_down(inst)?;
+    let cmd = crate::container::command(inst, second_disk)?;
+    spawn(inst, cmd, Duration::from_secs(120))
+}
+
 /// The `-drive` option that has QEMU read and write `disk` through io_uring on Linux, without
 /// handing each request to another thread. QEMU doesn't start with it where the kernel, its
 /// settings or QEMU's build leave it out, so it is tried first, once for as long as those stay.
@@ -477,7 +484,11 @@ fn stop_migrating(inst: &Instance, q: &mut Qmp) -> Result<()> {
 /// Whether saved memory brings this VM back. For macOS in QEMU that is only known once an image's
 /// snapshot was made, which tries it (`image::snapshot_locked`).
 fn can_save_memory(inst: &Instance) -> bool {
-    inst.os != Os::Macos || inst.os.in_vz() || inst.image.has_snapshot()
+    if inst.os == Os::Macos {
+        inst.os.in_vz() || inst.image.has_snapshot()
+    } else {
+        !crate::container::runs(inst)
+    }
 }
 
 fn pause_and_save(inst: &Instance, q: &mut Qmp, out: &Path) -> Result<()> {
@@ -587,6 +598,12 @@ fn launch(
 ) -> Result<()> {
     if inst.os.in_vz() {
         return launch_macos(inst, incoming.map(|i| i.state), crate::vz::Boot::Normal);
+    }
+    if crate::container::wanted(inst.os) {
+        if incoming.is_some() {
+            bail!("a guest that runs as a container can't start from saved memory");
+        }
+        return start_container(inst, None);
     }
     let d = &inst.dir;
     ensure_down(inst)?;
@@ -786,6 +803,8 @@ fn spawn(inst: &Instance, mut cmd: Command, limit: Duration) -> Result<()> {
     let log_file = std::fs::File::create(&log_path)?;
     let program = if inst.os.in_vz() {
         "the virtualization helper"
+    } else if crate::container::wanted(inst.os) {
+        "the container's helper"
     } else {
         "qemu"
     };
@@ -907,7 +926,10 @@ pub fn watch(pid: i32, running: impl Fn() -> bool) -> impl Fn() -> bool {
 /// Wait until the QEMU that was process `pid` has let go of its disk and ports, which the next
 /// one needs.
 fn wait_released(pid: i32) {
-    crate::host::wait_exited(pid, "qemu-system", Duration::from_secs(15));
+    // The other name is a container's helper's.
+    for program in ["qemu-system", "agentpc"] {
+        crate::host::wait_exited(pid, program, Duration::from_secs(15));
+    }
 }
 
 /// After a SIGKILL: wait until QEMU is really gone (its disk and sockets released) before a
@@ -945,7 +967,10 @@ pub fn stop(inst: &Instance) -> Result<()> {
     }
     log!("{}: no clean shutdown after 180s, forcing", inst.name);
     let _ = Qmp::connect(inst).and_then(|mut q| q.execute("quit", None));
-    if !wait_exit(inst, pid, Instant::now() + Duration::from_secs(2)) {
+    let quit = wait_exit(inst, pid, Instant::now() + Duration::from_secs(2))
+        || (crate::container::finishing(inst)
+            && wait_exit(inst, pid, Instant::now() + Duration::from_secs(120)));
+    if !quit {
         kill(pid, 9);
         wait_gone(inst, pid);
     }
@@ -979,7 +1004,11 @@ pub fn stop_until(inst: &Instance, deadline: Instant) -> Result<()> {
             Qmp::connect_until(inst, deadline)
                 .and_then(|mut q| q.execute(command, None).map(|_| ()))
         },
-        || kill(pid, 9),
+        || {
+            if !crate::container::finishing(inst) {
+                kill(pid, 9);
+            }
+        },
     ) {
         bail!(
             "{}: QEMU would not exit within the session shutdown deadline",

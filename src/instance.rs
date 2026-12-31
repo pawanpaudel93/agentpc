@@ -136,7 +136,7 @@ impl Os {
             Os::Windows | Os::Macos => 300,
             Os::Ubuntu | Os::Arch => 180,
         };
-        limit * u64::from(crate::host::patience())
+        limit * u64::from(crate::container::patience(self))
     }
 }
 
@@ -735,8 +735,8 @@ impl Instance {
         None
     }
 
-    /// Whether `pid` is a QEMU process (or, for macOS, the helper `vz` runs or installs a VM
-    /// in) launched for this instance, guarding signals against a recycled pid. None when
+    /// Whether `pid` is a QEMU process (or the helper `vz` runs or installs a macOS VM
+    /// in, or `container` a Linux guest) launched for this instance, guarding signals against a recycled pid. None when
     /// that can't be told.
     fn pid_is_our_qemu(&self, pid: i32) -> Option<bool> {
         let cmd = crate::host::command_line(pid).ok()?;
@@ -745,9 +745,13 @@ impl Instance {
 
     /// Whether the command line `cmd` is such a process's: its argv names this instance's dir.
     fn is_our_command(&self, cmd: &str) -> bool {
-        let helper = [crate::vz::RUN_COMMAND, crate::vz::INSTALL_COMMAND]
-            .iter()
-            .any(|c| cmd.contains(&format!(" {c} ")));
+        let helper = [
+            crate::vz::RUN_COMMAND,
+            crate::vz::INSTALL_COMMAND,
+            crate::container::RUN_COMMAND,
+        ]
+        .iter()
+        .any(|c| cmd.contains(&format!(" {c} ")));
         // The directory with its trailing slash: VM `a`'s path is a prefix of VM `ab`'s.
         (helper || cmd.contains("qemu-system"))
             && (cmd.contains(&format!("{}/", self.dir.display()))
@@ -1484,6 +1488,8 @@ mod tests {
         assert!(!ours(
             "/h/lib/agentpc-vz-1 __vz-install /h/instances/ab/ x 80"
         ));
+        assert!(ours("/usr/bin/agentpc __ct-run /h/instances/a/"));
+        assert!(!ours("/usr/bin/agentpc __ct-run /h/instances/ab/"));
         assert!(!ours("vim /h/instances/a/qemu.log"));
         assert!(!ours(""));
     }

@@ -105,8 +105,8 @@ doesn't depend on the distribution.
 
 - **KVM.** VMs are fast with `/dev/kvm`: virtualization turned on in the computer's firmware settings, or nested
   virtualization in a VM. If you may not use it, `agentpc doctor` says how to join the `kvm` group.
-  Where there is none, as on most cloud machines and in containers, VMs run in software emulation instead:
-  see [Cloud machines without KVM](#cloud-machines-without-kvm).
+  Where there is none, as on most cloud machines, Ubuntu and Arch VMs run as containers at full speed, and
+  Windows ones in slow software emulation: see [Cloud machines without KVM](#cloud-machines-without-kvm).
 - **QEMU 8.2 or newer** (Ubuntu 24.04, Debian 13). The installer gets it, with its UEFI firmware, `qemu-img`, the
   OpenSSH client and `xz`, from `apt`, `dnf` (Fedora; RHEL and its rebuilds don't package this QEMU), `pacman` or `zypper`. It prints the command before
   running it; without one of these or `sudo` it says what to install.
@@ -133,33 +133,53 @@ doesn't depend on the distribution.
 
 ### Cloud machines without KVM
 
-Most cloud machines, and the ones coding agents get, are VMs themselves and have no `/dev/kvm`. There agentpc
-(newer than 0.2.2) runs Ubuntu, Arch and Windows VMs in QEMU's software emulation. It needs no setting, and the tools are the same: `agentpc doctor`
-warns about it, and `list_vms` and each start tell the agent. But programs in a VM run
-many times slower than with KVM, which no setting of agentpc's can change. So use KVM where you can get it.
+Most cloud machines, and the ones coding agents get, are VMs themselves and have no `/dev/kvm`. An agentpc newer
+than 0.2.2 works there too. It picks the way by itself, and the tools are the same:
+
+| Guest | Runs | Speed |
+| --- | --- | --- |
+| Ubuntu, Arch | directly on the computer's processor, as a **container** with the same disk, desktop and network | full |
+| Windows | in QEMU's software emulation | many times slower than with KVM |
+| macOS | not without KVM | |
+
+`agentpc doctor` says which way VMs run and what is missing, and `list_vms` and each start tell the agent.
 
 Measured on a 4-core, 15 GB cloud machine without KVM, with Ubuntu 24.04:
 
-| Step | Time |
-| --- | --- |
-| Build the image (once) | ~27 min |
-| New VM, or `reset_vm` | ~6 s |
-| `run_command` | ~0.4 s |
-| Screenshot | under 0.1 s |
-| Checkpoint / restore | ~2 s / ~4 s |
-| Start a stopped VM | ~70 s |
-| Open a web page in Chrome | ~30 s |
-| Read that page with `get_window_state` | ~11 s |
+| Step | Container | Emulation |
+| --- | --- | --- |
+| Build the image (once) | ~2.5 min | ~25 min |
+| New VM, or `reset_vm` | ~2 s | ~6 s |
+| `run_command` | ~0.1 s | ~0.4 s |
+| Screenshot | under 0.1 s | under 0.1 s |
+| Checkpoint / restore | ~0.3 s / ~2 s | ~2 s / ~4 s |
+| Start a stopped VM | ~2 s | ~70 s |
+| Open a web page in Chrome | ~2 s | ~30 s |
+| agentpc's own test of all tools (`scripts/smoke.py`) | ~1 min 45 s | ~10 min |
 
-- **Build the image beforehand**: run `agentpc image build ubuntu` in the machine's setup, not in an agent's first
-  `create_vm`. Keep `~/.agentpc` if the machine is thrown away after each session, or it is built again.
+**Containers.** The guest's own disk is started with its own systemd, users, desktop and network, but on this
+computer's kernel, because only a guest's kernel needs KVM. So:
+
+- **It isn't as closed as a VM.** `root` in it is an unprivileged user outside, but it shares the kernel, and
+  a hole in that is a way out. For programs you don't trust, use a computer with KVM, or set `AGENTPC_CONTAINERS=0`.
+- **Checkpoints save the disk, not the memory**: restoring one starts the VM, which takes a few seconds. They copy all
+  the VM has written so far, except on Btrfs and XFS.
+- Kernel modules can't be loaded, and `uname -r` shows this computer's kernel.
+- They need root, `/dev/fuse`, `/dev/net/tun`, loop devices, and `qemu-storage-daemon` (it comes with QEMU) and
+  `e2fsprogs`. Where one is missing, Ubuntu and Arch VMs run in emulation too.
+
+**Emulation** is used for Windows, and for all with `AGENTPC_CONTAINERS=0`:
+
+- **Build the image beforehand**, in the machine's setup and not in an agent's first `create_vm`. Keep `~/.agentpc` if
+  the machine is thrown away after each session, or it is built again.
 - **Checkpoint a VM that is set up**, and restore it, instead of repeating slow installs. Stopping one is what costs a slow start.
 - Give `run_command` a longer `timeout` or `background: true`, and `get_window_state` a `timeout_ms` of 30000 for a browser window.
 - One VM uses up to 4 of the computer's cores. Run few at once.
-- An image built without KVM has no snap, and no "command not found" hints: they take minutes in emulation. `sudo systemctl unmask --now
-  snapd.socket snapd.service` brings snap back.
-- **Internet through a proxy**: VMs get the computer's proxy and certificates, see [Networking](#networking).
-- **macOS** VMs need KVM. Windows takes hours to install this way, and is untried; so are ARM64 computers.
+- **Windows** takes hours to install this way.
+
+An image built without KVM has no snap, and no "command not found" hints: `sudo systemctl unmask --now snapd.socket
+snapd.service` brings snap back in an emulated VM. VMs get the computer's proxy and certificates, see
+[Networking](#networking). ARM64 computers without KVM are untried.
 
 ## Quick start
 
@@ -562,6 +582,7 @@ registry-side immutable tags, a tag check and creation are not atomic.
 | `AGENTPC_IMAGE_REPO` | `ghcr.io/pawanpaudel93/agentpc` | Package for `image pull`/`push` (tagged by image name) |
 | `WIN_ISO` | an earlier download, a matching ISO in `~/Downloads`, else a download | Windows ISO used by `image build windows-…` without `--iso` |
 | `AGENTPC_MAPPED_RAM` | on for Linux, off for a Mac | `0` or `1` turns starting VMs from [saved memory kept as a file](#how-it-works) off or on. Never used for macOS VMs |
+| `AGENTPC_CONTAINERS` | unset | `0` runs Ubuntu and Arch VMs in emulation on a Linux computer without KVM, not [as containers](#cloud-machines-without-kvm) |
 | `AGENTPC_KEEP_RUNNING` | unset | `1` keeps VMs running when the MCP session that started them ends |
 
 Each VM gets its own ports on `127.0.0.1`, derived from its slot number `n` (an existing VM

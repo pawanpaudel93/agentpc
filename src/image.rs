@@ -433,6 +433,7 @@ pub(crate) fn build_locked(image: &Image, iso: Option<PathBuf>) -> Result<()> {
     // `prepare_guest` ran on this very disk, so it needs no `bake_base`. Windows still gets one:
     // its installer VM had another display device than its VMs.
     if os == Os::Ubuntu {
+        info.container = crate::container::wanted(os);
         info.base_guest_scripts = guest_scripts_id(image);
     }
     crate::hostnet::take_back(&guard.inst)?;
@@ -466,7 +467,9 @@ pub fn snapshot(image: &Image) -> Result<()> {
 /// from too (see `boots_from_snapshot`). An image that doesn't say what it was baked with gets
 /// one.
 pub(crate) fn snapshot_downloaded(image: &Image) -> Result<()> {
-    if read_info(image).is_some_and(|i| !i.base_guest_scripts.is_empty()) {
+    let baked = read_info(image).is_some_and(|i| !i.base_guest_scripts.is_empty());
+    // A container starts from the image's disk.
+    if baked && !crate::container::wanted(image.os) {
         prepare_snapshot(image)?;
         capture(image)
     } else {
@@ -561,6 +564,8 @@ fn bake_base(image: &Image) -> Result<()> {
     wait_ready(inst, Duration::from_secs(image.os.boot_timeout()))?;
     crate::hostnet::lend(inst)?;
     prepare_guest(inst)?;
+    let fresh = guest_info(inst)?;
+    check_desktop_server(image, &fresh.desktop_server)?;
     crate::hostnet::take_back(inst)?;
     qemu::stop(inst)?;
     let (disk, vars) = (image.disk(), image.vars());
@@ -578,6 +583,8 @@ fn bake_base(image: &Image) -> Result<()> {
     promote_files(&disk_tmp, &vars_tmp, &disk, &vars, &image.snapshot_files())?;
     // Recorded only once the baked disk is in place: an interrupted bake bakes again.
     let mut info = read_info(image).unwrap_or_default();
+    info.refresh(fresh);
+    info.container = crate::container::wanted(image.os);
     info.base_guest_scripts = guest_scripts_id(image);
     write_info(image, &info)?;
     std::fs::remove_dir_all(&inst.dir)?;
@@ -588,6 +595,13 @@ fn bake_base(image: &Image) -> Result<()> {
 /// Whether the base disk already has this agentpc's guest setup (see `bake_base`).
 fn base_is_baked(image: &Image) -> bool {
     read_info(image).is_some_and(|i| baked_with(&i, &guest_scripts_id(image)))
+        && !lacks_container_setup(image)
+}
+
+/// Whether VMs of `image` start as containers here, but it was made where they didn't. They would
+/// each install what is missing.
+pub(crate) fn lacks_container_setup(image: &Image) -> bool {
+    crate::container::wanted(image.os) && !read_info(image).is_some_and(|i| i.container)
 }
 
 /// An image info's base was baked with guest setup `id` (never when it doesn't say).
@@ -622,6 +636,13 @@ pub(crate) fn snapshot_locked(image: &Image) -> Result<()> {
         log!("{image}'s base disk already has this agentpc's guest setup");
     } else {
         bake_base(image)?;
+    }
+    if crate::container::wanted(image.os) {
+        // There is no memory to save: its VMs start from the disk, which has it all now.
+        image.remove_snapshot();
+        let mut info = read_info(image).unwrap_or_default();
+        info.guest_scripts = info.base_guest_scripts.clone();
+        return write_info(image, &info);
     }
     capture(image)
 }
@@ -688,15 +709,7 @@ fn capture(image: &Image) -> Result<()> {
     let fresh = guest_info(inst)?;
     check_desktop_server(image, &fresh.desktop_server)?;
     let mut info = read_info(image).unwrap_or_default();
-    if info.base.is_empty() {
-        info.base = fresh.base;
-    }
-    info.os = fresh.os;
-    info.version = fresh.version;
-    info.version_id = fresh.version_id;
-    info.arch = fresh.arch;
-    info.agentpc = fresh.agentpc;
-    info.desktop_server = fresh.desktop_server;
+    info.refresh(fresh);
     info.guest_scripts = guest_scripts_id(image);
     std::thread::sleep(Duration::from_secs(settle));
     if os == Os::Macos && crate::macos::setup_assistant_runs(inst)? {
@@ -1028,16 +1041,21 @@ fn build_arch(image: &Image, name: &str) -> Result<()> {
         ],
     )?;
     // Added after the helper's own virtio disk (vda), so the guest sees it as /dev/vdb.
-    qemu::start(
-        inst,
-        &[
-            "-drive".into(),
-            format!(
-                "file={},if=virtio,format=qcow2,discard=unmap",
-                target.display()
-            ),
-        ],
-    )?;
+    let contained = crate::container::wanted(inst.os);
+    if contained {
+        qemu::start_container(inst, Some(&target))?;
+    } else {
+        qemu::start(
+            inst,
+            &[
+                "-drive".into(),
+                format!(
+                    "file={},if=virtio,format=qcow2,discard=unmap",
+                    target.display()
+                ),
+            ],
+        )?;
+    }
     // The x86 part comes at the snapshot, from prepare_guest.
     let minutes = if image.x86_apps() { 10 } else { 6 };
     log!(
@@ -1048,10 +1066,11 @@ fn build_arch(image: &Image, name: &str) -> Result<()> {
     log!("{} ready in {}s", inst.name, took.as_secs());
     crate::hostnet::lend(inst)?;
     let script = inst.dir.join("build.sh");
-    std::fs::write(
-        &script,
-        crate::hostnet::in_arch_build(&arch_build(Arch::HOST))?,
-    )?;
+    let mut text = crate::hostnet::in_arch_build(&arch_build(Arch::HOST))?;
+    if contained {
+        text = crate::container::arch_build(&text)?;
+    }
+    std::fs::write(&script, text)?;
     crate::ops::upload(inst, &script, "/tmp/agentpc-arch-build.sh")?;
     let cached = seed_alarm_cache(inst)?;
     let tarball = run_arch_build(inst)?;
@@ -1365,6 +1384,24 @@ pub struct ImageInfo {
     /// already baked with this agentpc's guest setup isn't baked again.
     #[serde(default)]
     pub base_guest_scripts: String,
+    /// The base disk was baked in a container, so it has what one needs (see `container`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub container: bool,
+}
+
+impl ImageInfo {
+    /// Take what a guest of the image reports now; what only its build knows stays.
+    fn refresh(&mut self, fresh: ImageInfo) {
+        if self.base.is_empty() {
+            self.base = fresh.base;
+        }
+        self.os = fresh.os;
+        self.version = fresh.version;
+        self.version_id = fresh.version_id;
+        self.arch = fresh.arch;
+        self.agentpc = fresh.agentpc;
+        self.desktop_server = fresh.desktop_server;
+    }
 }
 
 /// A fingerprint of the scripts a snapshot runs in an image's guest (`prepare.*`, `x86apps.sh`
@@ -1667,6 +1704,7 @@ echo "server=$(/Applications/CuaDriver.app/Contents/MacOS/cua-driver --version 2
         built: String::new(),
         agentpc: env!("CARGO_PKG_VERSION").into(),
         desktop_server,
+        container: false,
         iso_sha256: None,
         pulled_from: None,
         guest_scripts: guest_scripts_id(&inst.image),
@@ -2460,6 +2498,14 @@ pub(crate) fn fix_dot_entries(disk: &mut [u8]) {
 /// user data in the image, where this must not be.
 fn ubuntu_seed(inst: &Instance, user_data: &str, network: Option<&str>) -> Result<PathBuf> {
     let meta_data = "instance-id: ubuntu-agent\nlocal-hostname: ubuntu-agent\n";
+    if crate::container::wanted(inst.os) {
+        let dir = crate::container::seed_dir(inst);
+        std::fs::create_dir_all(&dir)?;
+        for (name, text) in [("user-data", user_data), ("meta-data", meta_data)] {
+            std::fs::write(dir.join(name), text)?;
+        }
+        return Ok(dir);
+    }
     if !crate::host::MACOS {
         let img = inst.dir.join("seed.img");
         let files: Vec<_> = [("user-data", user_data), ("meta-data", meta_data)]
@@ -2509,8 +2555,8 @@ const EMULATED_FIRST_BOOT: &str = "cd /etc/apt/apt.conf.d && rm -f 20apt-esm-hoo
      > /etc/default/grub.d/99-agentpc-emulated.cfg; update-grub";
 
 /// Runs `ubuntu_seed`'s network script in a build's first boot.
-const NETWORK_FIRST_BOOT: &str =
-    "d=$(mktemp -d) && mount -o ro /dev/disk/by-label/CIDATA $d && sh $d/network.sh; umount $d";
+const NETWORK_FIRST_BOOT: &str = "if [ -f /run/agentpc/network.sh ]; then sh /run/agentpc/network.sh; else \
+     d=$(mktemp -d) && mount -o ro /dev/disk/by-label/CIDATA $d && sh $d/network.sh; umount $d; fi";
 
 /// Written by a build's first boot when it can't make an image.
 const FAILED: &str = "/var/lib/cloud/agent-failed";
@@ -2635,22 +2681,24 @@ fn build_ubuntu(inst: &Instance) -> Result<()> {
     if network.is_some() {
         first.push(NETWORK_FIRST_BOOT);
     }
-    if crate::host::emulated() {
+    if crate::container::emulated(inst.os) {
         first.push(EMULATED_FIRST_BOOT);
     }
     let user_data = first_boot(&ubuntu_user_data(Arch::HOST), pubkey.trim(), &first)?;
     let seed = ubuntu_seed(inst, &user_data, network.as_deref())?;
     qemu::start(
         inst,
+        // Not used by a container, which finds a folder.
         &[
             "-drive".into(),
             format!("file={},if=virtio,format=raw,readonly=on", seed.display()),
         ],
     )?;
-    log!("provisioning Ubuntu (~{} min)", 3 * crate::host::patience());
+    let patience = crate::container::patience(inst.os);
+    log!("provisioning Ubuntu (~{} min)", 3 * patience);
     let took = crate::ops::wait_ready_unless(
         inst,
-        Duration::from_secs(2700) * crate::host::patience(),
+        Duration::from_secs(2700) * patience,
         check_first_boot,
     )?;
     log!("{} ready in {}s", inst.name, took.as_secs());

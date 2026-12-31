@@ -1,5 +1,6 @@
 //! agentpc: instant, resettable Windows, macOS, Ubuntu and Arch Linux ARM desktop VMs for AI agents on Apple Silicon Macs and Linux computers.
 
+mod container;
 #[cfg(target_os = "linux")]
 mod dial;
 mod execution;
@@ -259,6 +260,20 @@ enum Cmd {
         #[arg(long, conflicts_with_all = ["state", "recovery"])]
         provision: bool,
     },
+    /// Run a Linux guest as a container (its background process, see `container`)
+    #[command(name = container::RUN_COMMAND, hide = true)]
+    CtRun {
+        dir: PathBuf,
+        #[arg(long)]
+        second_disk: Option<PathBuf>,
+    },
+    #[command(name = container::HOLD_COMMAND, hide = true)]
+    CtHold {
+        #[arg(long)]
+        trusted: bool,
+    },
+    #[command(name = container::INIT_COMMAND, hide = true)]
+    CtInit { dir: PathBuf, holder: i32 },
     #[command(name = vz::INSTALL_COMMAND, hide = true)]
     VzInstall {
         dir: PathBuf,
@@ -545,6 +560,9 @@ fn run(cli: Cli) -> Result<()> {
             };
             vz::run_main(&dir, state.as_deref(), boot)
         }
+        Cmd::CtRun { dir, second_disk } => container::run_main(&dir, second_disk.as_deref()),
+        Cmd::CtHold { trusted } => container::hold_main(trusted),
+        Cmd::CtInit { dir, holder } => container::init_main(&dir, holder),
         Cmd::VzInstall { dir, ipsw, disk_gb } => vz::install_main(&dir, &ipsw, disk_gb),
         Cmd::VzRestoreImage { ipsw } => vz::restore_image_main(ipsw.as_deref()),
     }

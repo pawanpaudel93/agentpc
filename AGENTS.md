@@ -13,8 +13,9 @@ can run `agentpc mcp-install` (or install first: see README.md).
 computer guests are x86_64 too: x64 Windows and x86 Linux programs run directly, so ignore what is
 said about `x86apps`, FEX and Prism, and Ubuntu and Arch images are built on first use, not downloaded.
 i386 programs on Ubuntu first need `sudo dpkg --add-architecture i386 && sudo apt update`, then their
-libraries (`libc6:i386`). Without KVM (most cloud machines, containers) VMs run in software emulation, many times slower: `list_vms`
-then has an `emulated` note. Give commands there longer timeouts or run them in the background, and make few VMs.
+libraries (`libc6:i386`). Without KVM (most cloud machines) `list_vms` has a `containers` note: Ubuntu and Arch VMs then run as containers, at full speed,
+but share the computer's kernel (no kernel modules, not for hostile programs), and `checkpoint_vm` saves their disk only. Windows VMs
+there, and all when the note is `emulated`, run in software emulation, many times slower: give commands longer timeouts or run them in the background, and make few VMs.
 A checkpoint pauses a running VM while its memory is saved, on ext4 too: its
 disk is not copied. Space a deleted checkpoint held there can be freed a while later, as the VM runs.
 Rarely (a slow disk, much data) `checkpoint_vm` is refused after 2 minutes because the VM's disk files are
@@ -443,6 +444,12 @@ that act, it is marked destructive, and driver updates inside a VM stay blocked.
   x86_64: the accelerator, UEFI firmware and QEMU machine. VMs run on the host's processor type.
   Without `/dev/kvm` they are `emulated` (QEMU's TCG), and every limit on a boot or build is
   multiplied by `patience`. A saved memory is only resumed by the same kind of accelerator.
+- `src/container.rs` and `src/container/linux.rs` run Linux guests without KVM at full speed: a hidden
+  helper (`agentpc __ct-run <instance dir>/`) behaves like QEMU, as for macOS, but starts the guest's disk
+  (shown as a file by `qemu-storage-daemon`) in a user namespace of its own, with systemd as its first process
+  and Xvnc as its display. What only a container needs is in the guest's `/run`; only Xvnc and one unused
+  PAM service (`agentpc-autologin`) are on its disk, so an image works both ways. Ubuntu and Arch images are built that way
+  too. `AGENTPC_CONTAINERS=0` emulates them instead; test both after changing a guest's setup.
 - `guests/ubuntu/`, `guests/arch/` and `guests/windows/` are written for ARM64; the `*_X86_64*`
   tables in `image.rs` list what an x86_64 guest gets instead (bump cua-driver's checksums there
   too). x86_64 images have their own registry

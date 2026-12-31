@@ -327,19 +327,34 @@ impl Client {
 /// VNC authentication: the challenge encrypted with DES, keyed by the password's first eight
 /// bytes with the bits of each reversed.
 fn respond(mut challenge: [u8; 16], password: &str) -> [u8; 16] {
-    use des::cipher::{Block, BlockCipherEncrypt, KeyInit};
-    let mut key = [0u8; 8];
-    for (k, b) in key.iter_mut().zip(password.bytes()) {
-        *k = b.reverse_bits();
-    }
-    let des = des::Des::new(&key.into());
     for half in challenge.as_chunks_mut::<8>().0 {
-        let mut block = Block::<des::Des>::default();
-        block.copy_from_slice(half);
-        des.encrypt_block(&mut block);
-        half.copy_from_slice(&block);
+        *half = encrypt(first_eight(password), *half);
     }
     challenge
+}
+
+/// The file VNC servers read a password from: scrambled, with a key they all know.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn password_file(password: &str) -> [u8; 8] {
+    encrypt([23, 82, 107, 6, 35, 78, 88, 7], first_eight(password))
+}
+
+fn first_eight(password: &str) -> [u8; 8] {
+    let mut bytes = [0; 8];
+    for (to, b) in bytes.iter_mut().zip(password.bytes()) {
+        *to = b;
+    }
+    bytes
+}
+
+fn encrypt(key: [u8; 8], data: [u8; 8]) -> [u8; 8] {
+    use des::cipher::{Block, BlockCipherEncrypt, KeyInit};
+    let mut block = Block::<des::Des>::default();
+    block.copy_from_slice(&data);
+    des::Des::new(&key.map(u8::reverse_bits).into()).encrypt_block(&mut block);
+    let mut out = [0; 8];
+    out.copy_from_slice(&block);
+    out
 }
 
 fn png(size: (u16, u16), rgb: &[u8]) -> Result<Vec<u8>> {
@@ -370,6 +385,15 @@ mod tests {
         assert_eq!(
             respond(challenge, "password"),
             respond(challenge, "password123")
+        );
+    }
+
+    /// As `vncpasswd` writes it.
+    #[test]
+    fn writes_a_password_file() {
+        assert_eq!(
+            password_file("password"),
+            [0xdb, 0xd8, 0x3c, 0xfd, 0x72, 0x7a, 0x14, 0x58]
         );
     }
     const VECTOR: &str = "b866924125c8eebb9debc1db61c538e2";

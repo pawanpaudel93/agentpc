@@ -191,12 +191,12 @@ pub fn said_lines(said: &str) -> impl Iterator<Item = &str> {
 
 /// `ops::ready_and_settled`'s script for a Linux guest. If `ready` succeeds, it asks for the time
 /// (`TIME_WANTED`) and settles the guest (see `ops::settle_guest`) with the one that comes back on
-/// standard input, in seconds since 1970; every step runs, and the exit code is 0. Else it
+/// standard input, in seconds since 1970 (not in a container, whose clock is this computer's); every step runs, and the exit code is 0. Else it
 /// exits with 1. `network` is `hostnet::command`.
 pub fn linux_settle(ready: &str, zone: Option<&str>, fex: Option<&str>, network: &str) -> String {
     let mut s = format!(
         "{ready} || exit 1; echo '{TIME_WANTED}'; IFS= read -r t; \
-         sudo date -s \"@$t\" >/dev/null || echo '{CLOCK_FAILED}'"
+         [ -d /run/agentpc ] || sudo date -s \"@$t\" >/dev/null || echo '{CLOCK_FAILED}'"
     );
     if let Some(mode) = fex {
         s += &format!("; sudo /usr/local/sbin/agentpc-fex-tso {mode} >&2 || echo '{FEX_FAILED}'");
