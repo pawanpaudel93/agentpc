@@ -17,6 +17,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
 
+use crate::gpt::Partition;
 use crate::instance::{Instance, Os};
 
 /// The hidden subcommand a guest's helper runs as (see `vz::RUN_COMMAND`).
@@ -175,106 +176,6 @@ pub fn seed_dir(inst: &Instance) -> PathBuf {
     inst.dir.join("seed")
 }
 
-/// A GUID partition table's entry, as far as it matters here.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Partition {
-    /// Its place in the table.
-    index: usize,
-    start: u64,
-    size: u64,
-}
-
-const SECTOR: u64 = 512;
-
-fn le32(b: &[u8], at: usize) -> u32 {
-    u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]])
-}
-
-fn le64(b: &[u8], at: usize) -> u64 {
-    u64::from(le32(b, at)) | u64::from(le32(b, at + 4)) << 32
-}
-
-/// A disk's GUID partition table: its header and entries.
-struct Gpt {
-    header: Vec<u8>,
-    entries: Vec<u8>,
-}
-
-impl Gpt {
-    fn read(disk: &std::fs::File) -> Result<Self> {
-        use std::os::unix::fs::FileExt;
-        let mut header = vec![0; SECTOR as usize];
-        disk.read_exact_at(&mut header, SECTOR)
-            .context("read the disk's partition table")?;
-        ensure!(
-            &header[..8] == b"EFI PART",
-            "the disk has no GUID partition table"
-        );
-        let size = le32(&header, 80) as usize * le32(&header, 84) as usize;
-        ensure!(
-            le32(&header, 84) >= 128 && (128..=1 << 20).contains(&size),
-            "the disk's partition table is damaged"
-        );
-        let mut entries = vec![0; size];
-        disk.read_exact_at(&mut entries, le64(&header, 72) * SECTOR)
-            .context("read the disk's partition table")?;
-        Ok(Self { header, entries })
-    }
-
-    fn partitions(&self) -> Vec<Partition> {
-        self.entries
-            .chunks(le32(&self.header, 84) as usize)
-            .enumerate()
-            .filter(|(_, e)| e.len() >= 48 && e[..16] != [0; 16])
-            .filter_map(|(index, e)| {
-                let (first, last) = (le64(e, 32), le64(e, 40));
-                Some(Partition {
-                    index,
-                    start: first.checked_mul(SECTOR)?,
-                    size: (last.checked_sub(first)? + 1).checked_mul(SECTOR)?,
-                })
-            })
-            .collect()
-    }
-
-    /// Let the partition `p` end where a disk of `size` bytes does, as cloud images do at their
-    /// first boot. Returns it with its new size.
-    fn grow(&mut self, disk: &std::fs::File, p: Partition, size: u64) -> Result<Partition> {
-        use std::os::unix::fs::FileExt;
-        let sectors = size / SECTOR;
-        let table = (self.entries.len() as u64).div_ceil(SECTOR);
-        let last = sectors - table - 2;
-        // A whole number of the file system's blocks.
-        let end = (last + 1) / 8 * 8 - 1;
-        let at = p.index * le32(&self.header, 84) as usize;
-        self.entries[at + 40..at + 48].copy_from_slice(&end.to_le_bytes());
-        self.header[32..40].copy_from_slice(&(sectors - 1).to_le_bytes());
-        self.header[48..56].copy_from_slice(&last.to_le_bytes());
-        let sum = crc32(&self.entries);
-        self.header[88..92].copy_from_slice(&sum.to_le_bytes());
-        let seal = |header: &mut [u8]| {
-            header[16..20].fill(0);
-            let sum = crc32(&header[..le32(header, 12).min(512) as usize]);
-            header[16..20].copy_from_slice(&sum.to_le_bytes());
-        };
-        // The copy at the end of the disk names itself and the first one the other way round.
-        let mut copy = self.header.clone();
-        copy[24..32].copy_from_slice(&(sectors - 1).to_le_bytes());
-        copy[32..40].copy_from_slice(&1u64.to_le_bytes());
-        copy[72..80].copy_from_slice(&(sectors - 1 - table).to_le_bytes());
-        seal(&mut copy);
-        seal(&mut self.header);
-        disk.write_all_at(&self.entries, (sectors - 1 - table) * SECTOR)?;
-        disk.write_all_at(&copy, (sectors - 1) * SECTOR)?;
-        disk.write_all_at(&self.entries, le64(&self.header, 72) * SECTOR)?;
-        disk.write_all_at(&self.header, SECTOR)?;
-        Ok(Partition {
-            size: (end + 1) * SECTOR - p.start,
-            ..p
-        })
-    }
-}
-
 /// A `/proc/meminfo` for `limit` bytes of memory, `used` of which are taken, as a control group's
 /// `memory.stat` splits them.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -316,14 +217,6 @@ fn meminfo(limit: u64, used: u64, stat: &str) -> String {
     .iter()
     .map(|(name, bytes)| format!("{:<16}{:>12} kB\n", format!("{name}:"), bytes / 1024))
     .collect()
-}
-
-fn crc32(data: &[u8]) -> u32 {
-    !data.iter().fold(!0, |sum, b| {
-        (0..8).fold(sum ^ u32::from(*b), |s, _| {
-            s >> 1 ^ if s & 1 == 1 { 0xedb8_8320 } else { 0 }
-        })
-    })
 }
 
 /// The partition with the guest's root file system: its largest ext4 one.
@@ -420,17 +313,13 @@ exec Xvnc "$@" -geometry 1280x800 -depth 24 -dpi 96 -AlwaysShared -AcceptSetDesk
 
 #[cfg(target_os = "linux")]
 #[path = "container/linux.rs"]
-mod linux;
+pub mod linux;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gpt::{Gpt, crc32, le32, le64};
     use std::os::unix::fs::FileExt;
-
-    #[test]
-    fn checksums_like_everyone_else() {
-        assert_eq!(crc32(b"123456789"), 0xcbf4_3926);
-    }
 
     /// A 64 MiB disk with a partition table for 32: a small first partition and a second one with
     /// an ext4 file system's mark.

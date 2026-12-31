@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 use anyhow::anyhow;
 
 use super::*;
+use crate::gpt::{Gpt, Partition};
 use crate::log;
 use crate::vz::{net, qmp, rfb, ws};
 
@@ -159,7 +160,7 @@ fn end_with_parent() -> std::io::Result<()> {
 }
 
 /// A child that doesn't outlive the thread that starts it, which must be the helper's main one.
-fn child_of_ours(cmd: &mut Command) -> &mut Command {
+pub fn child_of_ours(cmd: &mut Command) -> &mut Command {
     // SAFETY: only a system call between fork and exec.
     unsafe { cmd.pre_exec(end_with_parent) }
 }
@@ -317,13 +318,13 @@ struct Second {
 
 /// A loop device, which is gone once this is closed and nothing else uses it: also when this
 /// process is killed.
-struct Loop {
-    path: PathBuf,
+pub struct Loop {
+    pub path: PathBuf,
     _open: File,
 }
 
 /// A loop device of `file`.
-fn attach(file: &Path, options: &[String]) -> Result<Loop> {
+pub fn attach(file: &Path, options: &[String]) -> Result<Loop> {
     let out = Command::new("losetup")
         .args(["--find", "--show"])
         .args(options)
@@ -341,6 +342,120 @@ fn attach(file: &Path, options: &[String]) -> Result<Loop> {
     let _ = Command::new("losetup").arg("-d").arg(&path).output();
     let open = open.with_context(|| format!("open {}", path.display()))?;
     Ok(Loop { path, _open: open })
+}
+
+/// Mounts from now on are only this thread's, and gone with it.
+pub fn own_mounts() -> Result<()> {
+    // SAFETY: a flag.
+    check_call(unsafe { libc::unshare(libc::CLONE_NEWNS) })
+        .and_then(|_| private_mounts())
+        .context("make a mount namespace")
+}
+
+/// Something the storage daemon can read, as a file.
+pub struct Shown {
+    storage: Child,
+    file: PathBuf,
+    ended: bool,
+}
+
+impl Shown {
+    /// Show the last of `nodes`, called `name`, at `file`.
+    pub fn new(nodes: &[&str], name: &str, file: &Path, writable: bool) -> Result<Self> {
+        File::create(file)?;
+        let mut cmd = Command::new(STORAGE);
+        for node in nodes {
+            cmd.arg("--blockdev").arg(node);
+        }
+        cmd.arg("--export").arg(format!(
+            "type=fuse,id={name},node-name={name},writable={},mountpoint={}",
+            if writable { "on" } else { "off" },
+            file.display().to_string().replace(',', ",,")
+        ));
+        let storage = child_of_ours(&mut cmd)
+            .stdin(Stdio::null())
+            .spawn()
+            .with_context(|| format!("start {STORAGE}"))?;
+        let mut shown = Self {
+            storage,
+            file: file.into(),
+            ended: false,
+        };
+        wait_shown(&mut shown.storage, &[file])?;
+        Ok(shown)
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.file
+    }
+
+    /// Have it write all it was given.
+    pub fn end(&mut self) -> Result<()> {
+        self.ended = true;
+        let left = unmount_all(&[&self.file]);
+        let written = end_storage(&mut self.storage);
+        ensure!(left && written, "{} was not written", self.file.display());
+        Ok(())
+    }
+}
+
+impl Drop for Shown {
+    fn drop(&mut self) {
+        if !self.ended {
+            let _ = self.end();
+        }
+    }
+}
+
+/// Wait until the daemon shows all `files`: each is as large as its disk then.
+fn wait_shown(storage: &mut Child, files: &[&Path]) -> Result<()> {
+    let until = Instant::now() + Duration::from_secs(20);
+    while files
+        .iter()
+        .any(|f| std::fs::metadata(f).map_or(0, |m| m.len()) == 0)
+    {
+        if let Some(st) = storage.try_wait()? {
+            bail!("{STORAGE} ended ({st})");
+        }
+        ensure!(Instant::now() < until, "{STORAGE} didn't show the disk");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    Ok(())
+}
+
+/// Unmount these in this order, once nothing uses them: a loop device lets go of its file a moment
+/// after it is gone.
+fn unmount_all(mounts: &[&Path]) -> bool {
+    let until = Instant::now() + Duration::from_secs(60);
+    let mut all = true;
+    for at in mounts {
+        while !unmount(at) {
+            if Instant::now() > until {
+                log!("{} is still in use", at.display());
+                all = false;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    all
+}
+
+/// End the daemon and wait until its disks are whole.
+fn end_storage(storage: &mut Child) -> bool {
+    // SAFETY: our own child, not waited for yet.
+    unsafe { libc::kill(storage.id() as i32, libc::SIGTERM) };
+    let until = Instant::now() + Duration::from_secs(60);
+    while matches!(storage.try_wait(), Ok(None)) {
+        if Instant::now() > until {
+            log!("{STORAGE} doesn't end; its last writes may be lost");
+            let _ = storage.kill();
+            let _ = storage.wait();
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    true
 }
 
 impl Disk {
@@ -370,18 +485,9 @@ impl Disk {
         }
         child_of_ours(&mut cmd).stdin(Stdio::null());
         let mut storage = cmd.spawn().with_context(|| format!("start {STORAGE}"))?;
-        let until = Instant::now() + Duration::from_secs(20);
-        // Mounted once the file is as large as the disk.
-        while std::iter::once(&file)
-            .chain(&second_file)
-            .any(|f| std::fs::metadata(f).map_or(0, |m| m.len()) == 0)
-        {
-            if let Some(st) = storage.try_wait()? {
-                bail!("{STORAGE} ended ({st})");
-            }
-            ensure!(Instant::now() < until, "{STORAGE} didn't show the disk");
-            std::thread::sleep(Duration::from_millis(2));
-        }
+        let mut files = vec![file.as_path()];
+        files.extend(second_file.as_deref());
+        wait_shown(&mut storage, &files)?;
         let root = dir.join("root");
         std::fs::create_dir_all(&root)?;
         let guest = dir.join("guest");
@@ -504,32 +610,16 @@ impl Disk {
     fn end(&mut self) {
         // One that is held can't be unmounted.
         let _ = self.let_go();
-        // Last first: the guest's view of it is a mount of its own. The loop device lets go of
-        // the file a moment after.
-        let until = Instant::now() + Duration::from_secs(60);
+        // Last first: the guest's view of it is a mount of its own.
         let second = self.second.take().map(|s| s.file);
-        for at in [&self.guest, &self.root, &self.file]
-            .into_iter()
-            .chain(&second)
-        {
-            while !unmount(at) {
-                if Instant::now() > until {
-                    log!("{} is still in use", at.display());
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(5));
-            }
-        }
-        // SAFETY: our own child, not waited for yet.
-        unsafe { libc::kill(self.storage.id() as i32, libc::SIGTERM) };
-        let until = Instant::now() + Duration::from_secs(60);
-        while matches!(self.storage.try_wait(), Ok(None)) {
-            if Instant::now() > until {
-                log!("{STORAGE} doesn't end; its last writes may be lost");
-                let _ = self.storage.kill();
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        let mut mounts = vec![
+            self.guest.as_path(),
+            self.root.as_path(),
+            self.file.as_path(),
+        ];
+        mounts.extend(second.as_deref());
+        unmount_all(&mounts);
+        end_storage(&mut self.storage);
     }
 }
 
@@ -906,9 +996,7 @@ pub fn run_main(dir: &Path, second_disk: Option<&Path>) -> Result<()> {
 }
 
 fn run(inst: Instance, second_disk: Option<&Path>) -> Result<()> {
-    // SAFETY: a flag; this process has one thread yet.
-    check_call(unsafe { libc::unshare(libc::CLONE_NEWNS) }).context("make a mount namespace")?;
-    private_mounts().context("make a mount namespace")?;
+    own_mounts()?;
     let dir = inst.dir.join("container");
     std::fs::create_dir_all(&dir)?;
     // Nothing in it needs to last.

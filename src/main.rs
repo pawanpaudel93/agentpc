@@ -5,6 +5,7 @@ mod container;
 mod dial;
 mod execution;
 mod fetch;
+mod gpt;
 mod guest;
 mod host;
 mod hostnet;
@@ -29,6 +30,7 @@ mod untar;
 mod update;
 mod viewer;
 mod vz;
+mod wim;
 
 use std::path::PathBuf;
 

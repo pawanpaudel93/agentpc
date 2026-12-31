@@ -175,7 +175,9 @@ computer's kernel, because only a guest's kernel needs KVM. So:
 - **Checkpoint a VM that is set up**, and restore it, instead of repeating slow installs. Stopping one is what costs a slow start.
 - Give `run_command` a longer `timeout` or `background: true`, and `get_window_state` a `timeout_ms` of 30000 for a browser window.
 - One VM uses up to 4 of the computer's cores. Run few at once.
-- **Windows** takes hours to install this way.
+- **Windows**: install two more packages before `agentpc image build windows` (`sudo apt install wimtools ntfs-3g`). With
+  them, and what containers need, agentpc copies Windows' files to its disk itself. Without them Windows' installer does,
+  which takes over an hour longer.
 
 An image built without KVM has no snap, and no "command not found" hints: `sudo systemctl unmask --now snapd.socket
 snapd.service` brings snap back in an emulated VM. VMs get the computer's proxy and certificates, see

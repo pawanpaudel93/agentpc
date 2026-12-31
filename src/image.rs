@@ -231,6 +231,7 @@ const UBUNTU_X86_APPS: &str = include_str!("../guests/ubuntu/x86apps.sh");
 const ARCH_X86_APPS: &str = include_str!("../guests/arch/x86apps.sh");
 const UBUNTU_T3OS: &str = include_str!("../guests/ubuntu/t3os.sh");
 const FEX_PATCH: &str = include_str!("../guests/ubuntu/fex.patch");
+const WIN_FILL: &str = include_str!("../guests/windows/fill.cmd");
 const WIN_PREPARE: &str = include_str!("../guests/windows/prepare.ps1");
 /// Helpers the Linux guest scripts install (`guests/helpers/`), uploaded to
 /// /tmp/agentpc-helpers before they run. Kept as files so CI can test them without a VM.
@@ -2160,18 +2161,31 @@ fn download_windows_iso(w: &WinIso) -> Result<PathBuf> {
 fn build_windows(inst: &Instance, iso: &Path) -> Result<()> {
     let iso = std::fs::canonicalize(iso)?;
     let setup = inst.dir.join("setup.img");
-    windows_setup_img(&setup)?;
-    run(
-        "qemu-img",
-        &[
+    let blank = || {
+        let disk = inst.disk();
+        let args = [
             "create",
             "-q",
             "-f",
             "qcow2",
-            &inst.disk().to_string_lossy(),
+            &disk.to_string_lossy(),
             "64G",
-        ],
-    )?;
+        ];
+        run("qemu-img", &args)
+    };
+    blank()?;
+    let mut filled = false;
+    if crate::host::emulated() {
+        log!("copying Windows' files to its disk");
+        match crate::wim::fill(inst, &iso) {
+            Ok(()) => filled = true,
+            Err(e) => {
+                log!("Windows Setup will copy them, which takes over an hour longer: {e:#}");
+                blank()?;
+            }
+        }
+    }
+    windows_setup_img(&setup, filled)?;
     qemu::create_vars(&inst.vars())?;
     let extra = vec![
         "-drive".to_string(),
@@ -2189,7 +2203,10 @@ fn build_windows(inst: &Instance, iso: &Path) -> Result<()> {
     qemu::start_windows_installer(inst, &extra)?;
     answer_cd_prompt(inst);
     if crate::host::emulated() {
-        log!("installing Windows in software emulation, as there is no KVM: this takes hours");
+        log!(
+            "installing Windows in software emulation, as there is no KVM: this takes {}",
+            if filled { "about an hour" } else { "hours" }
+        );
     } else {
         log!("installing Windows (~12 min)");
     }
@@ -2322,13 +2339,20 @@ fn virtio_drivers() -> Result<PathBuf> {
 }
 
 /// What Windows Setup reads next to the ISO, by path: the answer file, the drivers it needs to
-/// see the virtio disk and network, and the first-logon payload.
-fn windows_setup_files() -> Result<Vec<(String, Vec<u8>)>> {
+/// see the virtio disk and network, and the first-logon payload. If its disk is `filled` (see
+/// `wim`), also what has it start that.
+fn windows_setup_files(filled: bool) -> Result<Vec<(String, Vec<u8>)>> {
     let drivers = virtio_drivers()?;
-    let mut files = vec![(
-        "Autounattend.xml".to_string(),
-        windows_answers(Arch::HOST).into_bytes(),
-    )];
+    let mut answers = windows_answers(Arch::HOST);
+    let mut files = vec![];
+    if filled {
+        answers = start_filled(&answers)?;
+        files.push((
+            "fill.cmd".to_string(),
+            WIN_FILL.replace('\n', "\r\n").into(),
+        ));
+    }
+    files.push(("Autounattend.xml".to_string(), answers.into_bytes()));
     for name in VIRTIO_DRIVERS {
         let src = drivers.join(name).join(virtio(Arch::HOST).folder);
         for e in std::fs::read_dir(&src).with_context(|| format!("read {}", src.display()))? {
@@ -2360,9 +2384,40 @@ fn windows_setup_files() -> Result<Vec<(String, Vec<u8>)>> {
     Ok(files)
 }
 
+/// The answer file whose first command in Windows PE starts the Windows that is on the disk. No
+/// other follows if it works.
+fn start_filled(answers: &str) -> Result<String> {
+    const FIRST: &str = "reg.exe add \"HKLM\\SYSTEM\\Setup\\LabConfig\" /v BypassTPMCheck";
+    let at = answers
+        .find(FIRST)
+        .context("the answer file has no first command")?;
+    let command = "<Order>1</Order>\n          <Path>cmd.exe /c for %d in (C D E F G H I J) do \
+                   if exist %d:\\fill.cmd call %d:\\fill.cmd</Path>\n        \
+                   </RunSynchronousCommand>\n        \
+                   <RunSynchronousCommand wcm:action=\"add\">\n          ";
+    let (before, after) = answers.split_at(at);
+    let start = before
+        .rfind("<Order>1</Order>")
+        .context("the answer file's first command has no number")?;
+    // Commands run by number: the others move one on.
+    let end = after.find("</RunSynchronous>").context("no last command")?;
+    let mut others = format!("{}{}", &before[start..], &after[..end]);
+    for n in (1..=others.matches("<Order>").count()).rev() {
+        others = others.replace(
+            &format!("<Order>{n}</Order>"),
+            &format!("<Order>{}</Order>", n + 1),
+        );
+    }
+    Ok(format!(
+        "{}{command}{others}{}",
+        &before[..start],
+        &after[end..]
+    ))
+}
+
 /// Write setup.img, the FAT disk Windows Setup reads next to the ISO.
-fn windows_setup_img(img: &Path) -> Result<()> {
-    let files = windows_setup_files()?;
+fn windows_setup_img(img: &Path, filled: bool) -> Result<()> {
+    let files = windows_setup_files(filled)?;
     if !crate::host::MACOS {
         return fat_disk(img, "SETUP", 64 << 20, &files).context("write the Windows setup disk");
     }
@@ -3039,6 +3094,17 @@ mod tests {
         assert_eq!(ubuntu_prepare(Arch::Arm64), UBUNTU_PREPARE);
         assert_eq!(arch_build(Arch::Arm64), ARCH_BUILD);
         assert_eq!(windows_answers(Arch::Arm64), WIN_AUTOUNATTEND);
+        let filled = start_filled(WIN_AUTOUNATTEND).unwrap();
+        let commands = &filled[..filled.find("</RunSynchronous>").unwrap()];
+        let orders: Vec<_> = commands
+            .split("<RunSynchronousCommand")
+            .skip(1)
+            .map(|c| c.split("<Order>").nth(1).unwrap().chars().next().unwrap())
+            .collect();
+        assert_eq!(orders, ['1', '2', '3', '4', '5']);
+        assert!(commands.contains("fill.cmd") && commands.contains("BypassTPMCheck"));
+        let rest = |t: &str| t[t.find("</RunSynchronous>").unwrap()..].to_string();
+        assert_eq!(rest(&filled), rest(WIN_AUTOUNATTEND));
         assert_eq!(windows_oem(Arch::Arm64)[1].1, WIN_SETUP);
         assert_eq!(macos_setup(Arch::Arm64), crate::macos::SETUP);
         for (text, pairs) in [
@@ -3283,6 +3349,6 @@ mod tests {
     #[ignore]
     fn writes_setup_img() {
         let home = std::path::PathBuf::from(std::env::var("AGENTPC_HOME").unwrap());
-        super::windows_setup_img(&home.join("setup.img")).unwrap();
+        super::windows_setup_img(&home.join("setup.img"), true).unwrap();
     }
 }
