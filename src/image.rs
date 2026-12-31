@@ -2161,31 +2161,40 @@ fn download_windows_iso(w: &WinIso) -> Result<PathBuf> {
 fn build_windows(inst: &Instance, iso: &Path) -> Result<()> {
     let iso = std::fs::canonicalize(iso)?;
     let setup = inst.dir.join("setup.img");
-    let blank = || {
-        let disk = inst.disk();
-        let args = [
-            "create",
-            "-q",
-            "-f",
-            "qcow2",
-            &disk.to_string_lossy(),
-            "64G",
-        ];
-        run("qemu-img", &args)
-    };
-    blank()?;
-    let mut filled = false;
     if crate::host::emulated() {
+        blank_disk(inst)?;
         log!("copying Windows' files to its disk");
-        match crate::wim::fill(inst, &iso) {
-            Ok(()) => filled = true,
-            Err(e) => {
-                log!("Windows Setup will copy them, which takes over an hour longer: {e:#}");
-                blank()?;
-            }
-        }
+        let why = match crate::wim::fill(inst, &iso) {
+            Ok(()) => match install_windows(inst, &iso, &setup, true) {
+                // fill.cmd shuts the VM down if it can't go on.
+                Err(_) if !inst.running() => "Windows can't be started from them".to_string(),
+                done => return done,
+            },
+            Err(e) => format!("{e:#}"),
+        };
+        log!("Windows Setup will copy them, which takes over an hour longer: {why}");
     }
-    windows_setup_img(&setup, filled)?;
+    blank_disk(inst)?;
+    install_windows(inst, &iso, &setup, false)
+}
+
+fn blank_disk(inst: &Instance) -> Result<()> {
+    let disk = inst.disk();
+    let args = [
+        "create",
+        "-q",
+        "-f",
+        "qcow2",
+        &disk.to_string_lossy(),
+        "64G",
+    ];
+    run("qemu-img", &args)
+}
+
+/// Install Windows from `iso`; what its Setup reads besides goes to `setup`. If the disk is
+/// `filled` (see `wim`), only what is left to do.
+fn install_windows(inst: &Instance, iso: &Path, setup: &Path, filled: bool) -> Result<()> {
+    windows_setup_img(setup, filled)?;
     qemu::create_vars(&inst.vars())?;
     let extra = vec![
         "-drive".to_string(),

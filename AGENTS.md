@@ -452,7 +452,7 @@ that act, it is marked destructive, and driver updates inside a VM stay blocked.
   too. `AGENTPC_CONTAINERS=0` emulates them instead; test both after changing a guest's setup.
 - `src/wim.rs` copies Windows' files to a new disk itself where the installer would be emulated; then
   `guests/windows/fill.cmd`, the answer file's first command in Windows PE, does the rest of what Setup would (boot
-  files, drivers, scripts). If either fails, Setup installs Windows as elsewhere.
+  files, drivers, scripts). If either fails, the build starts over with a blank disk and lets Setup install Windows as elsewhere.
 - `guests/ubuntu/`, `guests/arch/` and `guests/windows/` are written for ARM64; the `*_X86_64*`
   tables in `image.rs` list what an x86_64 guest gets instead (bump cua-driver's checksums there
   too). x86_64 images have their own registry
