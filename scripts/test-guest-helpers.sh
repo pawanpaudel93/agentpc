@@ -235,6 +235,7 @@ check "nothing is done without a change" untouched "$(cat "$g/etc/agentpc-host-n
 network "http_proxy=http://a:p&<x@10.0.2.2:1\nhttps_proxy=socks5h://10.0.2.2:9999\n"
 check "new settings replace the old ones" "https_proxy=socks5h://10.0.2.2:9999" "$(grep '^https_proxy' "$g/etc/environment")"
 check "a shell reads them as they are" "http://a:p&<x@10.0.2.2:1" "$("$sh_" -c '. "$1"; echo "$http_proxy"' x "$g/etc/agentpc-host-network.env")"
+check "so does a login shell" "set -a; . /etc/agentpc-host-network.env; set +a" "$(cat "$g/etc/profile.d/agentpc-host-network.sh")"
 check "the browser gets what it can use, by its name" '"ProxyServer": "https=socks5://10.0.2.2:9999"' \
     "$(grep -o '"ProxyServer": "[^"]*"' "$g/etc/opt/chrome/policies/managed/agentpc-host-network.json")"
 check "certificates no longer given are dropped" "--fresh" "$(cat "$t/updates")"

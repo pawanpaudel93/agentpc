@@ -14,6 +14,8 @@ seen=$state.seen
 environment=$root/etc/environment
 bashrc=$root/etc/bash.bashrc
 exports=$root/etc/agentpc-host-network.env
+# For `env -i bash -l` and the like, which get nothing of /etc/environment.
+profile=$root/etc/profile.d/agentpc-host-network.sh
 sudoers=$root/etc/sudoers.d/agentpc-host-network
 apt=$root/etc/apt/apt.conf.d/95agentpc-host-network
 policy=agentpc-host-network.json
@@ -50,7 +52,7 @@ done
 for f in "$root/home/agent/.xsession-errors" "$root/home/agent/.xsession-errors.old"; do
     if [ -f "$f" ]; then : > "$f"; fi
 done
-rm -f "$state" "$seen" "$exports" "$sudoers" "$apt" \
+rm -f "$state" "$seen" "$exports" "$profile" "$sudoers" "$apt" \
     "$root/etc/opt/chrome/policies/managed/$policy" "$root/etc/chromium/policies/managed/$policy"
 if [ -n "$had" ]; then
     if [ -d "$arch" ]; then update-ca-trust; else update-ca-certificates --fresh >/dev/null; fi
@@ -113,12 +115,14 @@ value() { printf '%s\n' "$proxies" | sed -n "s/^$1=//p"; }
 # Shells read this one; no value has a quote in it.
 sed "s/=\(.*\)/='\1'/" "$tmp/env" > "$tmp/exports"
 install -m 644 "$tmp/exports" "$exports"
+echo "set -a; . /etc/agentpc-host-network.env; set +a" > "$tmp/profile"
+install -D -m 644 "$tmp/profile" "$profile"
 for f in "$environment" "$bashrc"; do
     # A last line without an end would take in the first of ours.
     if [ -s "$f" ] && [ -n "$(tail -c 1 "$f")" ]; then echo >> "$f"; fi
 done
 { echo "$start"; cat "$tmp/env"; echo "$end"; } >> "$environment"
-{ echo "$start"; echo "set -a; . /etc/agentpc-host-network.env; set +a"; echo "$end"; } >> "$bashrc"
+{ echo "$start"; cat "$tmp/profile"; echo "$end"; } >> "$bashrc"
 echo "Defaults env_keep += \"$(sed 's/=.*//' "$tmp/env" | tr '\n' ' ')\"" > "$tmp/sudoers"
 install -D -m 440 "$tmp/sudoers" "$sudoers"
 if [ -d "$(dirname "$apt")" ] && [ -n "$proxies" ] && [ -z "$(their_apt)" ]; then
