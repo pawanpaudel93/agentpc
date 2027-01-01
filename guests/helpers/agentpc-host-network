@@ -123,8 +123,11 @@ for f in "$environment" "$bashrc"; do
 done
 { echo "$start"; cat "$tmp/env"; echo "$end"; } >> "$environment"
 { echo "$start"; cat "$tmp/profile"; echo "$end"; } >> "$bashrc"
-echo "Defaults env_keep += \"$(sed 's/=.*//' "$tmp/env" | tr '\n' ' ')\"" > "$tmp/sudoers"
-install -D -m 440 "$tmp/sudoers" "$sudoers"
+# sudo takes no empty list, which it is when they set all of these themselves.
+if [ -s "$tmp/env" ]; then
+    echo "Defaults env_keep += \"$(sed 's/=.*//' "$tmp/env" | tr '\n' ' ')\"" > "$tmp/sudoers"
+    install -D -m 440 "$tmp/sudoers" "$sudoers"
+fi
 if [ -d "$(dirname "$apt")" ] && [ -n "$proxies" ] && [ -z "$(their_apt)" ]; then
     for scheme in http https; do
         v=$(value "${scheme}_proxy")
