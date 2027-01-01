@@ -1,8 +1,9 @@
 //! The helper process of a guest that runs as a container, and its children (see `container`).
 //!
 //! Everything of it hangs on the helper: the mounts are in a mount namespace of its own and the
-//! children are told to end with it, so nothing stays behind however it ends. (Except when it is
-//! killed in the moment a checkpoint holds the file system: the kernel keeps that until a reboot.)
+//! children are told to end with it, so nothing of those stays behind however it ends. (Except when
+//! it is killed in the moment a checkpoint holds the file system: the kernel keeps that until a
+//! reboot.) Its control groups do when it is killed: `remove_groups`.
 
 use std::ffi::CString;
 use std::fs::File;
@@ -33,6 +34,10 @@ const CARD: &str = "enp0s3";
 const CAP_SYS_MODULE: libc::c_ulong = 16;
 const CAP_SYS_RAWIO: libc::c_ulong = 17;
 const CAP_SYS_TIME: libc::c_ulong = 25;
+
+/// What tells systemd to power off: SIGRTMIN+4, as the guest's C library counts. Ours may count
+/// otherwise (`libc::SIGRTMIN()` is 35 in musl, which the releases use), and the next one restarts.
+const POWER_OFF: i32 = 34 + 4;
 
 /// This program, also once an update has replaced its file.
 const OURSELVES: &str = "/proc/self/exe";
@@ -223,6 +228,12 @@ impl Cgroup {
     /// Make them, for a guest that isn't running yet.
     fn make(&self, owner: u32) -> Result<()> {
         self.remove();
+        // systemd has them on; without it nobody may have.
+        if let Some(root) = self.unified.parent() {
+            for controller in ["+memory", "+pids"] {
+                let _ = std::fs::write(root.join("cgroup.subtree_control"), controller);
+            }
+        }
         for group in self.all() {
             std::fs::create_dir_all(group).context("make the guest's control group")?;
         }
@@ -296,6 +307,20 @@ impl Cgroup {
         for group in self.all().filter(|g| g.is_dir()) {
             all(group);
         }
+    }
+}
+
+/// Remove what a helper that was killed left of its guest's control groups. Best effort: they can
+/// be removed once the last process is gone.
+pub fn remove_groups(inst: &Instance) {
+    let Ok(group) = Cgroup::of(inst) else { return };
+    let until = Instant::now() + Duration::from_secs(2);
+    loop {
+        group.remove();
+        if !group.all().any(|g| g.exists()) || Instant::now() > until {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(20));
     }
 }
 
@@ -814,9 +839,8 @@ impl Guest {
         group: &Cgroup,
         disk: &Disk,
         dir: &Path,
+        terminal: &str,
     ) -> Result<Self> {
-        let (console, terminal) = terminal(names.root)?;
-        log_console(console, &inst.dir.join("serial.log"))?;
         let mut cmd = Command::new(OURSELVES);
         child_of_ours(&mut cmd)
             .arg(INIT_COMMAND)
@@ -832,6 +856,9 @@ impl Guest {
                 format!("{} {}", inst.size().1, inst.slot),
             )
             .env("AGENTPC_CT_CONSOLE", terminal);
+        if inst.offline() {
+            cmd.env("AGENTPC_CT_OFFLINE", "1");
+        }
         if let Some(second) = &disk.second {
             cmd.env("AGENTPC_CT_DISK", &second.device.path);
         }
@@ -904,6 +931,8 @@ struct Machine {
     disk: Mutex<Disk>,
     group: Cgroup,
     paused: AtomicBool,
+    /// Held while a guest is being started, which must not be paused halfway.
+    starting: Mutex<()>,
     /// The guest's first process, 0 between two of them.
     pid: AtomicI32,
     quit: AtomicBool,
@@ -933,6 +962,11 @@ impl qmp::Machine for Machine {
     }
 
     fn pause(&self) -> Result<()> {
+        let _whole = self.starting.lock().unwrap();
+        ensure!(
+            self.pid.load(Ordering::SeqCst) > 1,
+            "the guest is restarting; try again in a moment"
+        );
         if self.paused.swap(true, Ordering::SeqCst) {
             return Ok(());
         }
@@ -962,8 +996,7 @@ impl qmp::Machine for Machine {
     }
 
     fn powerdown(&self) -> Result<()> {
-        // systemd's signal to power off.
-        self.signal(libc::SIGRTMIN() + 4);
+        self.signal(POWER_OFF);
         Ok(())
     }
 
@@ -1009,6 +1042,7 @@ fn run(inst: Instance, second_disk: Option<&Path>) -> Result<()> {
         disk: Mutex::new(disk),
         group: Cgroup::of(&inst)?,
         paused: AtomicBool::new(false),
+        starting: Mutex::new(()),
         pid: AtomicI32::new(0),
         quit: AtomicBool::new(false),
         ended: AtomicBool::new(false),
@@ -1050,8 +1084,15 @@ fn guests(machine: &Arc<Machine>, names: &Namespaces, dir: &Path) -> Result<()> 
         .with_context(|| format!("open port {} for the browser viewer", inst.ws_port()))?;
     ws::serve(browser, inst.vnc_port())?;
     let meminfo = File::create(dir.join("meminfo"))?;
+    // One for all: the log goes on when the guest restarts.
+    let (console, terminal) = terminal(names.root)?;
+    log_console(console, &inst.dir.join("serial.log"))?;
     let mut serving = false;
     loop {
+        let whole = machine.starting.lock().unwrap();
+        if machine.quit.load(Ordering::SeqCst) {
+            break;
+        }
         machine.group.make(names.root)?;
         write_meminfo(&meminfo, machine)?;
         let mut guest = Guest::start(
@@ -1060,8 +1101,10 @@ fn guests(machine: &Arc<Machine>, names: &Namespaces, dir: &Path) -> Result<()> 
             &machine.group,
             &machine.disk.lock().unwrap(),
             dir,
+            &terminal,
         )?;
         machine.pid.store(guest.pid, Ordering::SeqCst);
+        drop(whole);
         if !serving {
             let socket = inst.qmp_socket();
             let _ = std::fs::remove_file(&socket);
@@ -1078,7 +1121,11 @@ fn guests(machine: &Arc<Machine>, names: &Namespaces, dir: &Path) -> Result<()> 
                 counted = Instant::now();
                 write_meminfo(&meminfo, machine)?;
             }
-            network.revive(Duration::from_secs(2))?;
+            if network.revive(Duration::from_secs(2))? {
+                crate::ops::add_udp_forwards_again(inst, |line| {
+                    net::monitor_command(&machine.monitor, line)
+                });
+            }
             std::thread::sleep(Duration::from_millis(50));
         };
         machine.pid.store(0, Ordering::SeqCst);
@@ -1092,6 +1139,8 @@ fn guests(machine: &Arc<Machine>, names: &Namespaces, dir: &Path) -> Result<()> 
         }
         log!("the guest restarts");
     }
+    // Said before anything that takes a while: whoever waits for the end doesn't kill this then.
+    machine.ended.store(true, Ordering::SeqCst);
     if inst.name.starts_with('_') {
         // Its disk becomes an image.
         machine.disk.lock().unwrap().trim();
@@ -1264,8 +1313,6 @@ fn first_process(dir: &Path, console: &Path, trusted: bool) -> Result<std::conve
         mount(&settings, &settings, "", libc::MS_BIND, "")?;
         let read_only = libc::MS_BIND | libc::MS_REMOUNT | libc::MS_RDONLY | QUIET;
         mount("", &settings, "", read_only, "")?;
-        let own = at("proc/sys/net");
-        mount(own, &at("proc/sys/net"), "", libc::MS_BIND, "")?;
         for capability in [CAP_SYS_MODULE, CAP_SYS_RAWIO, CAP_SYS_TIME] {
             // SAFETY: takes a number.
             check_call(unsafe { libc::prctl(libc::PR_CAPBSET_DROP, capability, 0, 0, 0) })?;
@@ -1349,6 +1396,8 @@ fn first_process(dir: &Path, console: &Path, trusted: bool) -> Result<std::conve
             check_call(libc::dup2(out.as_raw_fd(), fd))?;
         }
     }
+    let offline = std::env::var_os("AGENTPC_CT_OFFLINE").is_some();
+    refuse_vsock(offline).context("keep the guest from this computer's own host")?;
     let e = Command::new("/sbin/init")
         .env_clear()
         // How systemd tells that it runs in one.
@@ -1359,6 +1408,85 @@ fn first_process(dir: &Path, console: &Path, trusted: bool) -> Result<std::conve
         )
         .exec();
     Err(e).context("start the guest's systemd")
+}
+
+/// Keep this process, and all it starts, from VM sockets. They lead to the host of a computer that
+/// is a VM itself, as most cloud ones are, and network namespaces don't divide them. `strictly`,
+/// for a guest that is to be offline, also takes the two ways around that: io_uring, whose users
+/// do without it, and the old 32-bit x86 call for every socket, which old programs need.
+fn refuse_vsock(strictly: bool) -> std::io::Result<()> {
+    let filter = vsock_filter(strictly);
+    let program = libc::sock_fprog {
+        len: filter.len() as u16,
+        filter: filter.as_ptr().cast_mut(),
+    };
+    // SAFETY: a program of the length given, which the kernel checks and copies.
+    check_call(unsafe {
+        libc::prctl(
+            libc::PR_SET_SECCOMP,
+            libc::SECCOMP_MODE_FILTER,
+            &raw const program,
+        )
+    })
+    .map(|_| ())
+}
+
+fn vsock_filter(strictly: bool) -> Vec<libc::sock_filter> {
+    // The kinds of program this processor runs: as the kernel names them, and their numbers for
+    // `socket` and for the one call behind all socket calls.
+    #[cfg(target_arch = "x86_64")]
+    const KINDS: [(u32, u32, Option<u32>); 2] =
+        [(0xc000_003e, 41, None), (0x4000_0003, 359, Some(102))];
+    #[cfg(target_arch = "aarch64")]
+    const KINDS: [(u32, u32, Option<u32>); 2] =
+        [(0xc000_00b7, 198, None), (0x4000_0028, 281, None)];
+    const IO_URING_SETUP: u32 = 425;
+    // Where `seccomp_data` has the call's number, the kind and the first argument.
+    const NUMBER: u32 = 0;
+    const KIND: u32 = 4;
+    const FIRST: u32 = 16;
+    let op = |code: u32, k: u32, jt: u8, jf: u8| libc::sock_filter {
+        code: code as u16,
+        jt,
+        jf,
+        k,
+    };
+    let load = |at| op(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS, at, 0, 0);
+    // Goes on with the next one if equal, else skips `n`.
+    let unless = |k, n| op(libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K, k, 0, n);
+    let end = |k| op(libc::BPF_RET | libc::BPF_K, k, 0, 0);
+    let refuse = |error: i32| end(libc::SECCOMP_RET_ERRNO | error as u32);
+    let allow = end(libc::SECCOMP_RET_ALLOW);
+
+    let mut all = vec![load(KIND)];
+    for (kind, socket, any_socket) in KINDS {
+        let mut of_kind = vec![
+            load(NUMBER),
+            // x32's numbers are the others' with this bit.
+            op(
+                libc::BPF_ALU | libc::BPF_AND | libc::BPF_K,
+                !0x4000_0000,
+                0,
+                0,
+            ),
+        ];
+        if strictly {
+            for call in std::iter::once(IO_URING_SETUP).chain(any_socket) {
+                of_kind.extend([unless(call, 1), refuse(libc::ENOSYS)]);
+            }
+        }
+        of_kind.extend([
+            unless(socket, 3),
+            load(FIRST),
+            unless(libc::AF_VSOCK as u32, 1),
+            refuse(libc::EAFNOSUPPORT),
+            allow,
+        ]);
+        all.push(unless(kind, of_kind.len() as u8));
+        all.extend(of_kind);
+    }
+    all.push(allow);
+    all
 }
 
 /// What the guest needs to know of being a container, and agentpc's key.
@@ -1386,4 +1514,57 @@ fn settings() -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What `socket(family)` and `io_uring_setup` say in a process with the filter.
+    fn says(strictly: bool, family: i32) -> (i32, i32) {
+        let mut cmd = Command::new("/bin/true");
+        let (mut out, into) = std::io::pipe().unwrap();
+        // SAFETY: only system calls on memory of this process between fork and exec.
+        unsafe {
+            cmd.pre_exec(move || {
+                check_call(libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0))?;
+                refuse_vsock(strictly)?;
+                let error = |made: i64| {
+                    if made < 0 {
+                        std::io::Error::last_os_error().raw_os_error().unwrap_or(-1)
+                    } else {
+                        0
+                    }
+                };
+                let socket = error(i64::from(libc::socket(family, libc::SOCK_STREAM, 0)));
+                let ring = error(libc::syscall(425, 0, 0));
+                let said = [socket.to_ne_bytes(), ring.to_ne_bytes()].concat();
+                libc::write(into.as_raw_fd(), said.as_ptr().cast(), said.len());
+                Ok(())
+            });
+        }
+        assert!(cmd.status().unwrap().success());
+        drop(cmd);
+        let mut said = [0; 8];
+        out.read_exact(&mut said).unwrap();
+        (
+            i32::from_ne_bytes(said[..4].try_into().unwrap()),
+            i32::from_ne_bytes(said[4..].try_into().unwrap()),
+        )
+    }
+
+    #[test]
+    fn a_guest_has_no_way_to_this_computers_own_host() {
+        for strictly in [false, true] {
+            assert_eq!(says(strictly, libc::AF_VSOCK).0, libc::EAFNOSUPPORT);
+            assert_eq!(says(strictly, libc::AF_UNIX).0, 0);
+        }
+        assert_eq!(says(true, libc::AF_UNIX).1, libc::ENOSYS);
+    }
+
+    /// Releases are built with another C library than the guests', which numbers signals its way.
+    #[test]
+    fn the_guest_is_told_to_power_off_in_its_own_numbers() {
+        assert_eq!(POWER_OFF, 38);
+    }
 }

@@ -81,7 +81,7 @@ fn check() -> Result<()> {
 #[cfg(target_os = "linux")]
 use linux::check;
 #[cfg(target_os = "linux")]
-pub use linux::{hold_main, init_main, run_main};
+pub use linux::{hold_main, init_main, remove_groups, run_main};
 
 #[cfg(not(target_os = "linux"))]
 mod elsewhere {
@@ -89,6 +89,7 @@ mod elsewhere {
     pub fn run_main(_: &Path, _: Option<&Path>) -> Result<()> {
         check()
     }
+    pub fn remove_groups(_: &Instance) {}
     pub fn hold_main(_: bool) -> Result<()> {
         check()
     }
@@ -97,7 +98,7 @@ mod elsewhere {
     }
 }
 #[cfg(not(target_os = "linux"))]
-pub use elsewhere::{hold_main, init_main, run_main};
+pub use elsewhere::{hold_main, init_main, remove_groups, run_main};
 
 /// Whether the running `inst` is a container.
 pub fn runs(inst: &Instance) -> bool {

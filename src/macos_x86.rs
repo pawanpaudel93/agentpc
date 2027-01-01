@@ -941,7 +941,7 @@ pub fn build(inst: &Instance, recovery: &Path) -> Result<()> {
     log!(
         "installing macOS ({})",
         if crate::host::emulated() {
-            "in software emulation, as there is no KVM: many hours"
+            "in software emulation, as there is no KVM: many hours, if it works: nobody has tried"
         } else {
             "30 min or more"
         }

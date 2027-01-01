@@ -82,7 +82,11 @@ fn suited(inst: &Instance) -> bool {
     !crate::host::MACOS
         && !inst.os.in_vz()
         && !inst.name.starts_with('_')
-        && !crate::container::wanted(inst.os)
+        && !if inst.running() {
+            crate::container::runs(inst)
+        } else {
+            crate::container::wanted(inst.os)
+        }
 }
 
 /// Whether a checkpoint, restore or copy of this VM's disk should use layers: a plain copy would

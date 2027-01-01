@@ -504,16 +504,19 @@ fn can_save_memory(inst: &Instance) -> bool {
 fn pause_and_save(inst: &Instance, q: &mut Qmp, out: &Path) -> Result<()> {
     q.execute("stop", None)?;
     write_state(inst, q, out)?;
-    // Record the machine type so this state resumes on the same machine: the one this VM
-    // runs on, not the current default.
-    let machine = std::fs::read_to_string(inst.dir.join("machine"))
-        .ok()
-        .map(|m| m.trim().to_string())
-        .filter(|m| !m.is_empty())
-        .unwrap_or_else(machine_type);
-    let cpu = crate::host::cpu_model();
-    std::fs::write(machine_sidecar(out), sidecar_text(&machine, cpu.as_deref()))?;
+    // So this state resumes on the same machine and processor: those this VM runs on.
+    let started = std::fs::read_to_string(inst.dir.join("machine")).unwrap_or_default();
+    std::fs::write(machine_sidecar(out), saved_on(&started))?;
     Ok(())
+}
+
+/// The sidecar for a VM whose start left `started` in its `machine` file: what that doesn't say
+/// (an older agentpc left out the processor) is this computer's.
+fn saved_on(started: &str) -> String {
+    let mut lines = started.lines().map(str::trim).filter(|l| !l.is_empty());
+    let machine = lines.next().map_or_else(machine_type, String::from);
+    let cpu = lines.next().map(String::from);
+    sidecar_text(&machine, cpu.or_else(crate::host::cpu_model).as_deref())
 }
 
 /// Write the paused VM's memory and devices to `out`.
@@ -629,8 +632,9 @@ fn launch(
         None => machine_type(),
     };
     // What this run is on: a checkpoint of it must resume on the same machine, which after a
-    // QEMU upgrade isn't the default one.
-    std::fs::write(d.join("machine"), &machine)?;
+    // QEMU upgrade isn't the default one, and processor, which is another once KVM is there.
+    let cpu = crate::host::cpu_model();
+    std::fs::write(d.join("machine"), sidecar_text(&machine, cpu.as_deref()))?;
     crate::image::check_arch(&inst.image)?;
     crate::host::check_acceleration()?;
     let emulated = crate::host::emulated();
@@ -893,7 +897,7 @@ fn set_vnc_password(inst: &Instance, socket: UnixStream, greeting: Duration) {
 pub fn quit(inst: &Instance) {
     let Some(pid) = inst.pid() else {
         // It may have shut itself down just now.
-        return crate::vz::settle(inst);
+        return settle(inst);
     };
     let _ = Qmp::connect(inst).and_then(|mut q| q.execute("quit", None));
     if !wait_exit(inst, pid, Instant::now() + Duration::from_secs(5)) {
@@ -901,7 +905,7 @@ pub fn quit(inst: &Instance) {
         wait_gone(inst, pid);
     }
     wait_released(pid);
-    crate::vz::settle(inst);
+    settle(inst);
 }
 
 /// Wait until our QEMU `pid` (from `inst.pid()`, which proved it ours) exits; false if it
@@ -942,6 +946,14 @@ fn wait_released(pid: i32) {
     }
 }
 
+/// What is left to do for a VM that has stopped, however it did.
+fn settle(inst: &Instance) {
+    if inst.os.is_linux() {
+        crate::container::remove_groups(inst);
+    }
+    crate::vz::settle(inst);
+}
+
 /// After a SIGKILL: wait until QEMU is really gone (its disk and sockets released) before a
 /// caller replaces or deletes them.
 fn wait_gone(inst: &Instance, pid: i32) {
@@ -966,13 +978,13 @@ fn ask_to_shut_down(inst: &Instance, deadline: Instant) {
 /// Clean ACPI shutdown, forcing QEMU to quit if the guest ignores it.
 pub fn stop(inst: &Instance) -> Result<()> {
     let Some(pid) = inst.pid() else {
-        crate::vz::settle(inst);
+        settle(inst);
         return Ok(());
     };
     ask_to_shut_down(inst, Instant::now() + Duration::from_secs(20));
     if wait_exit(inst, pid, Instant::now() + Duration::from_secs(180)) {
         wait_released(pid);
-        crate::vz::settle(inst);
+        settle(inst);
         return Ok(());
     }
     log!("{}: no clean shutdown after 180s, forcing", inst.name);
@@ -988,7 +1000,7 @@ pub fn stop(inst: &Instance) -> Result<()> {
         bail!("{}: QEMU would not exit", inst.name);
     }
     wait_released(pid);
-    crate::vz::settle(inst);
+    settle(inst);
     Ok(())
 }
 
@@ -1024,6 +1036,9 @@ pub fn stop_until(inst: &Instance, deadline: Instant) -> Result<()> {
             "{}: QEMU would not exit within the session shutdown deadline",
             inst.name
         );
+    }
+    if inst.os.is_linux() {
+        crate::container::remove_groups(inst);
     }
     Ok(())
 }
@@ -1282,7 +1297,7 @@ impl Qmp {
 mod tests {
     use super::{
         Command, Migration, Path, RunState, check_same_cpu, machine_sidecar, preload,
-        resume_machine, sidecar_text, stop_before, tso_on_every_vcpu, wait_until, watch,
+        resume_machine, saved_on, sidecar_text, stop_before, tso_on_every_vcpu, wait_until, watch,
     };
     use serde_json::{Value, json};
     use std::cell::{Cell, RefCell};
@@ -1512,6 +1527,12 @@ mod tests {
         let e = check_same_cpu(&state, Some("Intel 6")).unwrap_err();
         assert!(e.to_string().contains("(AMD 17; this is Intel 6)"), "{e}");
         // A Mac records the machine alone, as before.
+        // What the VM was started on counts, not what it would be now.
+        std::fs::write(&sidecar, saved_on("pc-q35-8.2\nsoftware emulation\n")).unwrap();
+        assert!(check_same_cpu(&state, Some("AMD 17")).is_err());
+        assert_eq!(saved_on("virt-11.1"), {
+            sidecar_text("virt-11.1", crate::host::cpu_model().as_deref())
+        });
         std::fs::write(&sidecar, sidecar_text("virt-11.1", None)).unwrap();
         assert_eq!(std::fs::read_to_string(&sidecar).unwrap(), "virt-11.1");
         check_same_cpu(&state, Some("Intel 6")).unwrap();

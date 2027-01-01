@@ -135,7 +135,8 @@ EOF
         chmod 600 /swapfile
         mkswap -L swap /swapfile >/dev/null
         echo '/swapfile none swap sw 0 0' >> /etc/fstab
-        swapon /swapfile
+        # Not in a container, whose swap is the computer's.
+        [ -d /run/agentpc ] || swapon /swapfile
     fi
 
     # A VM makes these for itself when it first starts T3 Code or Tailscale.

@@ -527,7 +527,8 @@ pub(crate) fn write_t3os_for_push(image: &Image, to: &Path) -> Result<()> {
          apt-get -o DPkg::Lock::Timeout=300 remove -y -q --allow-change-held-packages google-chrome-stable >/dev/null\n\
          rm -rf .local/bin/claude .local/share/claude .local/state/claude .cache/claude \
          .local/bin/t3 .t3/runtime .cache/t3code .cache/ms-playwright\n\
-         sync\nfstrim /\n",
+         # A container's is run for it once it has ended (`container`).\n\
+         sync\n[ -d /run/agentpc ] || fstrim /\n",
         "push",
     )?;
     qemu::stop(inst)?;
@@ -2199,18 +2200,21 @@ fn build_windows(inst: &Instance, iso: &Path) -> Result<()> {
     let iso = std::fs::canonicalize(iso)?;
     let setup = inst.dir.join("setup.img");
     if crate::host::emulated() {
+        // First, as it downloads things: that failing says nothing about the disk.
+        windows_setup_img(&setup, true)?;
         blank_disk(inst)?;
         log!("copying Windows' files to its disk");
         let why = match crate::wim::fill(inst, &iso) {
             Ok(()) => match install_windows(inst, &iso, &setup, true) {
                 // fill.cmd shuts the VM down if it can't go on.
-                Err(_) if !inst.running() => "Windows can't be started from them".to_string(),
+                Err(e) if !inst.running() => format!("Windows can't be started from them ({e:#})"),
                 done => return done,
             },
             Err(e) => format!("{e:#}"),
         };
         log!("Windows Setup will copy them, which takes over an hour longer: {why}");
     }
+    windows_setup_img(&setup, false)?;
     blank_disk(inst)?;
     install_windows(inst, &iso, &setup, false)
 }
@@ -2228,10 +2232,9 @@ fn blank_disk(inst: &Instance) -> Result<()> {
     run("qemu-img", &args)
 }
 
-/// Install Windows from `iso`; what its Setup reads besides goes to `setup`. If the disk is
+/// Install Windows from `iso`; what its Setup reads besides is in `setup`. If the disk is
 /// `filled` (see `wim`), only what is left to do.
 fn install_windows(inst: &Instance, iso: &Path, setup: &Path, filled: bool) -> Result<()> {
-    windows_setup_img(setup, filled)?;
     qemu::create_vars(&inst.vars())?;
     let extra = vec![
         "-drive".to_string(),

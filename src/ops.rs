@@ -730,7 +730,6 @@ fn forward_udp(inst: &Instance, guest_port: u16, host_port: Option<u16>) -> Resu
 
 /// Make a VM's UDP forwards again in a network that has just been restarted, by `run`ning
 /// monitor commands in it. One that can't be made loses its record, so it isn't listed.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub fn add_udp_forwards_again(inst: &Instance, run: impl Fn(&str) -> Result<String>) {
     for (host, protocol, guest, alive) in list_forwards(inst) {
         if protocol != Protocol::Udp || !alive {
@@ -999,6 +998,7 @@ fn wait_usable(
     let took = poll_ready(
         timeout,
         warm,
+        crate::container::patience(inst.os),
         |limit| ssh_greets(inst.ssh_port(), limit),
         ready,
         || watched.as_ref().map_or_else(|| inst.running(), |up| up()),
@@ -1033,6 +1033,7 @@ enum Waited {
 fn poll_ready(
     timeout: Duration,
     warm: bool,
+    patience: u32,
     mut greets: impl FnMut(Duration) -> bool,
     mut ready: impl FnMut() -> Result<bool>,
     mut running: impl FnMut() -> bool,
@@ -1054,7 +1055,7 @@ fn poll_ready(
         if start.elapsed() > timeout {
             return Ok(Waited::TimedOut);
         }
-        std::thread::sleep(ready_pause(start.elapsed(), crate::host::patience()));
+        std::thread::sleep(ready_pause(start.elapsed(), patience));
     }
 }
 
@@ -1875,9 +1876,10 @@ fn wait_settled(inst: &Instance, untouched: bool, warm: bool, running: bool) -> 
     if matches!(inst.os, Os::Ubuntu | Os::Arch) {
         let mut settled = None;
         let start = Instant::now();
+        let network = crate::hostnet::command();
         let took = wait_usable(inst, limit, warm, || {
             let limit = login_limit(start.elapsed());
-            settled = once_more(|| ready_and_settled(inst, untouched, limit));
+            settled = once_more(|| ready_and_settled(inst, untouched, limit, &network));
             Ok(settled.is_some())
         })?;
         if let Some(Err(e)) = settled {
@@ -2340,8 +2342,10 @@ pub fn checkpoint(inst: &Instance, label: &str) -> Result<String> {
     // guest that answered the flush.
     if flush == Flush::Flushed
         && paused >= Duration::from_secs(1)
+        // A container's clock is this computer's.
+        && !crate::container::runs(inst)
         && let Some(command) = clock_advance_command(inst.os, paused)
-        && !ssh_within(inst, &command, FLUSH_LIMIT).is_some_and(|o| o.status.success())
+        && !ssh_within(inst, &command, patient(inst, FLUSH_LIMIT)).is_some_and(|o| o.status.success())
     {
         log!(
             "{}: could not move the guest's clock on after the pause",
@@ -2586,19 +2590,21 @@ impl Settling {
     }
 }
 
-/// `ready` and `settle_guest` of a Linux guest in one SSH login, which on a busy computer takes
+/// `ready` and `settle_guest` of a Linux guest in one SSH login (`network` is
+/// `hostnet::command`), which on a busy computer takes
 /// longer than all it is for. None until the guest is ready; then, whether settling it worked.
 fn ready_and_settled(
     inst: &Instance,
     untouched: bool,
     limit: Duration,
+    network: &str,
 ) -> Option<std::result::Result<(), String>> {
     let settling = Settling::new(inst, untouched);
     let script = linux_settle(
         &linux_ready(),
         settling.zone.as_deref(),
         settling.fex,
-        &crate::hostnet::command(),
+        network,
     );
     let mut ssh = Command::new("ssh");
     ssh.args(ssh_args(inst, &script)).stderr(Stdio::piped());
@@ -3712,6 +3718,7 @@ mod tests {
         let got = poll_ready(
             long,
             false,
+            1,
             |limit| {
                 assert!(limit >= Duration::from_secs(1), "{limit:?}");
                 greets += 1;
@@ -3733,6 +3740,7 @@ mod tests {
         let got = poll_ready(
             long,
             true,
+            1,
             |_| panic!("a resumed guest needs no greeting"),
             || Ok(true),
             || true,
@@ -3742,6 +3750,7 @@ mod tests {
         let got = poll_ready(
             long,
             true,
+            1,
             |_| {
                 greets += 1;
                 greets == 2
@@ -3765,11 +3774,11 @@ mod tests {
     #[test]
     fn waiting_for_a_guest_ends_with_its_qemu_its_timeout_or_its_error() {
         let long = Duration::from_secs(20);
-        let exited = poll_ready(long, false, |_| false, || Ok(true), || false);
+        let exited = poll_ready(long, false, 1, |_| false, || Ok(true), || false);
         assert_eq!(exited.unwrap(), Waited::Exited);
-        let late = poll_ready(Duration::ZERO, false, |_| false, || Ok(true), || true);
+        let late = poll_ready(Duration::ZERO, false, 1, |_| false, || Ok(true), || true);
         assert_eq!(late.unwrap(), Waited::TimedOut);
-        assert!(poll_ready(long, true, |_| true, || bail!("setup failed"), || true).is_err());
+        assert!(poll_ready(long, true, 1, |_| true, || bail!("setup failed"), || true).is_err());
     }
 
     #[test]
