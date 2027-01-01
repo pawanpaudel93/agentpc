@@ -196,10 +196,12 @@ pub fn linux_settle(
     if let Some(given) = booted {
         s += &format!(
             "old=$(cat {given} 2>/dev/null); network >&2 </dev/null; \
-             if [ -e {NEW_DESKTOP} ] || \
-             {{ [ -n \"$old\" ] && [ \"$old\" != \"$(cat {given} 2>/dev/null)\" ]; }}; then \
-             was=$(pgrep -xo xfce4-session); sudo flock {NEW_DESKTOP} sh -c \"systemctl stop lightdm; \
-             systemctl restart user@$(id -u); systemctl start lightdm; rm -f {NEW_DESKTOP}\" \
+             if [ -n \"$old\" ] && [ \"$old\" != \"$(cat {given} 2>/dev/null)\" ]; then \
+             sudo touch {NEW_DESKTOP}; fi; \
+             if [ -e {NEW_DESKTOP} ]; then was=$(pgrep -xo xfce4-session); \
+             sudo flock {NEW_DESKTOP}.lock sh -c \"[ -e {NEW_DESKTOP} ] || exit 0; \
+             systemctl stop lightdm; systemctl restart user@$(id -u); systemctl start lightdm; \
+             rm -f {NEW_DESKTOP}\" \
              >&2 </dev/null; n=0; \
              while [ -n \"$was\" ] && kill -0 \"$was\" 2>/dev/null && [ $n -lt 50 ]; do \
              n=$((n + 1)); sleep 0.1; done; fi; "

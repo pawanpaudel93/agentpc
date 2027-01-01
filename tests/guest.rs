@@ -7,6 +7,7 @@
 #[path = "../src/guest.rs"]
 mod guest;
 
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
@@ -608,41 +609,56 @@ fn windows_cleanup_fails_when_a_task_will_not_unregister() {
 #[test]
 fn the_desktop_starts_over_when_what_an_earlier_start_gave_it_changed() {
     let dir = tempdir();
-    let (state, calls) = (dir.0.join("state"), dir.0.join("calls"));
-    let stubs = format!(
-        "sudo() {{ echo \"$*\" >> '{0}'; }}; pgrep() {{ :; }}; id() {{ echo 7; }}",
-        calls.display()
+    let (state, calls, marker) = (
+        dir.0.join("state"),
+        dir.0.join("calls"),
+        dir.0.join("marker"),
     );
-    let restarts = |before: Option<&str>, network: &str| {
-        let _ = std::fs::remove_file(&state);
+    let systemctl = dir.0.join("systemctl");
+    let log = format!("#!/bin/sh\necho \"$*\" >> '{}'\n", calls.display());
+    std::fs::write(&systemctl, log).unwrap();
+    std::fs::set_permissions(&systemctl, PermissionsExt::from_mode(0o755)).unwrap();
+    // `waited` is what happens while another one has the lock.
+    let restarts = |before: Option<&str>, network: &str, cut_short: bool, waited: &str| {
+        for f in [&state, &marker] {
+            let _ = std::fs::remove_file(f);
+        }
         std::fs::write(&calls, "").unwrap();
         if let Some(text) = before {
             std::fs::write(&state, text).unwrap();
         }
-        let network = network.replace("STATE", &state.to_string_lossy());
+        if cut_short {
+            std::fs::write(&marker, "").unwrap();
+        }
+        let given = state.to_string_lossy();
         // It isn't ready yet: what it gets doesn't wait for that.
-        let script = linux_settle(
-            "false",
-            None,
-            None,
-            &network,
-            Some(&state.to_string_lossy()),
+        let script = linux_settle("false", None, None, network, Some(&given))
+            .replace("/run/agentpc-new-desktop", &marker.to_string_lossy());
+        let stubs = format!(
+            "flock() {{ shift; {waited}; \"$@\"; }}; sudo() {{ \"$@\"; }}; pgrep() {{ :; }}; \
+             id() {{ echo 7; }}"
         );
         let out = Command::new("/bin/sh")
             .args(["-c", &format!("{stubs}\n{script}")])
+            .env("PATH", format!("{}:/usr/bin:/bin", dir.0.display()))
+            .env("STATE", &state)
+            .env("MARKER", &marker)
             .output()
             .unwrap();
         assert_eq!(out.status.code(), Some(1), "{out:?}");
+        assert!(!marker.exists());
         std::fs::read_to_string(&calls).unwrap()
     };
-    let again = "flock /run/agentpc-new-desktop sh -c systemctl stop lightdm; systemctl restart user@7; \
-         systemctl start lightdm; rm -f /run/agentpc-new-desktop\n";
-    let no = "";
-    assert_eq!(restarts(Some("a"), "echo b > STATE"), again);
-    assert_eq!(restarts(Some("a"), "rm STATE"), again);
-    assert_eq!(restarts(Some("a"), "true"), no);
-    assert_eq!(restarts(None, "echo b > STATE"), no);
-    assert_eq!(restarts(Some("a"), "false"), no);
+    let again = "stop lightdm\nrestart user@7\nstart lightdm\n";
+    let change = "echo b > \"$STATE\"";
+    assert_eq!(restarts(Some("a"), change, false, ":"), again);
+    assert_eq!(restarts(Some("a"), "rm \"$STATE\"", false, ":"), again);
+    assert_eq!(restarts(Some("a"), "true", false, ":"), "");
+    assert_eq!(restarts(None, change, false, ":"), "");
+    assert_eq!(restarts(Some("a"), "false", false, ":"), "");
+    // An earlier try that was cut short is done again, or waited for if it still goes on.
+    assert_eq!(restarts(Some("b"), "true", true, ":"), again);
+    assert_eq!(restarts(Some("b"), "true", true, "rm \"$MARKER\""), "");
 }
 
 /// Run a Linux settle script with a `sudo` that records its arguments and fails for
