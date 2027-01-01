@@ -1427,6 +1427,9 @@ def linux(m, vm, r, browser, label):
     # Every VM's SSH port is reachable from other VMs and local users: key logins only.
     ok, out = m.tool("run_command", name=vm, command="sudo sshd -T | grep -iE '^(passwordauthentication|kbdinteractiveauthentication) '")
     r.check("sshd takes keys only (no password logins)", ok and stdout(out).lower().split() == ["passwordauthentication", "no", "kbdinteractiveauthentication", "no"], out[-200:])
+    # Opened by every user, as on most computers: FUSE file systems (AppImages) and VPNs need them.
+    ok, out = m.tool("run_command", name=vm, command="( : <>/dev/fuse ) && ( : <>/dev/net/tun ) && echo both")
+    r.check("FUSE and the network tunnel device can be opened", ok and stdout(out).split() == ["both"], out[-200:])
     gateway_checks(m, vm, r)
 
     # Reading a page: the browser must open straight to it (no first-run or Terms of

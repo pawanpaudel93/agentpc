@@ -1057,6 +1057,10 @@ fn run(inst: Instance, second_disk: Option<&Path>) -> Result<()> {
     std::fs::create_dir_all(&dir)?;
     // Nothing in it needs to last.
     mount("tmpfs", &dir, "tmpfs", 0, "mode=755")?;
+    for (name, device) in OPEN_DEVICES {
+        device_for_all(device, &dir.join(name))
+            .with_context(|| format!("make the guest's {device}"))?;
+    }
     let names = Namespaces::make(inst.slot.into(), second_disk.is_some())?;
     let disk = Disk::mount(&inst, &dir, second_disk)?;
     let machine = Arc::new(Machine {
@@ -1076,6 +1080,26 @@ fn run(inst: Instance, second_disk: Option<&Path>) -> Result<()> {
     machine.group.remove();
     machine.disk.lock().unwrap().end();
     ran
+}
+
+/// Devices that every user of a Linux computer can usually open: FUSE file systems and VPNs need them.
+const OPEN_DEVICES: [(&str, &str); 2] = [("fuse", "/dev/fuse"), ("tun", "/dev/net/tun")];
+
+/// Make the guest's own `device` at `made`. Some computers keep theirs to their root, which the
+/// guest's root isn't.
+fn device_for_all(device: &str, made: &Path) -> Result<()> {
+    let number = std::fs::metadata(device)?.rdev();
+    let path = c(made);
+    // SAFETY: a valid path.
+    if unsafe { libc::mknod(path.as_ptr(), libc::S_IFCHR, number) } != 0 {
+        // Not allowed in some containers: theirs is better than none.
+        File::create(made)?;
+        mount(Path::new(device), made, "", libc::MS_BIND, "")?;
+        return Ok(());
+    }
+    // Not with `mknod`, whose mode the umask limits.
+    std::fs::set_permissions(made, std::fs::Permissions::from_mode(0o666))?;
+    Ok(())
 }
 
 /// Run the guest, again each time it restarts itself.
@@ -1332,11 +1356,11 @@ fn first_process(dir: &Path, console: &Path, trusted: bool) -> Result<std::conve
         mount(from, to, "", libc::MS_BIND, "")
     };
     std::fs::create_dir_all(at("dev/net"))?;
-    for node in [
-        "null", "zero", "full", "random", "urandom", "tty", "fuse", "net/tun",
-    ] {
+    for node in ["null", "zero", "full", "random", "urandom", "tty"] {
         bind(&Path::new("/dev").join(node), &at("dev").join(node))?;
     }
+    bind(&dir.join("fuse"), &at("dev/fuse"))?;
+    bind(&dir.join("tun"), &at("dev/net/tun"))?;
     bind(console, &at("dev/console"))?;
     if let Some(disk) = std::env::var_os("AGENTPC_CT_DISK") {
         bind(Path::new(&disk), &at("dev/vdb"))?;
