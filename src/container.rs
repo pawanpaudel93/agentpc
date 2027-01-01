@@ -276,16 +276,24 @@ exec Xvnc "$@" -geometry 1280x800 -depth 24 -dpi 96 -AlwaysShared -AcceptSetDesk
 
     /// Files that tell the guest's services so. They are in `/run`, since its disk may start in
     /// QEMU again.
-    pub const FILES: [(&str, &str); 3] = [
+    pub const FILES: [(&str, &str); 4] = [
         ("/run/systemd/network/90-agentpc.network", NETWORK),
         (
             "/run/agentpc/xdg/lightdm/lightdm.conf.d/90-agentpc.conf",
-            "[LightDM]\nlogind-check-graphical=false\n[Seat:*]\nxserver-command=/run/agentpc/x\n\
+            "[LightDM]\nlogind-check-graphical=false\n[Seat:*]\n\
              pam-autologin-service=agentpc-autologin\n",
         ),
         (
             "/run/systemd/system/lightdm.service.d/90-agentpc.conf",
-            "[Service]\nEnvironment=XDG_CONFIG_DIRS=/etc/xdg:/run/agentpc/xdg\n",
+            // It looks for `X` along PATH. Its settings can't name another one: on Ubuntu 26.04 a
+            // file in /etc, which comes last, has the usual one.
+            "[Service]\nEnvironment=XDG_CONFIG_DIRS=/etc/xdg:/run/agentpc/xdg\n\
+             Environment=PATH=/run/agentpc:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin\n",
+        ),
+        (
+            // Ubuntu 26.04's last step is for udev, which doesn't run here.
+            "/run/systemd/system/netplan-configure.service.d/90-agentpc.conf",
+            "[Service]\nExecStartPost=\n",
         ),
     ];
 

@@ -1172,7 +1172,7 @@ fn prepare(inst: &Instance, root: &Path, shared: &Path, password: &str, owner: u
         std::os::unix::fs::chown(&to, Some(owner), Some(owner))?;
         Ok(())
     };
-    put("x", guest::X.as_bytes(), 0o755)?;
+    put("X", guest::X.as_bytes(), 0o755)?;
     put("vnc-password", &rfb::password_file(password), 0o600)?;
     let key = std::fs::read(crate::image::public_key()).context("read agentpc's SSH key")?;
     put("ssh-key", &key, 0o644)?;
