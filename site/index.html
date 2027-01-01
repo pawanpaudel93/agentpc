@@ -112,7 +112,7 @@
             <span class="copy-status" aria-live="polite"></span>
           </div>
           <p class="requirements">
-            Free and open source (MIT). Apple Silicon Mac (M1 or later), or x86_64 or ARM64 Linux with KVM. The installer adds QEMU
+            Free and open source (MIT). Apple Silicon Mac (M1 or later), or x86_64 or ARM64 Linux (with KVM; without it, in an agentpc newer than 0.2.2). The installer adds QEMU
             and registers the MCP server with the agents it finds.
           </p>
         </div>
@@ -288,7 +288,7 @@
             <p class="card-kicker" translate="no">windows (11-25h2) · windows-11-24h2 · windows-11-23h2</p>
             <h3>Windows 11 ARM</h3>
             <p>Built once on your computer from Microsoft's official ISO, since Windows images can't be redistributed. Includes Edge, and x64 apps run through Windows' Prism emulation (directly on x86_64 Linux).</p>
-            <pre class="terminal"><code translate="no"><span class="prompt">$ </span>agentpc image build windows  <span class="comment"># once, ~12 min</span>
+            <pre class="terminal"><code translate="no"><span class="prompt">$ </span>agentpc image build windows  <span class="comment"># once, ~14 min</span>
 <span class="prompt">$ </span>agentpc create windows</code></pre>
             <div class="stat-row">
               <div><strong>~4 s</strong><span>to a new VM</span></div>

@@ -255,10 +255,18 @@ say "Checking prerequisites (agentpc doctor)"
 
 if [ "$TARGET" = x86_64-unknown-linux-musl ]; then
   FIRST="builds the Ubuntu image, ~5 min" ISO=7.7
+  [ -e /dev/kvm ] || FIRST="builds the Ubuntu image, 3-25 min"
   ARCH_LINUX="Arch Linux (Chromium, pacman):"
 else
   FIRST="downloads the Ubuntu image" ISO=7.3
   ARCH_LINUX="Arch Linux ARM (Chromium, pacman):"
+fi
+WINDOWS="~14 min"
+if [ "$OS" != Darwin ] && [ ! -e /dev/kvm ]; then
+  WINDOWS="1.5 hours or more without KVM"
+  case "$VERSION" in
+    0.1.* | 0.2.[012]) warn "agentpc $VERSION needs KVM (/dev/kvm), which this computer lacks: only newer versions run VMs here." ;;
+  esac
 fi
 
 cat <<EOF
@@ -270,7 +278,7 @@ Next steps:
   Then ask your agent, e.g. "open a terminal on ubuntu-1 and run uname -a".
 
   Windows (downloads the official ISO from Microsoft):
-  agentpc image build windows   # once, ~12 min + $ISO GB download
+  agentpc image build windows   # once, $WINDOWS + $ISO GB download
 EOF
 [ "$OS" != Darwin ] || cat <<EOF
   macOS (downloads it from Apple):

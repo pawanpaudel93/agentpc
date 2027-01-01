@@ -200,7 +200,7 @@ Rules:
   URL, with no credentials in it: it is echoed back and visible in the VM's process list) answers
   expected_status (default 200), with redirects not followed and no response body, header or guest
   text returned. timeout_seconds is 1 to 120 (default 30) and bounds the waiting, not the wall clock (a
-  call can run about 5 s past it). The result is structured (state ready, timed_out, job_failed,
+  call can run about 5 s past it, 25 s on Windows without KVM). The result is structured (state ready, timed_out, job_failed,
   cancelled or error; the last observation; error_code such as probe_unsupported) and anything but
   ready is an error. With job_id (a run_command job) the wait ends early only for a proven failure: a
   nonzero exit, stopped or never started. A job that exited 0 (a server may outlive its wrapper), is
@@ -215,7 +215,7 @@ Rules:
   -Action Allow). list_forwards /
   delete_forward manage them. From inside the guest, 10.0.2.2 reaches this computer.
 - Don't start a Windows image build yourself -- if no Windows image exists, ask the user to
-  build one (~12 min).
+  build one (~14 min).
 - Output from run_command is trimmed to the first and last 10,000 characters per stream
   (output_truncated says so); write big output to a file in the VM and download_file it.
 - Don't put real credentials or secrets into a VM; VMs are reachable from anything on this computer.
@@ -535,7 +535,8 @@ struct CreateArgs {
     #[schemars(range(min = 1, max = 16))]
     cpus: Option<u32>,
     /// Cut the VM off from the internet and this computer; run_command, files, the desktop tools
-    /// and forward_port (TCP only) still work. For testing offline behaviour or untrusted software.
+    /// and forward_port (TCP only) still work. For testing offline behaviour or untrusted software (the
+    /// latter not where `list_vms` has a `containers` note: such VMs share this computer's kernel).
     #[serde(default)]
     offline: bool,
     /// Open the ready VM's desktop viewer in this computer's default browser (not inside the guest).
@@ -1026,7 +1027,7 @@ impl Gateway {
         title = "Checkpoint VM",
         description = "Save the instance's disk and memory under a label (replacing an older one of that\n\
                           name). A running VM's guest first writes its pending data to disk (at most about\n\
-                          10 s; if that fails the reply says \"not flushed\" and the checkpoint is still saved),\n\
+                          10 s, or 80 s on Windows without KVM; if that fails the reply says \"not flushed\" and the checkpoint is still saved),\n\
                           then pauses for a few seconds while its memory is saved\n\
                           and carries on. Use before a risky step; restore_vm\n\
                           returns to it in seconds, and create_vm(from_checkpoint) starts new VMs from it.",
@@ -1441,7 +1442,7 @@ impl Gateway {
                           the VM's process list.\n\
                           path and expected_status are http only and refused with tcp. timeout_seconds is 1 to\n\
                           120 (default 30) and bounds the waiting, not the wall clock: a call can run about 5 s past\n\
-                          it while a last probe finishes, and a client with a shorter request timeout should use a\n\
+                          it (25 s on Windows without KVM) while a last probe finishes, and a client with a shorter request timeout should use a\n\
                           shorter one and call again. The\n\
                           result is structured: state (ready, timed_out, job_failed, cancelled, error), the last\n\
                           observation (tcp: accepted|refused|timed_out|failed|unsupported; http_outcome:\n\
@@ -2397,11 +2398,15 @@ $ps = "$d\{id}.ps1"; $log = "$d\{id}.log"; $exit = "$d\{id}.exit"; $task = 'agen
 [IO.File]::WriteAllText($ps, [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{b64}')), (New-Object Text.UTF8Encoding $true))
 $inner = "& '$ps' *>&1 | Out-File -Encoding utf8 '$log'; `$c = `$LASTEXITCODE; if (`$null -eq `$c) {{ `$c = 0 }}; Set-Content -Encoding utf8 '$exit' `$c"
 # Headless, or the job's console is a window on the desktop for as long as it runs.
-$a = New-ScheduledTaskAction -Execute 'conhost.exe' -Argument "--headless powershell.exe -NoProfile -ExecutionPolicy Bypass -Command `"$inner`""
-$p = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Highest
-$s = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
-Register-ScheduledTask -TaskName $task -Action $a -Principal $p -Settings $s -Force | Out-Null
-Start-ScheduledTask -TaskName $task
+$ErrorActionPreference = 'Stop'
+$s = New-Object -ComObject Schedule.Service; $s.Connect(); $t = $s.NewTask(0)
+$a = $t.Actions.Create(0); $a.Path = 'conhost.exe'
+$a.Arguments = "--headless powershell.exe -NoProfile -ExecutionPolicy Bypass -Command `"$inner`""
+$t.Settings.ExecutionTimeLimit = 'PT0S'; $t.Settings.DisallowStartIfOnBatteries = $false; $t.Settings.StopIfGoingOnBatteries = $false
+# As the user at the desktop, with all its rights. 6: create or replace; 3: logged in.
+$t.Principal.RunLevel = 1
+$r = $s.GetFolder('\').RegisterTaskDefinition($task, $t, 6, $env:USERNAME, $null, 3)
+[void]$r.Run($null)
 $log"#
         )),
     }
@@ -2569,7 +2574,7 @@ async fn wait_for_service(
     let (inst, link, name, generation) = (&inst, &link, &req.name, &generation);
     readiness::wait(
         &req,
-        readiness::Pacing::DEFAULT,
+        readiness::Pacing::patient(crate::container::patience(inst.os)),
         |q, budget| {
             let q = q.clone();
             async move {
@@ -2600,7 +2605,7 @@ async fn guest_probe(
         Os::Macos => readiness::macos_probe_script(q, budget),
         Os::Windows => ops::windows_command(&readiness::windows_probe_script(q, budget)),
     };
-    let secs = (budget + readiness::Pacing::DEFAULT.transport)
+    let secs = (budget + readiness::Pacing::patient(crate::container::patience(inst.os)).transport)
         .as_secs_f64()
         .ceil() as u64;
     let raw = poll(inst, link, &script, secs)
@@ -2640,9 +2645,10 @@ async fn guest_job_now(
 ) -> jobs::JobStatus {
     let mut req = jobs::Request::new(name, id, 0, Duration::ZERO, None, generation.to_string());
     req.cap = 0;
+    let times = crate::container::patience(inst.os);
     let pacing = jobs::Pacing {
-        ceiling: budget + readiness::Pacing::DEFAULT.transport,
-        ..jobs::Pacing::DEFAULT
+        ceiling: budget + readiness::Pacing::patient(times).transport,
+        ..jobs::Pacing::patient(times)
     };
     jobs::observe(&req, pacing, |q, timeout| {
         guest_status(inst, link, id, q.clone(), timeout)
@@ -2683,7 +2689,8 @@ async fn job_status(a: JobArgs) -> CallToolResult {
     let req = jobs::Request::new(&a.name, a.id, a.tail_lines, wait, resume, generation);
     let link = poll_link(&inst);
     let (inst, link) = (&inst, &link);
-    jobs::observe(&req, jobs::Pacing::DEFAULT, |q, timeout| {
+    let pacing = jobs::Pacing::patient(crate::container::patience(inst.os));
+    jobs::observe(&req, pacing, |q, timeout| {
         guest_status(inst, link, a.id, q.clone(), timeout)
     })
     .await

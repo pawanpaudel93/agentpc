@@ -95,7 +95,7 @@ if [ -n "$BINARY" ]; then
   install || fail "the real binary"
   installed "the real binary"
   grep -q 'Other MCP clients' "$C/out" || fail "mcp-install did not run"
-  grep -Eq '(ok  |FAIL) KVM' "$C/out" || fail "doctor did not run"
+  grep -Eq '(ok  |FAIL|warn) KVM' "$C/out" || fail "doctor did not run"
   echo "ok   the release binary"
   exit
 fi

@@ -17,7 +17,7 @@ pub fn screenshot(inst: &Instance) -> Result<Vec<u8>> {
         bail!("{} is not running", inst.name);
     }
     let mut q = Qmp::connect(inst)?;
-    if inst.os.in_vz() {
+    if inst.os.in_vz() || crate::container::runs(inst) {
         return dump(&mut q, &Target::file(&inst.dir), "png");
     }
     // Memory QEMU opens by this process's name for it saves writing the pixels to a disk. Where

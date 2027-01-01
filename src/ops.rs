@@ -1,8 +1,8 @@
 //! Instance lifecycle shared by the CLI and the MCP gateway.
 
 use crate::guest::{
-    CLOCK_FAILED, FEX_FAILED, TIME_WANTED, ZONE_FAILED, ZONE_NAME, linux_settle, macos_settle,
-    said_lines, windows_settle,
+    CLOCK_FAILED, FEX_FAILED, NETWORK_FAILED, TIME_WANTED, ZONE_FAILED, ZONE_NAME, linux_settle,
+    macos_settle, said_lines, windows_settle,
 };
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -730,7 +730,6 @@ fn forward_udp(inst: &Instance, guest_port: u16, host_port: Option<u16>) -> Resu
 
 /// Make a VM's UDP forwards again in a network that has just been restarted, by `run`ning
 /// monitor commands in it. One that can't be made loses its record, so it isn't listed.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub fn add_udp_forwards_again(inst: &Instance, run: impl Fn(&str) -> Result<String>) {
     for (host, protocol, guest, alive) in list_forwards(inst) {
         if protocol != Protocol::Udp || !alive {
@@ -791,7 +790,7 @@ elseif (Test-Path "{WINDOWS_CUA_DRIVER}") {{ if ((& "{WINDOWS_CUA_DRIVER}" statu
 elseif (Test-Path C:\uv\bin\windows-mcp.exe) {{ 'old' }}
 else {{ 'missing' }}"#
             );
-            let out = ssh_within(inst, &probe, Duration::from_secs(20));
+            let out = ssh_within(inst, &probe, patient(inst, READY_LIMIT));
             Ok(
                 match out
                     .as_ref()
@@ -975,6 +974,17 @@ pub fn wait_ready(inst: &Instance, timeout: Duration) -> Result<Duration> {
     wait_usable(inst, timeout, false, || ready(inst))
 }
 
+/// `wait_ready`, with a `check` of a guest that isn't ready yet, whose error ends the wait.
+pub fn wait_ready_unless(
+    inst: &Instance,
+    timeout: Duration,
+    check: impl Fn(&Instance) -> Result<()>,
+) -> Result<Duration> {
+    wait_usable(inst, timeout, false, || {
+        Ok(ready(inst)? || check(inst).map(|()| false)?)
+    })
+}
+
 /// `wait_ready`; `warm` says the guest should answer already (it was resumed, or was up), and
 /// `ready` asks it.
 fn wait_usable(
@@ -988,6 +998,7 @@ fn wait_usable(
     let took = poll_ready(
         timeout,
         warm,
+        crate::container::patience(inst.os),
         |limit| ssh_greets(inst.ssh_port(), limit),
         ready,
         || watched.as_ref().map_or_else(|| inst.running(), |up| up()),
@@ -1022,6 +1033,7 @@ enum Waited {
 fn poll_ready(
     timeout: Duration,
     warm: bool,
+    patience: u32,
     mut greets: impl FnMut(Duration) -> bool,
     mut ready: impl FnMut() -> Result<bool>,
     mut running: impl FnMut() -> bool,
@@ -1043,14 +1055,18 @@ fn poll_ready(
         if start.elapsed() > timeout {
             return Ok(Waited::TimedOut);
         }
-        std::thread::sleep(ready_pause(start.elapsed()));
+        std::thread::sleep(ready_pause(start.elapsed(), patience));
     }
 }
 
 /// The pause between readiness checks: a fortieth of the time waited so far, so a VM is noticed
-/// soon after it's ready without a long image build being asked several times a second.
-fn ready_pause(waited: Duration) -> Duration {
-    (waited / 40).clamp(Duration::from_millis(100), Duration::from_secs(2))
+/// soon after it's ready without a long image build being asked several times a second. In an
+/// emulated guest each login takes a second or two of the build's own time, so it is asked less.
+fn ready_pause(waited: Duration, patience: u32) -> Duration {
+    (waited / 40).clamp(
+        Duration::from_millis(100),
+        Duration::from_secs(2) * patience,
+    )
 }
 
 /// How long to wait for the guest's SSH greeting. Short at first, since a connection made before
@@ -1293,9 +1309,11 @@ pub fn create(
     precheck(image, name, memory, cpus)?;
     if !image.exists() || crate::image::unfinished(image) {
         provision_image(image)?;
-    } else if image.os.is_linux() && !image.has_snapshot() {
+    } else if lacks_quick_start(image) {
         let size = image.default_size();
-        if (memory.unwrap_or(size.0), cpus.unwrap_or(size.1)) == size {
+        if crate::container::wanted(image.os)
+            || (memory.unwrap_or(size.0), cpus.unwrap_or(size.1)) == size
+        {
             capture_missing_snapshot(image);
         }
     }
@@ -1642,7 +1660,7 @@ fn provision_image(image: &Image) -> Result<()> {
                 .join(", ")
         ),
         Os::Windows => bail!(
-            "no {image} image yet; build it once (~12 min, downloads the ISO from Microsoft): \
+            "no {image} image yet; build it once (~14 min, downloads the ISO from Microsoft): \
              {} image build {image}",
             crate::setup::cmd_name()
         ),
@@ -1659,6 +1677,16 @@ fn provision_image(image: &Image) -> Result<()> {
     }
 }
 
+/// Whether a Linux image is without what makes its VMs start fast: a snapshot, or what containers
+/// need (see `container`).
+fn lacks_quick_start(image: &Image) -> bool {
+    if crate::container::wanted(image.os) {
+        crate::image::lacks_container_setup(image)
+    } else {
+        image.os.is_linux() && !image.has_snapshot()
+    }
+}
+
 /// Take the snapshot an image lacks because its download was cut short after the disk: without
 /// one, every VM of it would boot. One that can't be taken now is left for the next create.
 fn capture_missing_snapshot(image: &Image) {
@@ -1669,12 +1697,16 @@ fn capture_missing_snapshot(image: &Image) {
     let take = || {
         let _lock = crate::instance::image_lock(image)?;
         // Another create may have taken it by now, or failed to, or made a VM the disk can't change under.
-        if image.has_snapshot() || failed_lately(&note) || !image.instances()?.is_empty() {
+        if !lacks_quick_start(image) || failed_lately(&note) || !image.instances()?.is_empty() {
             return Ok(());
         }
         // The disk uncompressed and the memory. Taking it would wait for this much.
         ensure_free_space(u64::from(image.default_size().0) + 6, "take a snapshot")?;
-        log!("{image} has no snapshot yet; taking it");
+        if crate::container::wanted(image.os) {
+            log!("{image} was made for VMs; preparing it for containers");
+        } else {
+            log!("{image} has no snapshot yet; taking it");
+        }
         let taken = crate::image::snapshot_downloaded(image);
         if taken.is_err() {
             std::fs::create_dir_all(crate::instance::cache_dir())?;
@@ -1732,7 +1764,7 @@ pub(crate) fn fetch_image_locked(image: &Image) -> Result<()> {
             _ if image.x86_apps() => 8,
             _ if image.t3os() => 10,
             _ => 3,
-        };
+        } * crate::container::patience(image.os);
         log!("{what} failed ({e:#}); building it locally instead (~{minutes} min)");
         crate::image::build_locked(image, None)?;
     }
@@ -1775,6 +1807,8 @@ fn boot_from(inst: &Instance, state: Option<&Path>) -> Result<String> {
     let mut note = String::new();
     let mut warm = true;
     let running = inst.running();
+    // It would have to run in QEMU for that.
+    let state = state.filter(|_| running || !crate::container::wanted(inst.os));
     let untouched = !running && claim_first_boot(&inst.dir);
     if running {
         // Already up: a checkpoint interrupted mid-save can leave it paused. Nudge it on.
@@ -1818,8 +1852,22 @@ fn boot_from(inst: &Instance, state: Option<&Path>) -> Result<String> {
     if let Some(state) = state.filter(|_| warm && !running) {
         crate::mapped::derive_later(inst, state);
     }
+    if crate::container::runs(inst) {
+        note += &format!("\n  note: {CONTAINER}");
+    } else if crate::host::emulated() {
+        note += &format!("\n  note: {EMULATED}");
+    }
     Ok(info(inst) + &note + &macos_notes(inst))
 }
+
+/// What an agent should know where VMs have no KVM.
+const EMULATED: &str = "this computer has no KVM, so VMs run in software emulation: programs in \
+                        them take many times longer. Give commands longer timeouts, or run them \
+                        in the background";
+
+/// The same of a Linux one there (see `container`).
+const CONTAINER: &str = "this computer has no KVM, so this VM runs as a container: at full speed, \
+                         but it shares this computer's kernel, and checkpoints save its disk only";
 
 /// Wait until a VM that was started (or was `running`) is usable and has what it needs from this
 /// computer (see `settle_guest`). A failure of the latter is only logged.
@@ -1828,9 +1876,12 @@ fn wait_settled(inst: &Instance, untouched: bool, warm: bool, running: bool) -> 
     if matches!(inst.os, Os::Ubuntu | Os::Arch) {
         let mut settled = None;
         let start = Instant::now();
+        let network = crate::hostnet::command();
+        // One that was resumed or is running has its user's programs on the desktop.
+        let booted = !warm && !running;
         let took = wait_usable(inst, limit, warm, || {
             let limit = login_limit(start.elapsed());
-            settled = once_more(|| ready_and_settled(inst, untouched, limit));
+            settled = once_more(|| ready_and_settled(inst, untouched, limit, &network, booted));
             Ok(settled.is_some())
         })?;
         if let Some(Err(e)) = settled {
@@ -1844,8 +1895,8 @@ fn wait_settled(inst: &Instance, untouched: bool, warm: bool, running: bool) -> 
         std::thread::scope(|s| {
             let settled = s.spawn(|| {
                 let start = Instant::now();
-                settle_guest(inst, untouched, READY_LIMIT).is_ok()
-                    && start.elapsed() < Duration::from_secs(2)
+                settle_guest(inst, untouched, patient(inst, READY_LIMIT)).is_ok()
+                    && start.elapsed() < patient(inst, Duration::from_secs(2))
             });
             let took = wait_usable(inst, limit, warm, || ready(inst));
             (took, settled.join().unwrap_or(false))
@@ -1854,7 +1905,7 @@ fn wait_settled(inst: &Instance, untouched: bool, warm: bool, running: bool) -> 
         (wait_usable(inst, limit, warm, || ready(inst)), false)
     };
     let took = took?;
-    if !settled && let Err(e) = settle_guest(inst, untouched, SETTLE_LIMIT) {
+    if !settled && let Err(e) = settle_guest(inst, untouched, patient(inst, SETTLE_LIMIT)) {
         log!("{}: {e}", inst.name);
     }
     Ok(took)
@@ -2165,9 +2216,9 @@ fn checkpoint_saved_text(label: &str, name: &str, memory: bool, flush: &Flush) -
     let saved = match (memory, flush) {
         (true, _) => format!("checkpoint {label} of {name} saved (disk and memory)"),
         (false, Flush::Stopped) => format!("checkpoint {label} of {name} saved (disk)"),
-        // Only a macOS VM (qemu::checkpoint).
+        // Only a macOS VM or a container (qemu::checkpoint).
         (false, _) => format!(
-            "checkpoint {label} of {name} saved (disk only: this {} can't save a macOS VM's \
+            "checkpoint {label} of {name} saved (disk only: this {} can't save this VM's \
              memory, so restore_vm boots it and what was running is not restored)",
             crate::host::NAME
         ),
@@ -2215,7 +2266,9 @@ pub fn checkpoint(inst: &Instance, label: &str) -> Result<String> {
     }
     // Before the pause: a VM made from this checkpoint (create_vm from_checkpoint) boots cold
     // from its disk, which then has to hold what the guest still kept in its page cache.
-    let flush = flush_step(inst.running(), || flush_guest(inst, FLUSH_LIMIT));
+    let flush = flush_step(inst.running(), || {
+        flush_guest(inst, patient(inst, FLUSH_LIMIT))
+    });
     if let Flush::NotFlushed(why) = &flush {
         log!(
             "{}: the guest did not flush its writes ({why}); checkpointing anyway",
@@ -2291,8 +2344,10 @@ pub fn checkpoint(inst: &Instance, label: &str) -> Result<String> {
     // guest that answered the flush.
     if flush == Flush::Flushed
         && paused >= Duration::from_secs(1)
+        // A container's clock is this computer's.
+        && !crate::container::runs(inst)
         && let Some(command) = clock_advance_command(inst.os, paused)
-        && !ssh_within(inst, &command, FLUSH_LIMIT).is_some_and(|o| o.status.success())
+        && !ssh_within(inst, &command, patient(inst, FLUSH_LIMIT)).is_some_and(|o| o.status.success())
     {
         log!(
             "{}: could not move the guest's clock on after the pause",
@@ -2429,7 +2484,8 @@ const SETTLE_LIMIT: Duration = Duration::from_secs(60);
 ///   resume skips it, and a fresh disk clears the record;
 /// - in an x86apps guest, whether this run's CPU is in TSO mode (qemu::hardware_tso), so FEX
 ///   stops emulating x86 memory ordering only when that's safe. Every boot, since a snapshot
-///   or checkpoint may come from a run in the other mode.
+///   or checkpoint may come from a run in the other mode;
+/// - in a Linux guest, this computer's proxy and certificates (see `hostnet`).
 ///
 /// Best-effort: a step that fails stops no other. The error says which did (an unknown zone is
 /// ignored), or that the guest didn't answer within `limit`; asking again is harmless.
@@ -2444,7 +2500,12 @@ fn settle_guest(
     let zone = settling.zone.as_deref();
     let cmd = match inst.os {
         Os::Macos => macos_settle(ms, zone),
-        _ => windows_command(&windows_settle(ms, zone, settling.windows_zone.as_deref())),
+        _ => windows_command(&windows_settle(
+            ms,
+            zone,
+            settling.windows_zone.as_deref(),
+            &crate::hostnet::windows_command(),
+        )),
     };
     let mut ssh = Command::new("ssh");
     ssh.args(ssh_args(inst, &cmd)).stderr(Stdio::piped());
@@ -2510,6 +2571,7 @@ impl Settling {
         let failed: Vec<&str> = [
             (CLOCK_FAILED, "the clock"),
             (FEX_FAILED, "FEX's memory model"),
+            (NETWORK_FAILED, "this computer's proxy and certificates"),
         ]
         .into_iter()
         .filter(|(failed, _)| said_lines(&said).any(|l| l == *failed))
@@ -2530,15 +2592,24 @@ impl Settling {
     }
 }
 
-/// `ready` and `settle_guest` of a Linux guest in one SSH login, which on a busy computer takes
+/// `ready` and `settle_guest` of a Linux guest in one SSH login (`network` is
+/// `hostnet::command`), which on a busy computer takes
 /// longer than all it is for. None until the guest is ready; then, whether settling it worked.
 fn ready_and_settled(
     inst: &Instance,
     untouched: bool,
     limit: Duration,
+    network: &str,
+    booted: bool,
 ) -> Option<std::result::Result<(), String>> {
     let settling = Settling::new(inst, untouched);
-    let script = linux_settle(&linux_ready(), settling.zone.as_deref(), settling.fex);
+    let script = linux_settle(
+        &linux_ready(),
+        settling.zone.as_deref(),
+        settling.fex,
+        network,
+        booted.then_some(crate::hostnet::GIVEN),
+    );
     let mut ssh = Command::new("ssh");
     ssh.args(ssh_args(inst, &script)).stderr(Stdio::piped());
     // The guest asks for the time only once it is ready to set it: a login can take seconds, and
@@ -2562,6 +2633,11 @@ fn once_more(
 
 /// How long a guest may take to answer whether it is ready; and a Linux one, to be settled.
 const READY_LIMIT: Duration = Duration::from_secs(20);
+
+/// `limit`, and more for an emulated guest, where PowerShell alone can take 20 s to start.
+fn patient(inst: &Instance, limit: Duration) -> Duration {
+    limit * crate::container::patience(inst.os)
+}
 
 /// `READY_LIMIT`, and more the longer it takes: on a computer so busy that each login needs over
 /// 20 s, a guest that is ready would never be found to be.
@@ -2925,9 +3001,17 @@ pub fn list_json() -> Result<String> {
             })
         })
         .collect();
-    Ok(serde_json::to_string_pretty(
-        &json!({"instances": instances, "images": images}),
-    )?)
+    let mut all = json!({"instances": instances, "images": images});
+    if crate::container::wanted(Os::Ubuntu) {
+        all["containers"] = json!(
+            "this computer has no KVM. Ubuntu and Arch VMs run as containers: at full speed, but \
+             they share this computer's kernel, and checkpoints save the disk only. Windows and \
+             macOS VMs would run in software emulation, many times slower"
+        );
+    } else if crate::host::emulated() {
+        all["emulated"] = json!(EMULATED);
+    }
+    Ok(serde_json::to_string_pretty(&all)?)
 }
 
 pub fn list_table() -> Result<String> {
@@ -3638,6 +3722,7 @@ mod tests {
         let got = poll_ready(
             long,
             false,
+            1,
             |limit| {
                 assert!(limit >= Duration::from_secs(1), "{limit:?}");
                 greets += 1;
@@ -3659,6 +3744,7 @@ mod tests {
         let got = poll_ready(
             long,
             true,
+            1,
             |_| panic!("a resumed guest needs no greeting"),
             || Ok(true),
             || true,
@@ -3668,6 +3754,7 @@ mod tests {
         let got = poll_ready(
             long,
             true,
+            1,
             |_| {
                 greets += 1;
                 greets == 2
@@ -3691,11 +3778,11 @@ mod tests {
     #[test]
     fn waiting_for_a_guest_ends_with_its_qemu_its_timeout_or_its_error() {
         let long = Duration::from_secs(20);
-        let exited = poll_ready(long, false, |_| false, || Ok(true), || false);
+        let exited = poll_ready(long, false, 1, |_| false, || Ok(true), || false);
         assert_eq!(exited.unwrap(), Waited::Exited);
-        let late = poll_ready(Duration::ZERO, false, |_| false, || Ok(true), || true);
+        let late = poll_ready(Duration::ZERO, false, 1, |_| false, || Ok(true), || true);
         assert_eq!(late.unwrap(), Waited::TimedOut);
-        assert!(poll_ready(long, true, |_| true, || bail!("setup failed"), || true).is_err());
+        assert!(poll_ready(long, true, 1, |_| true, || bail!("setup failed"), || true).is_err());
     }
 
     #[test]
@@ -3728,10 +3815,14 @@ mod tests {
 
     #[test]
     fn readiness_checks_slow_down_as_the_wait_grows() {
-        let pause = |s| ready_pause(Duration::from_secs(s));
+        let pause = |s| ready_pause(Duration::from_secs(s), 1);
         assert_eq!(pause(0), Duration::from_millis(100));
         assert_eq!(pause(10), Duration::from_millis(250));
         assert_eq!(pause(2700), Duration::from_secs(2));
+        assert_eq!(
+            ready_pause(Duration::from_secs(400), 8),
+            Duration::from_secs(10)
+        );
     }
 
     #[test]
@@ -3763,7 +3854,7 @@ mod tests {
     #[test]
     fn a_ready_guest_gets_the_time_when_it_asks_and_no_earlier() {
         let script = |ready: &str| {
-            crate::guest::linux_settle(ready, None, None)
+            crate::guest::linux_settle(ready, None, None, "true", None)
                 .replace("sudo date -s", "echo date")
                 .replace(">/dev/null", "")
         };

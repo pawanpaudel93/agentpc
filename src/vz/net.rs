@@ -5,7 +5,7 @@
 //! as they do elsewhere.
 
 use std::fs::File;
-use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::os::unix::net::UnixDatagram;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -32,14 +32,27 @@ pub struct Config<'a> {
     pub log: File,
 }
 
+/// The other end of the network: what the VM's own card sends and gets frames through.
+enum Link {
+    /// QEMU's end of a socket pair.
+    Socket(UnixDatagram),
+    /// The network card of a guest that runs as a container (see `container`), whose own VNC
+    /// server answers on this port of the computer.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    Card(OwnedFd, u16),
+}
+
+/// The port of the VNC server in a container.
+pub const GUEST_VNC_PORT: u16 = 5900;
+
 /// The running network. It ends with this process: its shell kills it once `_alive` closes,
 /// however the process ended.
 pub struct Network {
     child: Child,
     _alive: ChildStdin,
     started: Instant,
-    /// QEMU's end of the socket pair, kept so another QEMU can take over (`revive`).
-    socket: UnixDatagram,
+    /// Kept so another QEMU can take over (`revive`).
+    link: Link,
     ssh_port: u16,
     offline: bool,
     monitor: PathBuf,
@@ -53,18 +66,27 @@ impl Network {
         for s in [&vm, &net] {
             buffers(s);
         }
-        let (child, alive) = launch(&config, &net)?;
-        let network = Self {
+        Ok((Self::over(config, Link::Socket(net))?, vm.into()))
+    }
+
+    /// Start it for a container's network card, with `vnc_port` leading to its VNC server.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn for_card(config: Config, vnc_port: u16, card: OwnedFd) -> Result<Self> {
+        Self::over(config, Link::Card(card, vnc_port))
+    }
+
+    fn over(config: Config, link: Link) -> Result<Self> {
+        let (child, alive) = launch(&config, &link)?;
+        Ok(Self {
             child,
             _alive: alive,
             started: Instant::now(),
-            socket: net,
+            link,
             ssh_port: config.ssh_port,
             offline: config.offline,
             monitor: config.monitor.to_path_buf(),
             log: config.log,
-        };
-        Ok((network, vm.into()))
+        })
     }
 
     /// Start it again if it has ended, on the same socket, so the VM only sees frames lost.
@@ -83,7 +105,7 @@ impl Network {
             monitor: &self.monitor,
             log: self.log.try_clone()?,
         };
-        (self.child, self._alive) = launch(&config, &self.socket)?;
+        (self.child, self._alive) = launch(&config, &self.link)?;
         self.started = Instant::now();
         Ok(true)
     }
@@ -93,8 +115,8 @@ impl Network {
     }
 }
 
-/// Run QEMU on `net`, in a shell that ends when it does; returns once its monitor answers.
-fn launch(config: &Config, net: &UnixDatagram) -> Result<(Child, ChildStdin)> {
+/// Run QEMU on `link`, in a shell that ends when it does; returns once its monitor answers.
+fn launch(config: &Config, link: &Link) -> Result<(Child, ChildStdin)> {
     let _ = std::fs::remove_file(config.monitor);
     // A subshell waits on stdin, which only this process holds open, then ends QEMU.
     let script = r#""$@" </dev/null & p=$!
@@ -106,11 +128,20 @@ exit "$s""#;
     let mut cmd = Command::new("/bin/sh");
     cmd.args(["-c", script, "agentpc-net"])
         .arg(qemu_bin()?)
-        .args(arguments(config.ssh_port, config.offline, config.monitor))
+        .args(arguments(
+            config.ssh_port,
+            config.offline,
+            config.monitor,
+            link,
+        ))
         .stdin(Stdio::piped())
         .stdout(config.log.try_clone()?)
         .stderr(config.log.try_clone()?);
-    let fd = net.as_raw_fd();
+    let fd = match link {
+        Link::Socket(s) => s.as_fd(),
+        Link::Card(card, _) => card.as_fd(),
+    }
+    .as_raw_fd();
     // SAFETY: only dup2 and fcntl, both async-signal-safe, between fork and exec.
     unsafe {
         cmd.pre_exec(move || {
@@ -158,7 +189,17 @@ impl Drop for Network {
     }
 }
 
-fn arguments(ssh_port: u16, offline: bool, monitor: &Path) -> Vec<String> {
+fn arguments(ssh_port: u16, offline: bool, monitor: &Path, link: &Link) -> Vec<String> {
+    let (frames, vnc) = match link {
+        Link::Socket(_) => (
+            format!("dgram,id=vm0,local.type=fd,local.str={FD}"),
+            String::new(),
+        ),
+        Link::Card(_, port) => (
+            format!("tap,id=vm0,fd={FD}"),
+            format!(",hostfwd=tcp:127.0.0.1:{port}-:{GUEST_VNC_PORT}"),
+        ),
+    };
     let restrict = if offline { ",restrict=on" } else { "" };
     [
         "-machine",
@@ -168,11 +209,11 @@ fn arguments(ssh_port: u16, offline: bool, monitor: &Path) -> Vec<String> {
         "-display",
         "none",
         "-netdev",
-        &format!("user,id=net0,hostfwd=tcp:127.0.0.1:{ssh_port}-:22{restrict}"),
+        &format!("user,id=net0,hostfwd=tcp:127.0.0.1:{ssh_port}-:22{vnc}{restrict}"),
         "-netdev",
         "hubport,id=hub-net,hubid=0,netdev=net0",
         "-netdev",
-        &format!("dgram,id=vm0,local.type=fd,local.str={FD}"),
+        &frames,
         "-netdev",
         "hubport,id=hub-vm,hubid=0,netdev=vm0",
         "-qmp",
@@ -348,8 +389,18 @@ mod tests {
 
     #[test]
     fn an_offline_network_is_restricted() {
-        let args = |offline| arguments(47001, offline, Path::new("/tmp/x")).join(" ");
-        assert!(args(true).contains("hostfwd=tcp:127.0.0.1:47001-:22,restrict=on"));
-        assert!(!args(false).contains("restrict"));
+        let args =
+            |offline, link: &Link| arguments(47001, offline, Path::new("/tmp/x"), link).join(" ");
+        let socket = Link::Socket(UnixDatagram::unbound().unwrap());
+        assert!(args(true, &socket).contains("hostfwd=tcp:127.0.0.1:47001-:22,restrict=on"));
+        assert!(!args(false, &socket).contains("restrict"));
+        // A container's screen is reached the same way as its SSH server.
+        let card = Link::Card(UnixDatagram::unbound().unwrap().into(), 47301);
+        let args = args(true, &card);
+        assert!(
+            args.contains(":22,hostfwd=tcp:127.0.0.1:47301-:5900,restrict=on"),
+            "{args}"
+        );
+        assert!(args.contains("tap,id=vm0,fd=3"), "{args}");
     }
 }

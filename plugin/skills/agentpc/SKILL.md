@@ -13,7 +13,7 @@ throwaway sandboxes.
 ## If the tools are missing
 
 If the agentpc tools (`list_vms`, `create_vm`, ...) aren't available, the `agentpc` binary isn't installed or isn't on `PATH`.
-Tell the user to install it (Apple Silicon Mac, or x86_64 or ARM64 Linux with KVM), then restart the session:
+Tell the user to install it (Apple Silicon Mac, or x86_64 or ARM64 Linux, fast only with KVM), then restart the session:
 
 ```sh
 curl -fsSL https://agentpc.pawanpaudel.com.np/install.sh | sh
@@ -40,9 +40,9 @@ setup file edited in place with its old date kept goes unnoticed, until the next
 | `create_vm(os, version?, name?, memory_gb?, cpus?, offline?, open_in_browser?, from_checkpoint?)` | New VM (`ubuntu`, `windows`, `macos`, `arch` or `t3os`, optionally a version such as `22.04`, `x86apps` or `22.04-x86apps`; x86apps is for 22.04 and 24.04 only); returns when the desktop is ready. `name`: up to 64 letters, digits, `.` `-` `_`; retrying with the same `name` and image in the same session returns the VM already made (booting it if stopped). `memory_gb` 2–64, `cpus` 1–16 (default 4); macos needs at least 4 GB and 2. `offline: true` cuts it off from the internet and this Mac. `open_in_browser: true` opens the ready VM’s viewer in the Mac’s default browser (default false; not a saved VM setting). A browser-launch failure warns without failing creation. `from_checkpoint: "<vm>/<label>"` makes a new, independent VM from that checkpoint's disk (the source may be running or stopped; `os` may then be omitted, and `os`/`version`, if given, must be the source's image): it boots cold (~15 s Ubuntu and Arch, ~25 s Windows), so `memory_gb`/`cpus` are free; the checkpoint's memory, port forwards, owner, `offline` and job records are not carried over (`list_jobs` starts empty), and deleting the source or the checkpoint later doesn't affect it. Retrying with the same `name` and `from_checkpoint` returns the VM already made. Errors before any work: `invalid_checkpoint_ref`, `no_such_vm`, `no_such_checkpoint`, `image_mismatch`. |
 | `start_vm` / `stop_vm` | Boot a stopped VM / shut one down |
 | `reset_vm(name)` | Discard all changes: back to a clean install |
-| `checkpoint_vm(name, label)` / `restore_vm(name, label)` / `delete_checkpoint(name, label)` | Save the VM's disk and memory; go back to that state in seconds; or drop one checkpoint. On a running VM the guest first writes its pending data to disk (at most ~10 s; if that fails the reply says "not flushed" and the checkpoint is still saved). `create_vm(from_checkpoint)` starts new VMs from a checkpoint |
+| `checkpoint_vm(name, label)` / `restore_vm(name, label)` / `delete_checkpoint(name, label)` | Save the VM's disk and memory; go back to that state in seconds; or drop one checkpoint. On a running VM the guest first writes its pending data to disk (at most ~10 s, or ~80 s on Windows without KVM; if that fails the reply says "not flushed" and the checkpoint is still saved). `create_vm(from_checkpoint)` starts new VMs from a checkpoint |
 | `delete_vm(name)` | Delete a VM with its disk and checkpoints |
-| `take_screenshot(name, save_to?)` | PNG screenshot; works even while booting or hung. `save_to` also writes it to a Mac path |
+| `take_screenshot(name, save_to?)` | PNG screenshot; works even while booting or hung (a container's only while its desktop is up; else `read_vm_log`). `save_to` also writes it to a Mac path |
 | `run_command(name, command, timeout?, background?)` | Shell command: PowerShell on Windows, bash on macOS, Ubuntu and Arch. Returns typed `structuredContent` (`state`, `exit_code`, `stdout`, `stderr`, `timed_out`, `termination_confirmed`, `effect_unknown`, `job_id`, ...) plus the readable `exit code: N` text; each stream is trimmed to its first and last 10,000 characters. At a foreground run's `timeout` (default 120 s) agentpc attempts to stop it and returns its partial output, and the reply says whether the stop was confirmed; `background: true` (servers, long jobs) returns a job id to poll with `get_job_status`. See "Running commands" |
 | `get_job_status(name, id, tail_lines?, wait_seconds?, cursor?)` | Job state (queued, running, exited with its code, stopped, ended without an exit code, or missing) plus its log, typed. `wait_seconds` (0 by default, at most 30) waits without ever stopping the job; `cursor` reads the log incrementally. Also takes a foreground run's `job_id`. See "Watching jobs" |
 | `list_jobs(name, limit?, cursor?)` | Find jobs again when their id was lost (a cancelled or disconnected `run_command`): the VM's job records, newest id first, metadata only, never a command or output. `limit` 1 to 100 (default 20); `next_cursor` continues. Read-only. See "Finding jobs again" |
@@ -189,7 +189,7 @@ and is read-only.
   VM's process list) answers `expected_status` (default 200). `path` and `expected_status` are HTTP-only
   and refused with `tcp`. Redirects are not followed; no body, header or guest text is returned.
 - `timeout_seconds` is 1 to 120 (default 30) and bounds the waiting, not the wall clock: a call can run
-  about 5 s past it, so with a short client timeout use a shorter one and call again.
+  about 5 s past it (on Windows without KVM, up to about 25 s), so with a short client timeout use a shorter one and call again.
 - The result has `state` (`ready`, `timed_out`, `job_failed`, `cancelled`, `error`), the last `tcp`
   (`accepted`, `refused`, `timed_out`, `failed`, `unsupported`) or `http_outcome` (`status_matched`,
   `redirect`, `status_mismatched`, `no_response`, `malformed`) with `http_status`, `attempts`, `waited_ms`
@@ -320,13 +320,22 @@ pinned driver's schema). Tools that act still go through `use_desktop_tool`.
 - **Windows Update is disabled** in the image, which breaks DISM/`Add-WindowsCapability` optional
   features (.NET 3.5, RSAT, language packs). Re-enable temporarily:
   `Set-Service wuauserv -StartupType Manual; Start-Service wuauserv`, then set it back to `Disabled`.
-- **Defender real-time protection is on** (only SmartScreen is disabled) and may quarantine freshly
+- **Defender real-time protection is on** (only SmartScreen is disabled; an image built without KVM usually has it off) and may quarantine freshly
   built or unsigned test binaries. Exclude a path: `Add-MpPreference -ExclusionPath C:\work`
   (Tamper Protection can block `Set-MpPreference -DisableRealtimeMonitoring $true`).
 - **x64 apps run, slower.** Windows is ARM64; x64 and x86 programs (installers, desktop apps,
   CLIs) run through Windows' built-in Prism emulation, roughly 2–4× slower than native. x64
   drivers, kernel-mode software and anti-cheat don't. Prefer an ARM64 build when one exists.
-- **Proxy / corporate CA.** The guest inherits no Mac proxy; set `HTTP(S)_PROXY` inside it and
+- **No KVM (most cloud machines).** With a `containers` note in `list_vms`, Ubuntu and Arch VMs run as
+  containers: at full speed, but they share the computer's kernel (no kernel modules, not for hostile
+  programs), and `checkpoint_vm` copies their disk only, so `restore_vm` starts them anew. Windows and macOS VMs there,
+  and all with an `emulated` note, run in software emulation, many times slower: give commands longer
+  timeouts or run them in the background, wait longer for windows, and make few VMs. On Windows there, `launch_app` may give up on a name:
+  pass the program's `path` (`C:\Windows\System32\notepad.exe`) instead, and find its window with
+  `list_windows` without a `pid`, as such a program may hand over to another process. (Needs an agentpc
+  newer than 0.2.2; older ones refuse to start VMs there.)
+- **Proxy / corporate CA.** On a Linux host, Ubuntu, Arch and Windows guests get its proxy (`https_proxy`, …) and added
+  certificates at each start (agentpc newer than 0.2.2). macOS guests, and all on a Mac, inherit no proxy; set `HTTP(S)_PROXY` inside it and
   import a corporate root with `Import-Certificate` (Windows), `update-ca-certificates` (Ubuntu),
   `sudo trust anchor --store <cert>` (Arch) or `sudo security add-trusted-cert -d -r trustRoot -k
   /Library/Keychains/System.keychain <cert>` (macOS, in a Terminal on its desktop: its password dialog
@@ -346,6 +355,8 @@ pinned driver's schema). Tools that act still go through `use_desktop_tool`.
   action, so a retry with it set can open another tab.
 - To test untrusted software or offline behaviour, `create_vm` with `offline: true`: no internet
   and no access to the Mac, while `run_command`, files, desktop tools and `forward_port` work.
+  Not for untrusted software where `list_vms` has a `containers` note: those VMs share the
+  computer's kernel.
 - For a heavy build, `create_vm` accepts `memory_gb` and `cpus`; a non-default size boots
   cold (~25 s Windows, ~15 s Ubuntu and Arch) instead of resuming in seconds.
 - To set something up once and start many VMs from it: set up your VM, `checkpoint_vm` it,
@@ -395,7 +406,7 @@ pinned driver's schema). Tools that act still go through `use_desktop_tool`.
   create downloads the image, or builds it locally (~8 min Ubuntu, ~10 min Arch) if the
   download fails.
 - Windows images can't be downloaded. If `list_vms` shows no Windows image, ask the user to
-  build one once (~12 min) and don't start it yourself:
+  build one once (~14 min) and don't start it yourself:
   `agentpc image build windows` (downloads the official ISO from Microsoft, 7.3 GB). Other
   versions: `windows-11-24h2`, `windows-11-23h2` (on x86_64 Linux with `--iso <path>`). Pass `version` (e.g. `"11-24h2"`) when the
   Windows release matters; without it you get 25H2, or the newest Windows 11 image installed.

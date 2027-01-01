@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
 use crate::host::Arch;
@@ -231,7 +231,9 @@ const UBUNTU_X86_APPS: &str = include_str!("../guests/ubuntu/x86apps.sh");
 const ARCH_X86_APPS: &str = include_str!("../guests/arch/x86apps.sh");
 const UBUNTU_T3OS: &str = include_str!("../guests/ubuntu/t3os.sh");
 const FEX_PATCH: &str = include_str!("../guests/ubuntu/fex.patch");
+const WIN_FILL: &str = include_str!("../guests/windows/fill.cmd");
 const WIN_PREPARE: &str = include_str!("../guests/windows/prepare.ps1");
+const WIN_NATIVE: &str = include_str!("../guests/windows/native.ps1");
 /// Helpers the Linux guest scripts install (`guests/helpers/`), uploaded to
 /// /tmp/agentpc-helpers before they run. Kept as files so CI can test them without a VM.
 const LINUX_HELPERS: &[(&str, &str)] = &[
@@ -431,10 +433,13 @@ pub(crate) fn build_locked(image: &Image, iso: Option<PathBuf>) -> Result<()> {
     info.built = crate::instance::local_date();
     info.base_setup = base_setup_id(image);
     // `prepare_guest` ran on this very disk, so it needs no `bake_base`. Windows still gets one:
-    // its installer VM had another display device than its VMs.
-    if os == Os::Ubuntu {
+    // its installer VM had another display device than its VMs, so the first boot of each would
+    // install that. In emulation the extra boot costs more than it could ever save.
+    if os == Os::Ubuntu || (os == Os::Windows && crate::host::emulated()) {
+        info.container = crate::container::wanted(os);
         info.base_guest_scripts = guest_scripts_id(image);
     }
+    crate::hostnet::take_back(&guard.inst)?;
     promote_image(&guard.inst)?;
     // The image disk is written and the build VM removed; snapshot_locked guards its own VM.
     guard.keep();
@@ -465,7 +470,9 @@ pub fn snapshot(image: &Image) -> Result<()> {
 /// from too (see `boots_from_snapshot`). An image that doesn't say what it was baked with gets
 /// one.
 pub(crate) fn snapshot_downloaded(image: &Image) -> Result<()> {
-    if read_info(image).is_some_and(|i| !i.base_guest_scripts.is_empty()) {
+    let baked = read_info(image).is_some_and(|i| !i.base_guest_scripts.is_empty());
+    // A container starts from the image's disk.
+    if baked && !crate::container::wanted(image.os) {
         prepare_snapshot(image)?;
         capture(image)
     } else {
@@ -520,9 +527,12 @@ pub(crate) fn write_t3os_for_push(image: &Image, to: &Path) -> Result<()> {
          apt-get -o DPkg::Lock::Timeout=300 remove -y -q --allow-change-held-packages google-chrome-stable >/dev/null\n\
          rm -rf .local/bin/claude .local/share/claude .local/state/claude .cache/claude \
          .local/bin/t3 .t3/runtime .cache/t3code .cache/ms-playwright\n\
-         sync\nfstrim /\n",
+         # A container's is run for it once it has ended (`container`).\n\
+         sync\n[ -d /run/agentpc ] || fstrim /\n",
         "push",
     )?;
+    // Nothing in there should have needed this computer's settings, but nobody else may get them.
+    crate::hostnet::take_back(inst)?;
     qemu::stop(inst)?;
     compress(&inst.disk(), to)?;
     std::fs::remove_dir_all(&inst.dir)?;
@@ -558,7 +568,11 @@ fn bake_base(image: &Image) -> Result<()> {
     log!("booting {image} to apply this agentpc's guest setup to its disk");
     qemu::start(inst, &[])?;
     wait_ready(inst, Duration::from_secs(image.os.boot_timeout()))?;
+    crate::hostnet::lend(inst)?;
     prepare_guest(inst)?;
+    let fresh = guest_info(inst)?;
+    check_desktop_server(image, &fresh.desktop_server)?;
+    crate::hostnet::take_back(inst)?;
     qemu::stop(inst)?;
     let (disk, vars) = (image.disk(), image.vars());
     wait_for_space(
@@ -575,6 +589,8 @@ fn bake_base(image: &Image) -> Result<()> {
     promote_files(&disk_tmp, &vars_tmp, &disk, &vars, &image.snapshot_files())?;
     // Recorded only once the baked disk is in place: an interrupted bake bakes again.
     let mut info = read_info(image).unwrap_or_default();
+    info.refresh(fresh);
+    info.container = crate::container::wanted(image.os);
     info.base_guest_scripts = guest_scripts_id(image);
     write_info(image, &info)?;
     std::fs::remove_dir_all(&inst.dir)?;
@@ -585,6 +601,13 @@ fn bake_base(image: &Image) -> Result<()> {
 /// Whether the base disk already has this agentpc's guest setup (see `bake_base`).
 fn base_is_baked(image: &Image) -> bool {
     read_info(image).is_some_and(|i| baked_with(&i, &guest_scripts_id(image)))
+        && !lacks_container_setup(image)
+}
+
+/// Whether VMs of `image` start as containers here, but it was made where they didn't. They would
+/// each install what is missing.
+pub(crate) fn lacks_container_setup(image: &Image) -> bool {
+    crate::container::wanted(image.os) && !read_info(image).is_some_and(|i| i.container)
 }
 
 /// An image info's base was baked with guest setup `id` (never when it doesn't say).
@@ -619,6 +642,13 @@ pub(crate) fn snapshot_locked(image: &Image) -> Result<()> {
         log!("{image}'s base disk already has this agentpc's guest setup");
     } else {
         bake_base(image)?;
+    }
+    if crate::container::wanted(image.os) {
+        // There is no memory to save: its VMs start from the disk, which has it all now.
+        image.remove_snapshot();
+        let mut info = read_info(image).unwrap_or_default();
+        info.guest_scripts = info.base_guest_scripts.clone();
+        return write_info(image, &info);
     }
     capture(image)
 }
@@ -671,6 +701,8 @@ fn capture(image: &Image) -> Result<()> {
         .flatten();
     qemu::start(inst, &[])?;
     let took = wait_ready(inst, Duration::from_secs(os.boot_timeout()))?;
+    // Stays in the snapshot, which never leaves this computer, so that VMs start with it.
+    crate::hostnet::lend(inst)?;
     prepare_guest(inst)?;
     // Let post-logon startup finish so clones don't all redo it after resuming.
     let settle = match os {
@@ -683,17 +715,12 @@ fn capture(image: &Image) -> Result<()> {
     let fresh = guest_info(inst)?;
     check_desktop_server(image, &fresh.desktop_server)?;
     let mut info = read_info(image).unwrap_or_default();
-    if info.base.is_empty() {
-        info.base = fresh.base;
-    }
-    info.os = fresh.os;
-    info.version = fresh.version;
-    info.version_id = fresh.version_id;
-    info.arch = fresh.arch;
-    info.agentpc = fresh.agentpc;
-    info.desktop_server = fresh.desktop_server;
+    info.refresh(fresh);
     info.guest_scripts = guest_scripts_id(image);
     std::thread::sleep(Duration::from_secs(settle));
+    if crate::container::emulated(os) {
+        wait_quiet(inst, Duration::from_secs(settle) * crate::host::patience());
+    }
     if os == Os::Macos && crate::macos::setup_assistant_runs(inst)? {
         bail!(
             "the {image} image opens Setup Assistant over its desktop at login, and so will every \
@@ -800,6 +827,27 @@ fn capture(image: &Image) -> Result<()> {
     crate::mapped::derive_for_image(image);
     Ok(())
 }
+
+/// Wait up to `limit` until an emulated guest has little left to do: what its startup still does,
+/// for minutes, every VM resumed from its snapshot would do again.
+fn wait_quiet(inst: &Instance, limit: Duration) {
+    const LOOK: Duration = Duration::from_secs(10);
+    let busy = || crate::host::cpu_time(inst.pid()?);
+    let deadline = std::time::Instant::now() + limit;
+    let mut before = busy();
+    while std::time::Instant::now() < deadline {
+        std::thread::sleep(LOOK);
+        let now = busy();
+        match (before, now) {
+            (Some(a), Some(b)) if b.saturating_sub(a) > QUIET * LOOK.as_secs() as u32 => {}
+            _ => return,
+        }
+        before = now;
+    }
+}
+
+/// How long an idle emulated guest keeps processors busy, at most, in each second.
+const QUIET: Duration = Duration::from_millis(500);
 
 /// The machine-type sidecar `qemu::save_state` writes next to its state.
 fn machine_file(state: &Path) -> PathBuf {
@@ -948,6 +996,11 @@ fn has_compressed_clusters(disk: &Path) -> bool {
         .is_none_or(|v| v["compressed-clusters"].as_u64().unwrap_or(0) > 0)
 }
 
+/// `qemu-img create` options for a disk that a Linux guest's build works on. QEMU only drops what
+/// fstrim gives back in whole clusters, so with the usual 64 KB ones a small file that was deleted
+/// can stay readable in the image. These are as small as the guest's own blocks.
+const BUILD_DISK: &str = "cluster_size=4k";
+
 /// Give a scratch VM a disk on top of `image`'s (a qcow2 overlay) and a copy of its vars.
 fn clone_image(inst: &Instance, image: &Image) -> Result<()> {
     if image.os.in_vz() {
@@ -968,6 +1021,12 @@ fn clone_image(inst: &Instance, image: &Image) -> Result<()> {
             &format!("../../images/{image}.qcow2"),
             "-F",
             "qcow2",
+            "-o",
+            if image.os.is_linux() {
+                BUILD_DISK
+            } else {
+                "cluster_size=64k"
+            },
             &inst.disk().to_string_lossy(),
         ],
     )?;
@@ -1005,21 +1064,28 @@ fn build_arch(image: &Image, name: &str) -> Result<()> {
             "-q",
             "-f",
             "qcow2",
+            "-o",
+            BUILD_DISK,
             &target.to_string_lossy(),
             "40G",
         ],
     )?;
     // Added after the helper's own virtio disk (vda), so the guest sees it as /dev/vdb.
-    qemu::start(
-        inst,
-        &[
-            "-drive".into(),
-            format!(
-                "file={},if=virtio,format=qcow2,discard=unmap",
-                target.display()
-            ),
-        ],
-    )?;
+    let contained = crate::container::wanted(inst.os);
+    if contained {
+        qemu::start_container(inst, Some(&target))?;
+    } else {
+        qemu::start(
+            inst,
+            &[
+                "-drive".into(),
+                format!(
+                    "file={},if=virtio,format=qcow2,discard=unmap",
+                    target.display()
+                ),
+            ],
+        )?;
+    }
     // The x86 part comes at the snapshot, from prepare_guest.
     let minutes = if image.x86_apps() { 10 } else { 6 };
     log!(
@@ -1028,8 +1094,13 @@ fn build_arch(image: &Image, name: &str) -> Result<()> {
     );
     let took = wait_ready(inst, Duration::from_secs(Os::Ubuntu.boot_timeout()))?;
     log!("{} ready in {}s", inst.name, took.as_secs());
+    crate::hostnet::lend(inst)?;
     let script = inst.dir.join("build.sh");
-    std::fs::write(&script, arch_build(Arch::HOST))?;
+    let mut text = crate::hostnet::in_arch_build(&arch_build(Arch::HOST))?;
+    if contained {
+        text = crate::container::arch_build(&text)?;
+    }
+    std::fs::write(&script, text)?;
     crate::ops::upload(inst, &script, "/tmp/agentpc-arch-build.sh")?;
     let cached = seed_alarm_cache(inst)?;
     let tarball = run_arch_build(inst)?;
@@ -1255,7 +1326,15 @@ fn prepare_scripts(inst: &Instance) -> Result<()> {
         run_guest_script(inst, script, "x86apps")?;
     }
     log!("applying agent defaults to {}", inst.os);
-    run_guest_script(inst, &prepare_script(inst.os), "prepare")?;
+    let mut script = prepare_script(inst.os);
+    if inst.os == Os::Windows {
+        script = windows_prepare_here(&script);
+    }
+    run_guest_script(inst, &script, "prepare")?;
+    if inst.os == Os::Windows {
+        log!("compiling PowerShell for this Windows");
+        run_guest_script(inst, WIN_NATIVE, "native")?;
+    }
     if inst.image.t3os() {
         log!("setting up t3os (the first time it downloads its tools: 10+ min)");
         run_guest_script(inst, UBUNTU_T3OS, "t3os")?;
@@ -1343,6 +1422,24 @@ pub struct ImageInfo {
     /// already baked with this agentpc's guest setup isn't baked again.
     #[serde(default)]
     pub base_guest_scripts: String,
+    /// The base disk was baked in a container, so it has what one needs (see `container`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub container: bool,
+}
+
+impl ImageInfo {
+    /// Take what a guest of the image reports now; what only its build knows stays.
+    fn refresh(&mut self, fresh: ImageInfo) {
+        if self.base.is_empty() {
+            self.base = fresh.base;
+        }
+        self.os = fresh.os;
+        self.version = fresh.version;
+        self.version_id = fresh.version_id;
+        self.arch = fresh.arch;
+        self.agentpc = fresh.agentpc;
+        self.desktop_server = fresh.desktop_server;
+    }
 }
 
 /// A fingerprint of the scripts a snapshot runs in an image's guest (`prepare.*`, `x86apps.sh`
@@ -1365,6 +1462,9 @@ pub fn guest_scripts_id(image: &Image) -> String {
         }
     }
     h.update(prepare_script(image.os));
+    if image.os == Os::Windows {
+        h.update(WIN_NATIVE);
+    }
     h.finalize()[..8]
         .iter()
         .map(|b| format!("{b:02x}"))
@@ -1645,6 +1745,7 @@ echo "server=$(/Applications/CuaDriver.app/Contents/MacOS/cua-driver --version 2
         built: String::new(),
         agentpc: env!("CARGO_PKG_VERSION").into(),
         desktop_server,
+        container: false,
         iso_sha256: None,
         pulled_from: None,
         guest_scripts: guest_scripts_id(&inst.image),
@@ -2100,18 +2201,42 @@ fn download_windows_iso(w: &WinIso) -> Result<PathBuf> {
 fn build_windows(inst: &Instance, iso: &Path) -> Result<()> {
     let iso = std::fs::canonicalize(iso)?;
     let setup = inst.dir.join("setup.img");
-    windows_setup_img(&setup)?;
-    run(
-        "qemu-img",
-        &[
-            "create",
-            "-q",
-            "-f",
-            "qcow2",
-            &inst.disk().to_string_lossy(),
-            "64G",
-        ],
-    )?;
+    if crate::host::emulated() {
+        // First, as it downloads things: that failing says nothing about the disk.
+        windows_setup_img(&setup, true)?;
+        blank_disk(inst)?;
+        log!("copying Windows' files to its disk");
+        let why = match crate::wim::fill(inst, &iso) {
+            Ok(()) => match install_windows(inst, &iso, &setup, true) {
+                // fill.cmd shuts the VM down if it can't go on.
+                Err(e) if !inst.running() => format!("Windows can't be started from them ({e:#})"),
+                done => return done,
+            },
+            Err(e) => format!("{e:#}"),
+        };
+        log!("Windows Setup will copy them, which takes over an hour longer: {why}");
+    }
+    windows_setup_img(&setup, false)?;
+    blank_disk(inst)?;
+    install_windows(inst, &iso, &setup, false)
+}
+
+fn blank_disk(inst: &Instance) -> Result<()> {
+    let disk = inst.disk();
+    let args = [
+        "create",
+        "-q",
+        "-f",
+        "qcow2",
+        &disk.to_string_lossy(),
+        "64G",
+    ];
+    run("qemu-img", &args)
+}
+
+/// Install Windows from `iso`; what its Setup reads besides is in `setup`. If the disk is
+/// `filled` (see `wim`), only what is left to do.
+fn install_windows(inst: &Instance, iso: &Path, setup: &Path, filled: bool) -> Result<()> {
     qemu::create_vars(&inst.vars())?;
     let extra = vec![
         "-drive".to_string(),
@@ -2128,9 +2253,19 @@ fn build_windows(inst: &Instance, iso: &Path) -> Result<()> {
     ];
     qemu::start_windows_installer(inst, &extra)?;
     answer_cd_prompt(inst);
-    log!("installing Windows (~12 min)");
+    if crate::host::emulated() {
+        log!(
+            "installing Windows in software emulation, as there is no KVM: this takes {}",
+            if filled { "about an hour" } else { "hours" }
+        );
+    } else {
+        log!("installing Windows (~14 min)");
+    }
     // Under nested virtualization an install can take over 90 minutes.
-    let took = wait_ready(inst, Duration::from_secs(3 * 3600))?;
+    let took = wait_ready(
+        inst,
+        Duration::from_secs(3 * 3600) * crate::host::patience(),
+    )?;
     log!("{} ready in {}s", inst.name, took.as_secs());
     Ok(())
 }
@@ -2147,7 +2282,7 @@ fn answer_cd_prompt(inst: &Instance) {
                 .any(|l| l.contains("BdsDxe: starting") && l.contains("USB"))
         })
     };
-    for _ in 0..120 {
+    for _ in 0..120 * crate::host::patience() {
         if started() {
             break;
         }
@@ -2255,13 +2390,20 @@ fn virtio_drivers() -> Result<PathBuf> {
 }
 
 /// What Windows Setup reads next to the ISO, by path: the answer file, the drivers it needs to
-/// see the virtio disk and network, and the first-logon payload.
-fn windows_setup_files() -> Result<Vec<(String, Vec<u8>)>> {
+/// see the virtio disk and network, and the first-logon payload. If its disk is `filled` (see
+/// `wim`), also what has it start that.
+fn windows_setup_files(filled: bool) -> Result<Vec<(String, Vec<u8>)>> {
     let drivers = virtio_drivers()?;
-    let mut files = vec![(
-        "Autounattend.xml".to_string(),
-        windows_answers(Arch::HOST).into_bytes(),
-    )];
+    let mut answers = windows_answers(Arch::HOST);
+    let mut files = vec![];
+    if filled {
+        answers = start_filled(&answers)?;
+        files.push((
+            "fill.cmd".to_string(),
+            WIN_FILL.replace('\n', "\r\n").into(),
+        ));
+    }
+    files.push(("Autounattend.xml".to_string(), answers.into_bytes()));
     for name in VIRTIO_DRIVERS {
         let src = drivers.join(name).join(virtio(Arch::HOST).folder);
         for e in std::fs::read_dir(&src).with_context(|| format!("read {}", src.display()))? {
@@ -2283,8 +2425,29 @@ fn windows_setup_files() -> Result<Vec<(String, Vec<u8>)>> {
         "$OEM$/$$/Setup/Scripts/SetupComplete.cmd".into(),
         WIN_SETUP_COMPLETE.into(),
     ));
+    let network = crate::hostnet::windows_first_logon();
+    // Not on a Mac or an ARM64 Linux computer with KVM, where no image was built this way yet.
+    let ssh_server = if crate::host::emulated() {
+        Some(windows_ssh_server()?)
+    } else if Arch::HOST == Arch::X86_64 {
+        windows_ssh_server()
+            .inspect_err(|e| log!("{e:#}; Windows Update installs its SSH server instead (slow)"))
+            .ok()
+    } else {
+        None
+    };
     for (name, body) in windows_oem(Arch::HOST) {
+        let body = match name {
+            "setup.ps1" => windows_setup_here(&body, network.is_some(), ssh_server.is_some())?,
+            _ => body,
+        };
         files.push((format!("$OEM$/$1/OEM/{name}"), body.into_bytes()));
+    }
+    if let Some(script) = network {
+        files.push(("$OEM$/$1/OEM/host-network.ps1".into(), script.into_bytes()));
+    }
+    if let Some(archive) = ssh_server {
+        files.push(("$OEM$/$1/OEM/OpenSSH.zip".into(), std::fs::read(archive)?));
     }
     files.push((
         "$OEM$/$1/OEM/authorized_keys".into(),
@@ -2293,9 +2456,130 @@ fn windows_setup_files() -> Result<Vec<(String, Vec<u8>)>> {
     Ok(files)
 }
 
+/// Microsoft's OpenSSH for Windows, downloaded once into the cache. Windows Update, where it comes from
+/// otherwise, needs 10 minutes for it, and refuses a proxy that signs with a certificate of its own.
+fn windows_ssh_server() -> Result<PathBuf> {
+    const VERSION: &str = "v9.5.0.0p1-Beta";
+    let (file, sha256) = match Arch::HOST {
+        Arch::Arm64 => (
+            "OpenSSH-ARM64.zip",
+            "e6a7e39266485eb98ce5396c61a9931e7826502c71bf5234dfdda5bee3882f23",
+        ),
+        Arch::X86_64 => (
+            "OpenSSH-Win64.zip",
+            "bd48fe985d400402c278c485db20e6a82bc4c7f7d8e0ef5a81128f523096530c",
+        ),
+    };
+    let archive = cache_dir().join(format!("{VERSION}-{file}"));
+    let _lock = crate::instance::lock(
+        &cache_dir().join(".openssh.lock"),
+        Some("waiting for another build's OpenSSH download"),
+    )?;
+    if archive.exists() && sha256_file(&archive)? == sha256 {
+        return Ok(archive);
+    }
+    log!("downloading OpenSSH for Windows");
+    let part = archive.with_extension("part");
+    run(
+        "curl",
+        &[
+            "-fsSL",
+            "--retry",
+            "3",
+            "--connect-timeout",
+            "30",
+            "--speed-limit",
+            "1024",
+            "--speed-time",
+            "120",
+            "-o",
+            &part.to_string_lossy(),
+            &format!(
+                "https://github.com/PowerShell/Win32-OpenSSH/releases/download/{VERSION}/{file}"
+            ),
+        ],
+    )?;
+    ensure!(
+        sha256_file(&part)? == sha256,
+        "OpenSSH for Windows: checksum mismatch"
+    );
+    std::fs::rename(&part, &archive)?;
+    Ok(archive)
+}
+
+/// `setup.ps1` for a build on this computer: one that first takes its `network` settings, or finds
+/// its `ssh_server` in C:\OEM. Not in the file itself, which would mark every existing image outdated.
+fn windows_setup_here(script: &str, network: bool, ssh_server: bool) -> Result<String> {
+    const FIRST: &str = "# Cosmetic: a machine-wide policy";
+    const SSH: &str =
+        "    Add-WindowsCapability -Online -Name OpenSSH.Server~~~~0.0.1.0 | Out-Null\n";
+    ensure!(
+        script.contains(FIRST) && script.contains(SSH),
+        "the Windows setup has another form"
+    );
+    let mut script = script.to_string();
+    if network {
+        let take = "Invoke-Critical 'the network settings of the computer agentpc runs on' {\n    \
+                    & C:\\OEM\\host-network.ps1\n    \
+                    Remove-Item C:\\OEM\\host-network.ps1\n}\n\n";
+        script = script.replacen(FIRST, &format!("{take}{FIRST}"), 1);
+    }
+    if ssh_server {
+        let install = r#"    tar.exe -xf C:\OEM\OpenSSH.zip -C $env:ProgramFiles
+    Assert-Exit 'unpacking OpenSSH'
+    Remove-Item C:\OEM\OpenSSH.zip
+    Get-Item "$env:ProgramFiles\OpenSSH-*" | Rename-Item -NewName OpenSSH
+    & "$env:ProgramFiles\OpenSSH\install-sshd.ps1"
+    New-Item -Path 'HKLM:\SOFTWARE\OpenSSH' -Force | Out-Null
+"#;
+        script = script.replacen(SSH, install, 1);
+    }
+    Ok(script)
+}
+
+/// `prepare.ps1`, which checks the SSH server's settings with the one that runs: `windows_ssh_server`
+/// isn't where Windows' own is.
+fn windows_prepare_here(script: &str) -> String {
+    script.replace(
+        r#""$env:windir\System32\OpenSSH\sshd.exe""#,
+        r#"(Get-CimInstance Win32_Service -Filter "Name='sshd'").PathName.Trim('"')"#,
+    )
+}
+
+/// The answer file whose first command in Windows PE starts the Windows that is on the disk. No
+/// other follows if it works.
+fn start_filled(answers: &str) -> Result<String> {
+    const FIRST: &str = "reg.exe add \"HKLM\\SYSTEM\\Setup\\LabConfig\" /v BypassTPMCheck";
+    let at = answers
+        .find(FIRST)
+        .context("the answer file has no first command")?;
+    let command = "<Order>1</Order>\n          <Path>cmd.exe /c for %d in (C D E F G H I J) do \
+                   if exist %d:\\fill.cmd call %d:\\fill.cmd</Path>\n        \
+                   </RunSynchronousCommand>\n        \
+                   <RunSynchronousCommand wcm:action=\"add\">\n          ";
+    let (before, after) = answers.split_at(at);
+    let start = before
+        .rfind("<Order>1</Order>")
+        .context("the answer file's first command has no number")?;
+    // Commands run by number: the others move one on.
+    let end = after.find("</RunSynchronous>").context("no last command")?;
+    let mut others = format!("{}{}", &before[start..], &after[..end]);
+    for n in (1..=others.matches("<Order>").count()).rev() {
+        others = others.replace(
+            &format!("<Order>{n}</Order>"),
+            &format!("<Order>{}</Order>", n + 1),
+        );
+    }
+    Ok(format!(
+        "{}{command}{others}{}",
+        &before[..start],
+        &after[end..]
+    ))
+}
+
 /// Write setup.img, the FAT disk Windows Setup reads next to the ISO.
-fn windows_setup_img(img: &Path) -> Result<()> {
-    let files = windows_setup_files()?;
+fn windows_setup_img(img: &Path, filled: bool) -> Result<()> {
+    let files = windows_setup_files(filled)?;
     if !crate::host::MACOS {
         return fat_disk(img, "SETUP", 64 << 20, &files).context("write the Windows setup disk");
     }
@@ -2367,7 +2651,12 @@ fn windows_setup_img(img: &Path) -> Result<()> {
 
 /// Write `img`, a FAT disk of `size` bytes named `label` holding `files` by path: a setup disk
 /// made without the operating system's own tools.
-fn fat_disk(img: &Path, label: &str, size: usize, files: &[(String, Vec<u8>)]) -> Result<()> {
+pub(crate) fn fat_disk(
+    img: &Path,
+    label: &str,
+    size: usize,
+    files: &[(String, Vec<u8>)],
+) -> Result<()> {
     use std::io::Write;
     let mut name = [b' '; 11];
     name[..label.len()].copy_from_slice(label.as_bytes());
@@ -2427,12 +2716,25 @@ pub(crate) fn fix_dot_entries(disk: &mut [u8]) {
 
 /// Write the disk cloud-init reads Ubuntu's first-boot setup from. It looks for the name `cidata`
 /// on an ISO or a FAT disk.
-fn ubuntu_seed(inst: &Instance, user_data: &str) -> Result<PathBuf> {
+/// `network`, for a Linux computer only, is a script beside them: cloud-init keeps a copy of the
+/// user data in the image, where this must not be.
+fn ubuntu_seed(inst: &Instance, user_data: &str, network: Option<&str>) -> Result<PathBuf> {
     let meta_data = "instance-id: ubuntu-agent\nlocal-hostname: ubuntu-agent\n";
+    if crate::container::wanted(inst.os) {
+        let dir = crate::container::seed_dir(inst);
+        std::fs::create_dir_all(&dir)?;
+        for (name, text) in [("user-data", user_data), ("meta-data", meta_data)] {
+            std::fs::write(dir.join(name), text)?;
+        }
+        return Ok(dir);
+    }
     if !crate::host::MACOS {
         let img = inst.dir.join("seed.img");
-        let files = [("user-data", user_data), ("meta-data", meta_data)]
-            .map(|(name, text)| (name.to_string(), text.as_bytes().to_vec()));
+        let files: Vec<_> = [("user-data", user_data), ("meta-data", meta_data)]
+            .into_iter()
+            .chain(network.map(|text| ("network.sh", text)))
+            .map(|(name, text)| (name.to_string(), text.as_bytes().to_vec()))
+            .collect();
         fat_disk(&img, "CIDATA", 1 << 20, &files).context("write the first-boot setup disk")?;
         return Ok(img);
     }
@@ -2456,6 +2758,81 @@ fn ubuntu_seed(inst: &Instance, user_data: &str) -> Result<PathBuf> {
         ],
     )?;
     Ok(iso)
+}
+
+/// What a build's first boot does before all else where VMs are emulated, in cloud-init's `bootcmd`:
+/// - leave out what takes minutes there and an agent's VM doesn't need: what Ubuntu runs after each
+///   `apt update` and `apt install` (the index behind "command not found" hints alone takes 2 min;
+///   notices, the software center's catalog, which services to restart), the manual pages' index,
+///   and services that look for snaps, multipath disks and news at each boot;
+/// - let the kernel read the time from the processor. It distrusts an emulated one's clock and
+///   asks a device instead, which leaves the guest's code each time.
+const EMULATED_FIRST_BOOT: &str = "cd /etc/apt/apt.conf.d && rm -f 20apt-esm-hook.conf 20packagekit \
+     50appstream 50command-not-found 99needrestart 99update-notifier; \
+     rm -f /var/lib/man-db/auto-update; \
+     echo force-unsafe-io > /etc/dpkg/dpkg.cfg.d/agentpc-emulated; \
+     systemctl mask --now --no-block snapd.service snapd.socket snapd.seeded.service \
+     multipathd.service multipathd.socket pollinate.service motd-news.timer; \
+     echo GRUB_CMDLINE_LINUX_DEFAULT=\\\"\\$GRUB_CMDLINE_LINUX_DEFAULT tsc=reliable\\\" \
+     > /etc/default/grub.d/99-agentpc-emulated.cfg; update-grub";
+
+/// Runs `ubuntu_seed`'s network script in a build's first boot.
+const NETWORK_FIRST_BOOT: &str = "if [ -f /run/agentpc/network.sh ]; then sh /run/agentpc/network.sh; else \
+     d=$(mktemp -d) && mount -o ro /dev/disk/by-label/CIDATA $d && sh $d/network.sh; umount $d; fi";
+
+/// Written by a build's first boot when it can't make an image.
+const FAILED: &str = "/var/lib/cloud/agent-failed";
+
+/// The cloud-init user data for one build. What differs from the file is only here, as images
+/// made with another version of it count as outdated (`base_setup_id`): the key, what `first` runs
+/// before anything is downloaded, and a file that ends the wait when the desktop driver could
+/// not be installed.
+fn first_boot(user_data: &str, key: &str, first: &[&str]) -> Result<String> {
+    let edit = |text: String, from: &str, to: String| {
+        if !text.contains(from) {
+            bail!("the first-boot setup has no {from:?}");
+        }
+        Ok(text.replacen(from, &to, 1))
+    };
+    let text = user_data.replace("__SSH_KEY__", &format!("\"{key}\""));
+    // A JSON string is a YAML one, on one line.
+    let mut bootcmd = String::new();
+    for command in first {
+        bootcmd += &format!("  - {}\n", serde_json::to_string(command)?);
+    }
+    let text = if first.is_empty() {
+        text
+    } else {
+        edit(
+            text,
+            "\npackage_update: ",
+            format!("\nbootcmd:\n{bootcmd}\npackage_update: "),
+        )?
+    };
+    edit(
+        text,
+        "rm -rf \"$d\"' || exit 1\n",
+        format!("rm -rf \"$d\"' || {{ touch {FAILED}; exit 1; }}\n"),
+    )
+}
+
+/// Fail if a build's first boot gave up.
+fn check_first_boot(inst: &Instance) -> Result<()> {
+    let out = crate::ops::ssh_within(
+        inst,
+        &format!(
+            "test -e {FAILED} && grep -v '^ci-info' /var/log/cloud-init-output.log | tail -n 15"
+        ),
+        Duration::from_secs(60),
+    );
+    match out {
+        Some(out) if out.status.success() => bail!(
+            "installing cua-driver, the desktop control server, failed in the build's VM; the end \
+             of its log:\n{}",
+            String::from_utf8_lossy(&out.stdout).trim()
+        ),
+        _ => Ok(()),
+    }
 }
 
 fn build_ubuntu(inst: &Instance) -> Result<()> {
@@ -2511,6 +2888,8 @@ fn build_ubuntu(inst: &Instance) -> Result<()> {
             &format!("../../cache/{file}"),
             "-F",
             "qcow2",
+            "-o",
+            BUILD_DISK,
             &inst.disk().to_string_lossy(),
             // The disk size t3os asks for.
             if inst.image.t3os() { "64G" } else { "40G" },
@@ -2519,18 +2898,31 @@ fn build_ubuntu(inst: &Instance) -> Result<()> {
     qemu::create_vars(&inst.vars())?;
 
     let pubkey = std::fs::read_to_string(public_key()).context("read SSH public key")?;
-    let user_data =
-        ubuntu_user_data(Arch::HOST).replace("__SSH_KEY__", &format!("\"{}\"", pubkey.trim()));
-    let seed = ubuntu_seed(inst, &user_data)?;
+    let network = crate::hostnet::first_boot();
+    let mut first = vec![];
+    if network.is_some() {
+        first.push(NETWORK_FIRST_BOOT);
+    }
+    if crate::container::emulated(inst.os) {
+        first.push(EMULATED_FIRST_BOOT);
+    }
+    let user_data = first_boot(&ubuntu_user_data(Arch::HOST), pubkey.trim(), &first)?;
+    let seed = ubuntu_seed(inst, &user_data, network.as_deref())?;
     qemu::start(
         inst,
+        // Not used by a container, which finds a folder.
         &[
             "-drive".into(),
             format!("file={},if=virtio,format=raw,readonly=on", seed.display()),
         ],
     )?;
-    log!("provisioning Ubuntu (~3 min)");
-    let took = wait_ready(inst, Duration::from_secs(2700))?;
+    let patience = crate::container::patience(inst.os);
+    log!("provisioning Ubuntu (~{} min)", 3 * patience);
+    let took = crate::ops::wait_ready_unless(
+        inst,
+        Duration::from_secs(2700) * patience,
+        check_first_boot,
+    )?;
     log!("{} ready in {}s", inst.name, took.as_secs());
     Ok(())
 }
@@ -2629,6 +3021,28 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&state).unwrap(), "memory");
         assert!(super::machine_file(&state).exists());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_build_edits_the_first_boot_setup_not_its_file() {
+        let file = super::ubuntu_user_data(super::Arch::X86_64);
+        let made = |first: &[&str]| super::first_boot(&file, "ssh-ed25519 K", first);
+        let text = made(&[]).unwrap();
+        assert!(text.contains("ssh_authorized_keys: [\"ssh-ed25519 K\"]"));
+        assert!(text.contains("|| { touch /var/lib/cloud/agent-failed; exit 1; }\n"));
+        assert!(!text.contains("bootcmd:"));
+        let text = made(&[super::NETWORK_FIRST_BOOT, super::EMULATED_FIRST_BOOT]).unwrap();
+        let (_, list) = text.split_once("\nbootcmd:\n").unwrap();
+        let (list, _) = list.split_once("\n\npackage_update: true\n").unwrap();
+        let ran: Vec<String> = list
+            .lines()
+            .map(|l| serde_json::from_str(l.strip_prefix("  - ").unwrap()).unwrap())
+            .collect();
+        assert_eq!(ran[0], super::NETWORK_FIRST_BOOT);
+        let grub =
+            r#"echo GRUB_CMDLINE_LINUX_DEFAULT=\"\$GRUB_CMDLINE_LINUX_DEFAULT tsc=reliable\" >"#;
+        assert!(ran[1].contains(grub), "{}", ran[1]);
+        assert!(super::first_boot("packages:", "K", &["x"]).is_err());
     }
 
     #[test]
@@ -2847,6 +3261,27 @@ mod tests {
         assert_eq!(ubuntu_prepare(Arch::Arm64), UBUNTU_PREPARE);
         assert_eq!(arch_build(Arch::Arm64), ARCH_BUILD);
         assert_eq!(windows_answers(Arch::Arm64), WIN_AUTOUNATTEND);
+        let filled = start_filled(WIN_AUTOUNATTEND).unwrap();
+        let commands = &filled[..filled.find("</RunSynchronous>").unwrap()];
+        let orders: Vec<_> = commands
+            .split("<RunSynchronousCommand")
+            .skip(1)
+            .map(|c| c.split("<Order>").nth(1).unwrap().chars().next().unwrap())
+            .collect();
+        assert_eq!(orders, ['1', '2', '3', '4', '5']);
+        assert!(commands.contains("fill.cmd") && commands.contains("BypassTPMCheck"));
+
+        let here = windows_setup_here(WIN_SETUP, true, true).unwrap();
+        assert!(here.find("host-network.ps1") < here.find("cua-driver install"));
+        assert!(here.contains("install-sshd.ps1") && !here.contains("Add-WindowsCapability"));
+        assert_eq!(
+            windows_setup_here(WIN_SETUP, false, false).unwrap(),
+            WIN_SETUP
+        );
+        assert!(!windows_prepare_here(WIN_PREPARE).contains("OpenSSH\\sshd.exe"));
+
+        let rest = |t: &str| t[t.find("</RunSynchronous>").unwrap()..].to_string();
+        assert_eq!(rest(&filled), rest(WIN_AUTOUNATTEND));
         assert_eq!(windows_oem(Arch::Arm64)[1].1, WIN_SETUP);
         assert_eq!(macos_setup(Arch::Arm64), crate::macos::SETUP);
         for (text, pairs) in [
@@ -3091,6 +3526,6 @@ mod tests {
     #[ignore]
     fn writes_setup_img() {
         let home = std::path::PathBuf::from(std::env::var("AGENTPC_HOME").unwrap());
-        super::windows_setup_img(&home.join("setup.img")).unwrap();
+        super::windows_setup_img(&home.join("setup.img"), true).unwrap();
     }
 }

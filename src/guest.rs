@@ -113,33 +113,19 @@ else exit 3; fi"#,
     )
 }
 
-/// PowerShell 5.1: write the pending data of every fixed NTFS volume with a drive letter (the
-/// system drive if none is listed) to disk: `Write-VolumeCache`, or where that cmdlet is
-/// missing, `FlushFileBuffers` on the volume handle (Windows' documented way to flush a whole
-/// volume). Exits nonzero if a volume could not be flushed.
-pub const WINDOWS_FLUSH: &str = r#"$vols = @(Get-Volume -ErrorAction SilentlyContinue | Where-Object { $_.DriveType -eq 'Fixed' -and $_.FileSystem -eq 'NTFS' -and $_.DriveLetter })
-if (-not $vols.Count) { $vols = @([pscustomobject]@{ DriveLetter = "$env:SystemDrive".TrimEnd(':') }) }
-if (Get-Command Write-VolumeCache -ErrorAction SilentlyContinue) {
-  foreach ($v in $vols) { Write-VolumeCache -DriveLetter $v.DriveLetter -ErrorAction Stop }
-} else {
-  Add-Type -TypeDefinition @"
-using System; using System.Runtime.InteropServices;
-public static class AgentpcFlush {
-  [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
-  static extern IntPtr CreateFileW(string name, uint access, uint share, IntPtr sa, uint disposition, uint flags, IntPtr template);
-  [DllImport("kernel32.dll", SetLastError = true)]
-  static extern bool FlushFileBuffers(IntPtr handle);
-  [DllImport("kernel32.dll")]
-  static extern bool CloseHandle(IntPtr handle);
-  public static bool Volume(string letter) {
-    IntPtr h = CreateFileW("\\\\.\\" + letter + ":", 0x40000000, 3, IntPtr.Zero, 3, 0, IntPtr.Zero);
-    if (h == new IntPtr(-1)) return false;
-    try { return FlushFileBuffers(h); } finally { CloseHandle(h); }
-  }
+/// PowerShell 5.1: write the pending data of every fixed NTFS volume with a drive letter to disk
+/// with `fsutil volume flush` (Windows' documented way to flush a whole volume), or where that
+/// fails, `Write-VolumeCache`: loading that cmdlet alone takes seconds, and half a minute in
+/// emulation. Exits nonzero if a volume could not be flushed.
+pub const WINDOWS_FLUSH: &str = r#"$found = 0
+foreach ($v in [IO.DriveInfo]::GetDrives()) {
+  if ($v.DriveType -ne 'Fixed' -or -not $v.IsReady -or $v.DriveFormat -ne 'NTFS') { continue }
+  $letter = $v.Name.Substring(0, 1); $found++
+  fsutil volume flush "${letter}:" | Out-Null
+  # A letter given to a folder (`subst`) is no volume.
+  if ($LASTEXITCODE -and (Get-Volume -DriveLetter $letter -ErrorAction SilentlyContinue)) { Write-VolumeCache -DriveLetter $letter -ErrorAction Stop }
 }
-"@
-  foreach ($v in $vols) { if (-not [AgentpcFlush]::Volume("$($v.DriveLetter)")) { exit 1 } }
-}"#;
+if (-not $found) { exit 1 }"#;
 
 /// The line both job-record scripts print once agentpc's job records are gone.
 pub const CLEARED: &str = "AGENTPC_CLEARED";
@@ -175,6 +161,7 @@ try {
 pub const CLOCK_FAILED: &str = "agentpc-failed: clock";
 pub const ZONE_FAILED: &str = "agentpc-failed: zone";
 pub const FEX_FAILED: &str = "agentpc-failed: fex";
+pub const NETWORK_FAILED: &str = "agentpc-failed: network";
 
 /// Printed by a ready guest that wants the time, on a line of its own.
 pub const TIME_WANTED: &str = "agentpc-time?";
@@ -188,18 +175,46 @@ pub fn said_lines(said: &str) -> impl Iterator<Item = &str> {
         .map(|l| l.trim_start_matches('\u{feff}').trim())
 }
 
+/// There while the desktop starts over, so that the next try waits for that if one is cut short.
+const NEW_DESKTOP: &str = "/run/agentpc-new-desktop";
+
 /// `ops::ready_and_settled`'s script for a Linux guest. If `ready` succeeds, it asks for the time
 /// (`TIME_WANTED`) and settles the guest (see `ops::settle_guest`) with the one that comes back on
-/// standard input, in seconds since 1970; every step runs, and the exit code is 0. Else it
-/// exits with 1.
-pub fn linux_settle(ready: &str, zone: Option<&str>, fex: Option<&str>) -> String {
-    let mut s = format!(
+/// standard input, in seconds since 1970 (not in a container, whose clock is this computer's); every step runs, and the exit code is 0. Else it
+/// exits with 1. `network` is `hostnet::command`. A guest that has just booted gets that before it is
+/// ready, and `booted` is the file with what an earlier start gave it: the desktop may be up by then
+/// with the old settings, which it and the user's systemd hand to each program they start, so both
+/// start over.
+pub fn linux_settle(
+    ready: &str,
+    zone: Option<&str>,
+    fex: Option<&str>,
+    network: &str,
+    booted: Option<&str>,
+) -> String {
+    let mut s = format!("network() {{ {network}; }}; ");
+    if let Some(given) = booted {
+        s += &format!(
+            "old=$(cat {given} 2>/dev/null); network >&2 </dev/null; \
+             if [ -n \"$old\" ] && [ \"$old\" != \"$(cat {given} 2>/dev/null)\" ]; then \
+             sudo touch {NEW_DESKTOP}; fi; \
+             if [ -e {NEW_DESKTOP} ]; then was=$(pgrep -xo xfce4-session); \
+             sudo flock {NEW_DESKTOP}.lock sh -c \"[ -e {NEW_DESKTOP} ] || exit 0; \
+             systemctl stop lightdm; systemctl restart user@$(id -u); systemctl start lightdm; \
+             rm -f {NEW_DESKTOP}\" \
+             >&2 </dev/null; n=0; \
+             while [ -n \"$was\" ] && kill -0 \"$was\" 2>/dev/null && [ $n -lt 50 ]; do \
+             n=$((n + 1)); sleep 0.1; done; fi; "
+        );
+    }
+    s += &format!(
         "{ready} || exit 1; echo '{TIME_WANTED}'; IFS= read -r t; \
-         sudo date -s \"@$t\" >/dev/null || echo '{CLOCK_FAILED}'"
+         [ -d /run/agentpc ] || sudo date -s \"@$t\" >/dev/null || echo '{CLOCK_FAILED}'"
     );
     if let Some(mode) = fex {
         s += &format!("; sudo /usr/local/sbin/agentpc-fex-tso {mode} >&2 || echo '{FEX_FAILED}'");
     }
+    s += &format!("; network >&2 || echo '{NETWORK_FAILED}'");
     if let Some(tz) = zone {
         s += &format!("; sudo timedatectl set-timezone {tz} || echo '{ZONE_FAILED}'");
     }
@@ -221,11 +236,16 @@ pub fn macos_settle(ms: u128, zone: Option<&str>) -> String {
 }
 
 /// `ops::settle_guest`'s script for Windows. `known` is the zone's Windows name when an earlier
-/// guest looked it up.
-pub fn windows_settle(ms: u128, zone: Option<&str>, known: Option<&str>) -> String {
+/// guest looked it up; `network` is `hostnet::windows_command`. `ms` was the time when PowerShell
+/// was asked for; it can take seconds to get here.
+pub fn windows_settle(ms: u128, zone: Option<&str>, known: Option<&str>, network: &str) -> String {
     let mut s = format!(
-        "try {{ Set-Date -Date ([DateTimeOffset]::FromUnixTimeMilliseconds({ms}).LocalDateTime) \
+        "try {{ $up = (Get-Date) - [Diagnostics.Process]::GetCurrentProcess().StartTime; \
+         Set-Date -Date ([DateTimeOffset]::FromUnixTimeMilliseconds({ms}).LocalDateTime + $up) \
          -ErrorAction Stop | Out-Null }} catch {{ [Console]::Error.WriteLine($_); '{CLOCK_FAILED}' }}\n"
+    );
+    s += &format!(
+        "try {{ {network} }} catch {{ [Console]::Error.WriteLine($_); '{NETWORK_FAILED}' }}\n"
     );
     match (zone, known) {
         (None, _) => {}

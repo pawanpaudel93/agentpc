@@ -61,7 +61,8 @@ data_volume() {
     done
 }
 
-read -r stage size <"$media/stage"
+# `slow`: how many times longer than usual to wait.
+read -r stage size slow <"$media/stage"
 disk=$(target_disk "$size") || finish "failed: no disk of $size bytes"
 echo "$stage on $disk"
 
@@ -73,7 +74,7 @@ case $stage in
             # It restarts the VM when macOS is downloaded and ready to install.
             "$tool" --agreetolicense --volume "/Volumes/Macintosh HD" ||
                 finish "failed: the macOS installer stopped ($?)"
-            sleep "${AGENTPC_RESTART_LIMIT:-900}"
+            sleep "${AGENTPC_RESTART_LIMIT:-$((900 * ${slow:-1}))}"
             finish "failed: the macOS installer did not restart the VM"
         done
         ;;

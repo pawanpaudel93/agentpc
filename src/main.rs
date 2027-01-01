@@ -1,11 +1,14 @@
 //! agentpc: instant, resettable Windows, macOS, Ubuntu and Arch Linux ARM desktop VMs for AI agents on Apple Silicon Macs and Linux computers.
 
+mod container;
 #[cfg(target_os = "linux")]
 mod dial;
 mod execution;
 mod fetch;
+mod gpt;
 mod guest;
 mod host;
+mod hostnet;
 mod image;
 mod instance;
 mod jobs;
@@ -27,6 +30,7 @@ mod untar;
 mod update;
 mod viewer;
 mod vz;
+mod wim;
 
 use std::path::PathBuf;
 
@@ -258,6 +262,20 @@ enum Cmd {
         #[arg(long, conflicts_with_all = ["state", "recovery"])]
         provision: bool,
     },
+    /// Run a Linux guest as a container (its background process, see `container`)
+    #[command(name = container::RUN_COMMAND, hide = true)]
+    CtRun {
+        dir: PathBuf,
+        #[arg(long)]
+        second_disk: Option<PathBuf>,
+    },
+    #[command(name = container::HOLD_COMMAND, hide = true)]
+    CtHold {
+        #[arg(long)]
+        trusted: bool,
+    },
+    #[command(name = container::INIT_COMMAND, hide = true)]
+    CtInit { dir: PathBuf, holder: i32 },
     #[command(name = vz::INSTALL_COMMAND, hide = true)]
     VzInstall {
         dir: PathBuf,
@@ -271,7 +289,7 @@ enum Cmd {
 #[derive(Subcommand)]
 enum ImageCmd {
     /// Build an image locally by installing the OS (Ubuntu ~3 min, Arch ~6 min, ubuntu-x86apps ~8 min,
-    /// arch-x86apps ~10 min, t3os ~10 min, Windows ~12 min, macOS ~11 min)
+    /// arch-x86apps ~10 min, t3os ~10 min, Windows ~14 min, macOS ~11 min)
     #[command(after_help = "\
 Images are <os>-<version>; a bare os means the default version.
   ubuntu-<release>            any release at cloud-images.ubuntu.com/releases (default 24.04)
@@ -544,6 +562,9 @@ fn run(cli: Cli) -> Result<()> {
             };
             vz::run_main(&dir, state.as_deref(), boot)
         }
+        Cmd::CtRun { dir, second_disk } => container::run_main(&dir, second_disk.as_deref()),
+        Cmd::CtHold { trusted } => container::hold_main(trusted),
+        Cmd::CtInit { dir, holder } => container::init_main(&dir, holder),
         Cmd::VzInstall { dir, ipsw, disk_gb } => vz::install_main(&dir, &ipsw, disk_gb),
         Cmd::VzRestoreImage { ipsw } => vz::restore_image_main(ipsw.as_deref()),
     }

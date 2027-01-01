@@ -13,7 +13,12 @@ can run `agentpc mcp-install` (or install first: see README.md).
 computer guests are x86_64 too: x64 Windows and x86 Linux programs run directly, so ignore what is
 said about `x86apps`, FEX and Prism, and Ubuntu and Arch images are built on first use, not downloaded.
 i386 programs on Ubuntu first need `sudo dpkg --add-architecture i386 && sudo apt update`, then their
-libraries (`libc6:i386`). A checkpoint pauses a running VM while its memory is saved, on ext4 too: its
+libraries (`libc6:i386`). Without KVM (most cloud machines) `list_vms` has a `containers` note: Ubuntu and Arch VMs then run as containers, at full speed,
+but share the computer's kernel (no kernel modules, not for hostile programs), and `checkpoint_vm` saves their disk only. Windows and macOS VMs
+there, and all when the note is `emulated`, run in software emulation, many times slower: give commands longer timeouts or run them in the background, and make few VMs. On Windows there, `launch_app` may
+give up on a name: pass the program's `path` (`C:\Windows\System32\notepad.exe`) instead, and find its window with
+`list_windows` without a `pid`, as such a program may hand over to another process.
+A checkpoint pauses a running VM while its memory is saved, on ext4 too: its
 disk is not copied. Space a deleted checkpoint held there can be freed a while later, as the VM runs.
 Rarely (a slow disk, much data) `checkpoint_vm` is refused after 2 minutes because the VM's disk files are
 being merged: the VM runs on, so try again in a few minutes.
@@ -23,8 +28,8 @@ being merged: the VM runs on, so try again in a few minutes.
 | `list_vms` | VMs (owner, state, size, checkpoints, viewer and, for running x86apps VMs, `x86_tso`) and the images (with OS version) they come from. Start here. |
 | `create_vm(os, version?, name?, memory_gb?, cpus?, offline?, open_in_browser?, from_checkpoint?)` | New clone: ubuntu/arch ~1 s, windows ~4 s (resumed from a snapshot); macos resumes too when the image has a snapshot, else boots. Returns when ready; `name` is up to 64 letters, digits, `.` `-` `_`. Retrying with the same `name` and image in the same session returns the VM it already made (booting it if stopped). `memory_gb` 2–64, `cpus` 1–16 (default 4); macos needs at least 4 GB and 2. `offline` cuts off the internet. `open_in_browser: true` opens the ready VM’s viewer in the Mac’s default browser (default false; not a saved VM setting). A browser-launch failure warns without failing creation. `from_checkpoint: "<vm>/<label>"` makes a new, independent VM from that checkpoint's disk (the source may be running or stopped; `os` may then be omitted, and `os`/`version`, if given, must be the source's image): it boots cold (~15 s Ubuntu and Arch, ~25 s Windows), so `memory_gb`/`cpus` are free; the checkpoint's memory, port forwards, owner, `offline` and job records are not carried over (`list_jobs` starts empty), and deleting the source or the checkpoint later doesn't affect it. Retrying with the same `name` and `from_checkpoint` returns the VM already made. Errors before any work: `invalid_checkpoint_ref`, `no_such_vm`, `no_such_checkpoint`, `image_mismatch`. |
 | `start_vm` / `stop_vm` / `reset_vm` / `delete_vm` | Lifecycle. `reset_vm` = back to a clean install. |
-| `checkpoint_vm(name, label)` / `restore_vm(name, label)` / `delete_checkpoint(name, label)` | Save disk + memory before a risky step; restore in seconds; or drop one checkpoint. On a running VM the guest first writes its pending data to disk (`sync`; `Write-VolumeCache` on Windows; a full volume sync on macOS; at most ~10 s); if that fails the reply says "not flushed" and the checkpoint is still saved. A checkpoint is also where `create_vm(from_checkpoint)` starts new VMs. |
-| `take_screenshot(name, save_to?)` | Hypervisor screenshot; works even while booting or hung. `save_to` also writes the PNG to a Mac path. |
+| `checkpoint_vm(name, label)` / `restore_vm(name, label)` / `delete_checkpoint(name, label)` | Save disk + memory before a risky step; restore in seconds; or drop one checkpoint. On a running VM the guest first writes its pending data to disk (`sync`; `fsutil volume flush` on Windows; a full volume sync on macOS; at most ~10 s, or ~80 s on Windows without KVM); if that fails the reply says "not flushed" and the checkpoint is still saved. A checkpoint is also where `create_vm(from_checkpoint)` starts new VMs. |
+| `take_screenshot(name, save_to?)` | Hypervisor screenshot; works even while booting or hung (a container's only while its desktop is up; else `read_vm_log`). `save_to` also writes the PNG to a Mac path. |
 | `run_command(name, command, timeout?, background?)` | Shell over SSH: PowerShell on windows, bash on macos, ubuntu and arch. Returns a typed result (`structuredContent`, see "Running commands") plus the readable `exit code: N` / stdout / stderr text; each stream is trimmed to its first and last 10,000 characters. At a foreground run's `timeout` (default 120 s) agentpc attempts to stop it, and the reply says whether that was confirmed; `background: true` returns a job id you poll with `get_job_status`. |
 | `get_job_status(name, id, tail_lines?, wait_seconds?, cursor?)` | State of a background job (queued, running, exited with its code, stopped, ended without an exit code, or missing) plus its log, as a typed result. `wait_seconds` (0 by default, at most 30) waits without ever stopping the job; `cursor` reads the log incrementally. Also takes the `job_id` of a foreground run whose outcome was uncertain. See "Watching jobs". |
 | `list_jobs(name, limit?, cursor?)` | Find jobs again, newest id first, when a `job_id` was lost (a cancelled or disconnected `run_command`, a lost reply): per job its id, kind, state, exit code, stop reason and which records exist, never a command or output. `limit` 1 to 100 (default 20); `has_more` with `next_cursor` gives the next page. Read-only. See "Finding jobs again". |
@@ -186,7 +191,7 @@ and `--- log tail ---`.
 - `wait_seconds` (0 to 30, default 0; more is an `invalid_wait_seconds` error) waits for the job to
   leave `running`, or, with a `cursor`, for new output or a reset. If neither happens it returns the
   current state with `wait_timed_out: true`. A wait only waits: it never stops the job. A slow VM can
-  make the reply run about 2 seconds past the wait; if the check at the deadline does not answer, the
+  make the reply run about 2 seconds past the wait (Windows without KVM: up to about 16); if the check at the deadline does not answer, the
   last good state comes back with a note saying so. To wait longer, call again with the last
   `next_cursor`.
 - `cursor` is a `next_cursor` from an earlier reply about this VM and job, or `"start"`. It is opaque:
@@ -254,7 +259,7 @@ stops, restarts or signals the service or a job, and cancelling it only stops pr
   header, credential or body is sent or returned. Do not put credentials in `path` or its query: it is
   echoed in the result and visible in the VM's process list.
 - `timeout_seconds` is 1 to 120 (default 30). It bounds the waiting, not the wall clock: a call can run
-  about 5 s past it while a last probe finishes, so a client with a short request timeout should use a
+  about 5 s past it (on Windows without KVM, up to about 25 s) while a last probe finishes, so a client with a short request timeout should use a
   shorter `timeout_seconds` and call again. Probing is async and monotonic, and polls about every
   500 ms.
 - The result is one typed object and one readable text block: `state` (`ready`, `timed_out`,
@@ -309,7 +314,8 @@ that act, it is marked destructive, and driver updates inside a VM stay blocked.
   a firewall rule for it). An offline VM can't reach `10.0.2.2` but forwarded TCP ports still
   work (UDP forwards don't: its network drops the guest's UDP). Every VM's own address is
   `10.0.2.15`, so a service that advertises its address advertises the same one from each VM;
-  peers elsewhere reach it only through a forward. A guest inherits no Mac
+  peers elsewhere reach it only through a forward. On a Linux host, Ubuntu, Arch and
+  Windows guests get its proxy (`https_proxy`, …) and added certificates at each start. macOS guests, and all on a Mac, inherit no
   proxy; set `HTTP(S)_PROXY` and import a corporate CA in the guest itself (on
   macOS in a Terminal on its desktop, since the password dialog can't be answered over SSH: `sudo
   security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain <cert>`).
@@ -320,7 +326,7 @@ that act, it is marked destructive, and driver updates inside a VM stay blocked.
   -PassThru` and check `ExitCode`. Windows Update is disabled (`wuauserv` off + `NoAutoUpdate`),
   which blocks DISM/`Add-WindowsCapability`; re-enable with `Set-Service wuauserv -StartupType
   Manual; Start-Service wuauserv`, then set it back to `Disabled`. Defender real-time protection
-  is on (only SmartScreen is off) and may quarantine test binaries — `Add-MpPreference
+  is on (only SmartScreen is off; in an image built without KVM Defender is usually off too) and may quarantine test binaries — `Add-MpPreference
   -ExclusionPath C:\work`. The guest is ARM64; x64 and x86 programs run through Windows' Prism
   emulation (roughly 2–4× slower), but x64 drivers and kernel-mode software don't. Prefer an
   ARM64 build when one exists.
@@ -375,7 +381,7 @@ that act, it is marked destructive, and driver updates inside a VM stay blocked.
   on first use, or builds it locally (~6 min; ~10 min for x86apps) if the download fails.
   A dated version (`24.04-YYYYMMDD`, `rolling-YYYYMMDD`, …) is download-only, never built.
   A Windows image must be built by the user once:
-  `agentpc image build windows` (downloads the ISO; ~12 min), or another version
+  `agentpc image build windows` (downloads the ISO; ~14 min), or another version
   (`windows-11-24h2`, `windows-11-23h2`; `agentpc image build --help` lists them; on x86_64 Linux those need `--iso <path>`).
   So must a macOS image: `agentpc image build macos` (this Mac's own release; downloads ~18 GB
   from Apple, ~11 min, ~70 GB free disk with the download), or `macos-15`, `macos-26` (no newer than the Mac's).
@@ -407,6 +413,8 @@ that act, it is marked destructive, and driver updates inside a VM stay blocked.
   `ci:` or `chore:`, then a short imperative subject; add a brief bullet body only if needed.
 - Rust, single binary `agentpc` (CLI + MCP server). `src/main.rs` is the CLI; modules:
   `instance` (VMs, images, on-disk layout), `qemu`, `mapped` (a saved VM's memory as a file; `src/hugemem.c`, built by `build.rs`, is loaded into QEMU to copy it into huge pages, or to map it when memory is short), `vz` (macOS VMs, see below), `ops` (lifecycle),
+  `hostnet` (the Linux host's proxy and added certificates, given to Linux and Windows guests at each start and
+  to a build's VM only while it works: they must never end up in an image),
   `guest` (guest scripts for the checkpoint flush, job-record cleanup and each start's settings),
   `shared_ssh` (the SSH connections a Linux VM's commands share: each command first checks in the
   VM that a new login would be the same, so a group added by one is still visible to the next, and
@@ -436,6 +444,17 @@ that act, it is marked destructive, and driver updates inside a VM stay blocked.
   VNC 47300+n (on Linux 23000+n, 23200+n, 23300+n); the shared browser viewer is on 8100.
 - `src/host.rs` holds what differs between macOS and Linux hosts, and between ARM64 and
   x86_64: the accelerator, UEFI firmware and QEMU machine. VMs run on the host's processor type.
+  Without `/dev/kvm` they are `emulated` (QEMU's TCG), and every limit on a boot or build is
+  multiplied by `patience`. A saved memory is only resumed by the same kind of accelerator.
+- `src/container.rs` and `src/container/linux.rs` run Linux guests without KVM at full speed: a hidden
+  helper (`agentpc __ct-run <instance dir>/`) behaves like QEMU, as for macOS, but starts the guest's disk
+  (shown as a file by `qemu-storage-daemon`) in a user namespace of its own, with systemd as its first process
+  and Xvnc as its display. What only a container needs is in the guest's `/run`; only Xvnc and one unused
+  PAM service (`agentpc-autologin`) are on its disk, so an image works both ways. Ubuntu and Arch images are built that way
+  too. `AGENTPC_CONTAINERS=0` emulates them instead; test both after changing a guest's setup.
+- `src/wim.rs` copies Windows' files to a new disk itself where the installer would be emulated; then
+  `guests/windows/fill.cmd`, the answer file's first command in Windows PE, does the rest of what Setup would (boot
+  files, drivers, scripts), and leaves out apps that take an emulated computer over 30 minutes to prepare. If either fails, the build starts over with a blank disk and lets Setup install Windows as elsewhere.
 - `guests/ubuntu/`, `guests/arch/` and `guests/windows/` are written for ARM64; the `*_X86_64*`
   tables in `image.rs` list what an x86_64 guest gets instead (bump cua-driver's checksums there
   too). x86_64 images have their own registry
@@ -447,7 +466,8 @@ that act, it is marked destructive, and driver updates inside a VM stay blocked.
   Linux ARM onto a blank second disk (`/dev/vdb`) that becomes the image.
   `guests/<os>/prepare.*` runs in the guest every time a snapshot is captured (agent defaults:
   no pop-ups or updates, Chrome on Ubuntu, Chromium flags on Arch), so it also upgrades
-  existing and pulled images.
+  existing and pulled images. On Windows `native.ps1` runs after it and compiles PowerShell, so that
+  commands start fast. A change to any of these marks existing images outdated.
   On `ubuntu-<release>-x86apps` images (22.04 and 24.04, which have a pinned x86 root filesystem), `guests/ubuntu/x86apps.sh` runs first: FEX (tag and
   commit pinned there) built static-pie from source with `guests/ubuntu/fex.patch` (so x86
   containers work; bumping the pin may need the patch rebased), its x86 root filesystem,
@@ -469,7 +489,8 @@ that act, it is marked destructive, and driver updates inside a VM stay blocked.
   without a VM by `scripts/test-guest-helpers.sh` (CI runs it with dash and bash).
   Changes take effect on the next `agentpc image build`, which refuses while VMs of that image exist.
   What guests download is pinned (except t3os and its tools: always the newest): FEX by tag and commit, the x86 root filesystems and
-  cua-driver's installers and binaries by sha256. Bumping cua-driver means `CUA_DRIVER_VERSION`
+  cua-driver's installers and binaries by sha256, and the SSH server of x86_64 or emulated Windows builds
+  (`windows_ssh_server` in `image.rs`). Bumping cua-driver means `CUA_DRIVER_VERSION`
   in `image.rs` plus the version and sha256s in each guest's setup (a unit test checks the
   versions); builds and snapshots refuse a guest running another version.
 - Images are `<os>-<version>` (`Image` in `instance.rs`); a bare OS means its default version.

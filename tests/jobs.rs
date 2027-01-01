@@ -906,7 +906,7 @@ fn a_failed_pwsh_run_reports_how_it_ended_but_never_its_output() {
 /// `<profile>\agentpc-bg\<id>.<ext>` beside the profile directory.
 struct Windows {
     home: TempDir,
-    /// The scheduled-task stub: what Get-ScheduledTask returns for any job (a state name),
+    /// The scheduled-task stub: the state Task Scheduler has for any job (a state name),
     /// or none.
     task: Option<&'static str>,
 }
@@ -943,16 +943,48 @@ impl Windows {
             .unwrap();
     }
 
-    /// Get-ScheduledTask and its info exist only on Windows: stand-ins with the same shape.
+    /// Task Scheduler exists only on Windows: a stand-in with the same shape, or none, which is
+    /// what a script here finds by itself.
     fn stub(&self) -> String {
-        match self.task {
-            None => "function Get-ScheduledTask { [CmdletBinding()] param($TaskName) $null }\n"
-                .to_string(),
-            Some(state) => format!(
-                "function Get-ScheduledTask {{ [CmdletBinding()] param($TaskName) [pscustomobject]@{{ State = '{state}' }} }}\n\
-                 function Get-ScheduledTaskInfo {{ param([Parameter(ValueFromPipeline)]$t) process {{ [pscustomobject]@{{ LastRunTime = [datetime]'1999-11-30' }} }} }}\n"
-            ),
-        }
+        let Some(state) = self.task else {
+            return String::new();
+        };
+        let state = match state {
+            "Disabled" => 1,
+            "Queued" => 2,
+            "Ready" => 3,
+            "Running" | "Ending" => 4,
+            other => panic!("{other}"),
+        };
+        // `Ending`: the job writes its exit code and ends just as its task is looked at.
+        let (ran, look) = if self.task == Some("Ending") {
+            (
+                "2026-01-01",
+                "[IO.File]::WriteAllText(\"$env:USERPROFILE\\agentpc-bg\\$($args[0] -replace '\\D').exit\", '7'); $this.Done = $true",
+            )
+        } else {
+            ("1999-11-30", "")
+        };
+        format!(
+            r#"function New-Object {{ param($TypeName, $ArgumentList, $ComObject)
+  if (-not $ComObject) {{
+    if ($PSBoundParameters.ContainsKey('ArgumentList')) {{ return ,(Microsoft.PowerShell.Utility\New-Object $TypeName $ArgumentList) }}
+    return ,(Microsoft.PowerShell.Utility\New-Object $TypeName)
+  }}
+  $s = [pscustomobject]@{{}}
+  $s | Add-Member ScriptMethod Connect {{ }}
+  $s | Add-Member ScriptMethod GetFolder {{ $this }}
+  $s | Add-Member ScriptMethod GetTask {{
+    $t = [pscustomobject]@{{ Name = $args[0]; Done = $false }}
+    $t | Add-Member ScriptMethod Look {{ {look} }}
+    $t | Add-Member ScriptProperty LastRunTime {{ $this.Look($this.Name); [datetime]'{ran}' }}
+    $t | Add-Member ScriptProperty State {{ if ($this.Done) {{ 3 }} else {{ {state} }} }}
+    $t
+  }}
+  $s
+}}
+"#
+        )
     }
 
     fn run(&self, id: u64, q: &Query) -> GuestReport {
@@ -1102,6 +1134,26 @@ fn windows_queued_running_and_disabled_tasks() {
     w.write(8, "log", b"x");
     w.write(8, "stopped", b"stop_job");
     assert_eq!(w.run(8, &tail).state, JobState::Stopped);
+}
+
+#[test]
+fn windows_a_job_that_ends_while_it_is_asked_about_keeps_its_exit_code() {
+    let Some(mut w) = Windows::new() else { return };
+    w.task = Some("Ending");
+    w.write(7, "log", b"out\n");
+    let tail = Query {
+        mode: Mode::Tail,
+        cap: REPLY_BYTES,
+    };
+    let got = w.run(7, &tail);
+    assert_eq!((got.state, got.exit_code), (JobState::Exited, Some(7)));
+    w.write(8, "log", b"out\n");
+    let listed = w.list(&lq(1));
+    let job = &listed.entries[0];
+    assert_eq!(
+        (job.id, job.state, job.exit_code),
+        (8, JobState::Exited, Some(7))
+    );
 }
 
 #[test]

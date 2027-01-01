@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 
 use crate::execution::{
-    MACOS_BOOT, linux_own, linux_own_by, macos_own_by, windows_own, windows_own_by,
+    MACOS_BOOT, WINDOWS_TASKS, linux_own, linux_own_by, macos_own_by, windows_own, windows_own_by,
 };
 
 /// Layout version of [`JobStatus`]; bumped only for incompatible changes.
@@ -80,6 +80,17 @@ impl Pacing {
         ceiling: ATTEMPT_CEILING,
         grace: Duration::from_millis(250),
     };
+
+    /// For a guest that needs `times` as long for the same (`container::patience`).
+    pub fn patient(times: u32) -> Pacing {
+        let one = Pacing::DEFAULT;
+        Pacing {
+            transport: one.transport * times,
+            // A check of an idle one takes 10 s, so not `times`: a client gives up waiting too.
+            ceiling: one.ceiling * times.min(3),
+            ..one
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1429,7 +1440,11 @@ function Emit($k, $v) { "AGENTPC_JOB $k $v" }
 $log = "$d\__ID__.log"; $exitp = "$d\__ID__.exit"
 $fg = [IO.File]::Exists("$d\__ID__.fg")
 $t = $null
-if (-not $fg) { $t = Get-ScheduledTask -TaskName 'agentpc-bg-__ID__' -ErrorAction SilentlyContinue }
+__TASKS__
+if (-not $fg) { try { $t = (JobTasks).GetTask('agentpc-bg-__ID__') } catch { } }
+# Asked before the exit code is looked for: a job that has ended by now has written that.
+$ran = $false; $tstate = ''
+if ($t) { try { $ran = ($t.LastRunTime.Year -gt 2000) } catch { }; $tstate = $tstates[[int]$t.State] }
 if (-not ($fg -or $t -or [IO.File]::Exists($log) -or [IO.File]::Exists($exitp) -or [IO.File]::Exists("$d\__ID__.stopped") -or [IO.File]::Exists("$d\__ID__.pid"))) { Emit state missing; Emit end ok; exit 0 }
 if ($fg) { Emit kind foreground } else { Emit kind background }
 __OWN__
@@ -1439,10 +1454,6 @@ Emit boot $boot
 $x = ''
 if ([IO.File]::Exists($exitp)) { try { $x = [IO.File]::ReadAllText($exitp).Trim() } catch { } }
 __XCHECK__
-$ran = $false
-if ($t) { try { $ran = (($t | Get-ScheduledTaskInfo).LastRunTime.Year -gt 2000) } catch { } }
-$tstate = ''
-if ($t) { $tstate = "$($t.State)" }
 __STATE__
 if ($fg) { Emit log none; Emit end ok; exit 0 }
 if (-not [IO.File]::Exists($log)) { Emit log absent; Emit end ok; exit 0 }
@@ -1509,6 +1520,7 @@ pub fn windows_script(id: u64, q: &Query) -> String {
         &[
             ("__OWN__", &windows_own(id)),
             ("__XCHECK__", WINDOWS_XCHECK),
+            ("__TASKS__", WINDOWS_TASKS),
             (
                 "__STATE__",
                 &fill(WINDOWS_STATE, &[("__ID__", &id.to_string())]),
@@ -2593,6 +2605,8 @@ $ids = @($set | Sort-Object { [int64]$_ } -Descending)
 $hi = [int64]__HI__; $lt = [int64]__LT__; $limit = __LIMIT__
 $cnt = 0; $more = 0
 __OWN__
+__TASKS__
+$tasks = $null
 foreach ($id in $ids) {
   $n = [int64]$id
   if ($hi -ne 0 -and $n -gt $hi) { continue }
@@ -2605,11 +2619,15 @@ foreach ($id in $ids) {
   $cnt++; $script:jst = ''
   $log = "$d\$id.log"
   $fg = $recs -contains 'fg'
-  $x = ''; $bad = $false
+  $x = ''; $bad = $false; $t = $null; $ran = $false; $tstate = ''
   if ($recs -contains 'exit') { try { $x = [IO.File]::ReadAllText("$d\$id.exit").Trim() } catch { $bad = $true } }
+  if ((-not $fg) -and $x -eq '') {
+    try { if (-not $tasks) { $tasks = JobTasks }; $t = $tasks.GetTask("agentpc-bg-$id") } catch { }
+    if ($t) { try { $ran = ($t.LastRunTime.Year -gt 2000) } catch { }; $tstate = $tstates[[int]$t.State] }
+    # It may have ended meanwhile.
+    if ([IO.File]::Exists("$d\$id.exit")) { $bad = $false; if ($recs -notcontains 'exit') { $recs += 'exit' }; try { $x = [IO.File]::ReadAllText("$d\$id.exit").Trim() } catch { $bad = $true } }
+  }
 __XCHECK__
-  $t = $null
-  if ((-not $fg) -and $x -eq '') { $t = Get-ScheduledTask -TaskName "agentpc-bg-$id" -ErrorAction SilentlyContinue }
   if ($t) { $recs += 'task' }
   Emit job $id
   Emit recs ($recs -join ',')
@@ -2618,10 +2636,6 @@ __XCHECK__
   if (-not $have) { Emit state missing }
   elseif ($bad) { Emit state unknown }
   else {
-    $ran = $false
-    if ($t) { try { $ran = (($t | Get-ScheduledTaskInfo).LastRunTime.Year -gt 2000) } catch { } }
-    $tstate = ''
-    if ($t) { $tstate = "$($t.State)" }
 __STATE__
   }
   if ($fg) { Emit log none } elseif ($recs -contains 'log') { Emit log present } else { Emit log absent }
@@ -2648,6 +2662,7 @@ pub fn windows_list_script_with(q: &ListQuery, names: &str) -> String {
         &[
             ("__OWN__", &windows_own_by("$id")),
             ("__XCHECK__", WINDOWS_XCHECK),
+            ("__TASKS__", WINDOWS_TASKS),
             ("__STATE__", &fill(WINDOWS_STATE, &[("__ID__", "$id")])),
             ("__NAMES__", names),
             ("__SCAN__", &q.scan_max.to_string()),
@@ -3371,11 +3386,12 @@ mod tests {
                 assert!(!line.contains(&format!("::{name}")), "{name}: {line}");
             }
         }
-        // The only thing it takes from the execution module is the read-only liveness check.
+        // The only thing it takes from the execution module is the read-only liveness check, and
+        // the folder of the tasks.
         assert_eq!(prod.matches("crate::execution").count(), 1);
         assert!(prod.contains(
             "use crate::execution::{
-    MACOS_BOOT, linux_own, linux_own_by, macos_own_by, windows_own, windows_own_by,
+    MACOS_BOOT, WINDOWS_TASKS, linux_own, linux_own_by, macos_own_by, windows_own, windows_own_by,
 };"
         ));
     }
@@ -3430,10 +3446,11 @@ mod tests {
                 "WriteAllBytes",
                 "Stop-Process",
                 "kill ",
-                "Stop-ScheduledTask",
-                "Disable-ScheduledTask",
-                "Register-",
-                "Start-ScheduledTask",
+                "ScheduledTask",
+                "RegisterTask",
+                ".Run(",
+                ".Stop(",
+                ".Enabled",
                 "AGENTPC_PROBE",
             ] {
                 assert!(!tested.contains(forbidden), "{forbidden} in {script}");

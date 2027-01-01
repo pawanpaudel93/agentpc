@@ -124,12 +124,28 @@ fn valid_smc_key(key: &str) -> Result<&str> {
 
 /// Fail, saying what to do, where macOS can't run in QEMU.
 pub fn check_host() -> Result<()> {
+    if crate::host::emulated() {
+        // QEMU does all of the processor itself, and ignores the registers it doesn't know.
+        let version = qemu::version()?;
+        return ensure_avx2(&version);
+    }
     #[cfg(target_arch = "x86_64")]
     ensure!(
         std::is_x86_feature_detected!("avx2"),
         "macOS VMs need a processor with AVX2 (Intel from 2013 on, AMD Ryzen)"
     );
     check_msrs(Path::new("/sys/module/kvm/parameters/ignore_msrs"))
+}
+
+/// Fail if QEMU `version` can't emulate the AVX2 that macOS's own programs use since macOS 13.
+fn ensure_avx2(version: &str) -> Result<()> {
+    let mut parts = version.split('.').map(|p| p.parse().unwrap_or(0));
+    let version_is = (parts.next().unwrap_or(0), parts.next().unwrap_or(0));
+    ensure!(
+        version_is >= (7, 2),
+        "without KVM, macOS VMs need QEMU 7.2 or newer; this one is {version}"
+    );
+    Ok(())
 }
 
 /// Fail if `inst` would run beside more macOS VMs than Apple allows. On a Mac its framework
@@ -212,11 +228,26 @@ pub fn qemu_args(inst: &Instance) -> Result<Vec<String>> {
 /// The processor: one of Intel's that macOS supports, on AMD hosts too. Its clock's rate is
 /// given, since QEMU won't save the memory of a VM whose clock it only calls steady.
 pub fn cpu() -> Result<String> {
-    Ok(format!(
-        "Skylake-Client-v4,vendor=GenuineIntel,kvm=on,+invtsc,vmware-cpuid-freq=on,\
-         tsc-frequency={}",
-        tsc_khz()? * 1000
-    ))
+    Ok(cpu_for(crate::host::emulated(), tsc_khz()? * 1000))
+}
+
+fn cpu_for(emulated: bool, hertz: u64) -> String {
+    // Emulated, the most that QEMU can do of it, without what it does slowly or (SMAP) wrongly: see
+    // `host::emulated_cpu`.
+    let how = if emulated {
+        "pcid=off,smap=off,erms=off"
+    } else {
+        "kvm=on"
+    };
+    format!(
+        "Skylake-Client-v4,vendor=GenuineIntel,{how},+invtsc,vmware-cpuid-freq=on,\
+         tsc-frequency={hertz}"
+    )
+}
+
+/// `secs` of a computer with KVM, and as much more as an emulated VM needs for the same.
+fn patient(secs: u64) -> Duration {
+    Duration::from_secs(secs) * crate::host::patience()
 }
 
 /// `-smp` for `n` processors. macOS wants a power of two of cores in each package.
@@ -632,6 +663,16 @@ struct Mac {
     uuid: String,
 }
 
+/// What macOS's kernel is told. It stops when another processor takes too long to answer, 32 s in a
+/// VM; `vti` makes that 2^9 times half a second, over 4 min, since emulated ones can be that slow.
+fn boot_args(emulated: bool) -> &'static str {
+    if emulated {
+        "keepsyms=1 vti=9"
+    } else {
+        "keepsyms=1"
+    }
+}
+
 /// OpenCore's settings for a VM, from the sample its release comes with. What isn't named here
 /// is as in the sample; the choices are those OSX-KVM's VMs have proven.
 fn opencore_config(sample: &[u8], mac: &Mac, start: Start) -> Result<Vec<u8>> {
@@ -668,6 +709,8 @@ fn opencore_config(sample: &[u8], mac: &Mac, start: Start) -> Result<Vec<u8>> {
             }
         }
     }
+    // ProvideCurrentCpuInfo tells the kernel its clock's rate, too. An emulated processor doesn't
+    // (it has no CPUID 0x15, by which macOS then divides), so without it macOS can't start.
     for path in [
         "Booter/Quirks/AvoidRuntimeDefrag",
         "Booter/Quirks/EnableWriteUnprotector",
@@ -696,7 +739,7 @@ fn opencore_config(sample: &[u8], mac: &Mac, start: Start) -> Result<Vec<u8>> {
     let vars = [
         ("csr-active-config", Value::Data(vec![0x7f, 0, 0, 0])),
         ("prev-lang:kbd", Value::Data(b"en-US:0".to_vec())),
-        ("boot-args", "keepsyms=1".into()),
+        ("boot-args", boot_args(crate::host::emulated()).into()),
         ("run-efi-updater", "No".into()),
     ];
     // A value is only written where there is none, so older ones are deleted first.
@@ -801,7 +844,7 @@ fn setup_disk(disk: &Path, archive: &Path, mac: &Mac, stage: &str, start: Start)
         ("firstboot.plist".into(), FIRSTBOOT_DAEMON.into()),
         (
             "stage".into(),
-            format!("{stage} {}\n", DISK_GB << 30).into_bytes(),
+            format!("{stage} {} {}\n", DISK_GB << 30, crate::host::patience()).into_bytes(),
         ),
         (
             "ssh.pub".into(),
@@ -889,13 +932,20 @@ pub fn build(inst: &Instance, recovery: &Path) -> Result<()> {
 
     log!("starting macOS Recovery");
     setup_disk(&setup, &archive, &mac, "install", Start::Recovery)?;
-    run_recovery(inst, &setup, recovery, Duration::from_secs(4 * 3600))?;
+    run_recovery(inst, &setup, recovery, patient(4 * 3600))?;
     // The installer restarts the VM without a word from the script.
     if let Some(why) = read_back(&setup, "result") {
         bail!("{why}{}", keep_log(&setup));
     }
 
-    log!("installing macOS (30 min or more)");
+    log!(
+        "installing macOS ({})",
+        if crate::host::emulated() {
+            "in software emulation, as there is no KVM: many hours, if it works: nobody has tried"
+        } else {
+            "30 min or more"
+        }
+    );
     let mut tries = 0;
     loop {
         setup_disk(&setup, &archive, &mac, "configure", Start::Any)?;
@@ -905,7 +955,7 @@ pub fn build(inst: &Instance, recovery: &Path) -> Result<()> {
         qemu::quit(inst);
         log!("setting up the installed macOS from Recovery");
         setup_disk(&setup, &archive, &mac, "configure", Start::Recovery)?;
-        run_recovery(inst, &setup, recovery, Duration::from_secs(1200))?;
+        run_recovery(inst, &setup, recovery, patient(1200))?;
         match read_back(&setup, "result").as_deref() {
             Some("ok") => break,
             Some(why) if why.starts_with("incomplete") && tries < 2 => {
@@ -923,7 +973,7 @@ pub fn build(inst: &Instance, recovery: &Path) -> Result<()> {
 
     log!("creating the agent user");
     qemu::start(inst, &[])?;
-    crate::macos::wait_key_login(inst, Duration::from_secs(1800)).map_err(|e| {
+    crate::macos::wait_key_login(inst, patient(1800)).map_err(|e| {
         e.context(format!(
             "the new macOS did not let agentpc in{}",
             shot(inst)
@@ -939,7 +989,7 @@ pub fn build(inst: &Instance, recovery: &Path) -> Result<()> {
     // From a fresh login the driver starts with its permissions, as it will in every VM.
     qemu::stop(inst)?;
     qemu::start(inst, &[])?;
-    let took = crate::ops::wait_ready(inst, Duration::from_secs(900))?;
+    let took = crate::ops::wait_ready(inst, patient(900))?;
     log!("{} ready in {}s", inst.name, took.as_secs());
     Ok(())
 }
@@ -995,7 +1045,7 @@ fn run_recovery(inst: &Instance, setup: &Path, recovery: &Path, limit: Duration)
                 ),
             };
         }
-        if start.elapsed() > Duration::from_secs(1500) {
+        if start.elapsed() > patient(1500) {
             bail!("could not run agentpc's script in Recovery{}", shot(inst));
         }
         // Keys typed before Recovery is up are lost, so this goes on until the script answers.
@@ -1021,7 +1071,7 @@ fn run_recovery(inst: &Instance, setup: &Path, recovery: &Path, limit: Duration)
 }
 
 fn type_command(inst: &Instance, attempt: u32) -> Result<()> {
-    let pause = |s| std::thread::sleep(Duration::from_secs(s));
+    let pause = |s| std::thread::sleep(patient(s));
     let mut vnc = Client::connect(inst.vnc_port(), &inst.ensure_vnc_password()?)?;
     // In case it shows its list of languages, with one chosen.
     if attempt % 2 == 1 {
@@ -1051,16 +1101,17 @@ fn wait_installed(inst: &Instance) -> Result<()> {
             .and_then(|mut q| q.execute("query-blockstats", None))
             .map(|stats| disk_bytes(&stats, "disk"))?
             .context("QEMU doesn't report the disk's use")?;
-        if quiet.add(bytes) && start.elapsed() > Duration::from_secs(600) {
+        if quiet.add(bytes, crate::host::patience()) && start.elapsed() > patient(600) {
             return Ok(());
         }
-        if start.elapsed() > Duration::from_secs(4 * 3600) {
-            bail!("macOS was not installed within 4 hours{}", shot(inst));
+        if start.elapsed() > patient(4 * 3600) {
+            bail!("macOS was not installed in time{}", shot(inst));
         }
     }
 }
 
-/// Tells when a disk has had next to no traffic for 6 minutes, from looks 30 s apart.
+/// Tells when a disk has had next to no traffic for 6 minutes (times `patience`), from looks 30 s
+/// apart.
 #[derive(Default)]
 struct Quiet {
     last: u64,
@@ -1068,11 +1119,11 @@ struct Quiet {
 }
 
 impl Quiet {
-    fn add(&mut self, bytes: u64) -> bool {
+    fn add(&mut self, bytes: u64, patience: u32) -> bool {
         let busy = bytes.abs_diff(self.last) > 8 << 20;
         self.last = bytes;
         self.looks = if busy { 0 } else { self.looks + 1 };
-        self.looks >= 12
+        self.looks >= 12 * patience
     }
 }
 
@@ -1266,12 +1317,12 @@ mod tests {
     #[test]
     fn a_disk_counts_as_quiet_after_six_minutes() {
         let mut q = Quiet::default();
-        assert!(!q.add(1 << 30));
+        assert!(!q.add(1 << 30, 1));
         for _ in 0..11 {
-            assert!(!q.add(1 << 30));
+            assert!(!q.add(1 << 30, 1));
         }
-        assert!(q.add((1 << 30) + 4096));
-        assert!(!q.add(2 << 30));
+        assert!(q.add((1 << 30) + 4096, 1));
+        assert!(!q.add(2 << 30, 1));
         let stats = serde_json::json!([
             {"device": "setup", "stats": {"rd_bytes": 1, "wr_bytes": 1}},
             {"device": "disk", "stats": {"rd_bytes": 5, "wr_bytes": 7}},
@@ -1286,6 +1337,61 @@ mod tests {
         settings.insert("A".to_string(), Dictionary::new().into());
         let e = set(&mut settings, "A/B", true.into()).unwrap_err();
         assert!(e.to_string().contains("no A/B"), "{e}");
+    }
+
+    #[test]
+    fn an_emulated_processor_has_nothing_of_kvm() {
+        assert!(cpu_for(false, 1).contains("kvm=on,+invtsc"));
+        let emulated = cpu_for(true, 3_000_000_000);
+        assert!(!emulated.contains("kvm") && emulated.contains("smap=off"));
+        assert!(emulated.ends_with("tsc-frequency=3000000000"));
+    }
+
+    #[test]
+    fn an_emulated_macos_gets_avx2_and_more_time() {
+        ensure_avx2("8.2.2").unwrap();
+        ensure_avx2("10.0").unwrap();
+        assert!(ensure_avx2("6.2.0").is_err());
+        assert!(boot_args(true).ends_with(" vti=9"));
+        assert_eq!(boot_args(false), "keepsyms=1");
+    }
+
+    /// Starts a VM as for Recovery, but with OpenCore's own shell where Apple's boot loader would be,
+    /// and leaves a picture of it in `opencore.png`: AGENTPC_HOME=$(mktemp -d) AGENTPC_APPLE_SMC_KEY=(any 64
+    /// letters) cargo test opencore_starts -- --ignored
+    #[test]
+    #[ignore = "downloads OpenCore and starts a VM"]
+    fn opencore_starts_in_a_vm() {
+        crate::image::ensure_ssh_key().unwrap();
+        std::fs::create_dir_all(cache_dir()).unwrap();
+        let archive = opencore().unwrap();
+        let mac = Mac {
+            model: mac_model("15"),
+            uuid: crate::macos::random_uuid().unwrap(),
+        };
+        let image: Image = "macos-15".parse().unwrap();
+        let inst = Instance::create_scratch("_opencore", &image).unwrap();
+        let (setup, recovery) = (inst.dir.join("setup.img"), inst.dir.join("recovery.img"));
+        setup_disk(&setup, &archive, &mac, "install", Start::Recovery).unwrap();
+        let mut zip = zip::ZipArchive::new(std::fs::File::open(&archive).unwrap()).unwrap();
+        let mut shell = Vec::new();
+        let name = "X64/EFI/OC/Tools/OpenShell.efi";
+        zip.by_name(name).unwrap().read_to_end(&mut shell).unwrap();
+        let loader = "System/Library/CoreServices/boot.efi".to_string();
+        crate::image::fat_disk(&recovery, "RECOVERY", 64 << 20, &[(loader, shell)]).unwrap();
+        let disk = inst.disk().to_string_lossy().into_owned();
+        quiet("qemu-img", &["create", "-q", "-f", "qcow2", &disk, "1G"]).unwrap();
+        qemu::create_vars(&inst.vars()).unwrap();
+        let mut extra = setup_drive(&setup);
+        extra.extend(sata_drive("recovery", &recovery, 3, 2));
+        qemu::start(&inst, &extra).unwrap();
+        std::thread::sleep(patient(15));
+        let running = inst.running();
+        let png = crate::screen::screenshot(&inst);
+        qemu::quit(&inst);
+        std::fs::remove_dir_all(&inst.dir).unwrap();
+        assert!(running, "the VM ended");
+        std::fs::write(home().join("opencore.png"), png.unwrap()).unwrap();
     }
 
     /// Downloads OpenCore and has its own checker judge the settings; run with AGENTPC_HOME set
@@ -1328,7 +1434,8 @@ mod tests {
                 let generic = generic.as_dictionary().unwrap();
                 assert_eq!(generic["SystemProductName"].as_string(), Some(model));
             }
-            assert_eq!(read_back(&disk, "stage").unwrap(), "install 85899345920");
+            let stage = format!("install 85899345920 {}", crate::host::patience());
+            assert_eq!(read_back(&disk, "stage").unwrap(), stage);
             assert_eq!(read_back(&disk, "result"), None);
             let hidden = read_back(&disk, "EFI/BOOT/.contentVisibility");
             assert_eq!(hidden.as_deref(), Some("Disabled"));

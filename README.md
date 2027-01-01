@@ -103,8 +103,10 @@ To build from source instead, see [Development](#development).
 The same installer works on x86_64 and ARM64 Linux, and `agentpc update` too. The binary is static, so it
 doesn't depend on the distribution.
 
-- **KVM.** VMs need `/dev/kvm`: virtualization turned on in the computer's firmware settings, or nested
+- **KVM.** VMs are fast with `/dev/kvm`: virtualization turned on in the computer's firmware settings, or nested
   virtualization in a VM. If you may not use it, `agentpc doctor` says how to join the `kvm` group.
+  Where there is none, as on most cloud machines, Ubuntu and Arch VMs run as containers at full speed, and
+  Windows ones in slow software emulation: see [Cloud machines without KVM](#cloud-machines-without-kvm).
 - **QEMU 8.2 or newer** (Ubuntu 24.04, Debian 13). The installer gets it, with its UEFI firmware, `qemu-img`, the
   OpenSSH client and `xz`, from `apt`, `dnf` (Fedora; RHEL and its rebuilds don't package this QEMU), `pacman` or `zypper`. It prints the command before
   running it; without one of these or `sudo` it says what to install.
@@ -129,6 +131,71 @@ doesn't depend on the distribution.
 - macOS VMs are written for x86_64 computers only, and **not yet tried on a real one**. See
   [macOS on Linux](#macos-on-linux).
 
+### Cloud machines without KVM
+
+Most cloud machines, and the ones coding agents get, are VMs themselves and have no `/dev/kvm`. An agentpc newer
+than 0.2.2 works there too. It picks the way by itself, and the tools are the same:
+
+| Guest | Runs | Speed |
+| --- | --- | --- |
+| Ubuntu, Arch | directly on the computer's processor, as a **container** with the same disk, desktop and network | full |
+| Windows | in QEMU's software emulation | many times slower than with KVM |
+| macOS (x86_64 computers) | in QEMU's software emulation, **not yet tried with macOS itself**: see [macOS on Linux](#macos-on-linux) | many times slower than with KVM |
+
+`agentpc doctor` says which way VMs run and what is missing, and `list_vms` and each start tell the agent.
+
+Measured on a 4-core, 15 GB cloud machine without KVM, with Ubuntu 24.04:
+
+| Step | Ubuntu, container | Ubuntu, emulation | Windows, emulation |
+| --- | --- | --- | --- |
+| Build the image (once) | ~2.5 min | ~25 min | ~1 h 40 min |
+| New VM, or `reset_vm` | ~2 s | ~6 s | ~14 s |
+| `run_command` | ~0.1 s | ~0.4 s | ~6 s (a background job's start or status: ~9 s) |
+| Screenshot | under 0.1 s | under 0.1 s | under 0.1 s |
+| Checkpoint / restore | ~0.3 s / ~2 s | ~2 s / ~4 s | ~17 s / ~15 s |
+| Start a stopped VM | ~2 s | ~70 s | ~6 min |
+| Open a web page in Chrome | ~2 s | ~30 s | not measured |
+| agentpc's own test of all tools (`scripts/smoke.py`) | ~1 min 45 s | ~10 min | ~31 min |
+
+A newer or specially compiled QEMU doesn't help: 11.2 built with every optimization started Windows more slowly than
+Ubuntu 24.04's 8.2 (~200 s and ~150 s until it answered SSH).
+
+**Containers.** The guest's own disk is started with its own systemd, users, desktop and network, but on this
+computer's kernel, because only a guest's kernel needs KVM. So:
+
+- **It isn't as closed as a VM.** `root` in it is an unprivileged user outside, but it shares the kernel, and
+  a hole in that is a way out. For programs you don't trust, use a computer with KVM, or set `AGENTPC_CONTAINERS=0`:
+  `--offline` cuts a container off from the network, but doesn't make it a VM. (32-bit x86 programs have no sockets in an offline one.)
+- **Building the Arch image** is the one time `root` in the container is this computer's own, as the build makes and mounts
+  file systems: the packages it installs run with those rights. `AGENTPC_CONTAINERS=0` avoids that (the build takes longer).
+- **Checkpoints save the disk, not the memory**: restoring one starts the VM, which takes a few seconds. They copy all
+  the VM has written so far, except on Btrfs and XFS.
+- Kernel modules can't be loaded, and `uname -r` shows this computer's kernel.
+- Screenshots and the viewer show the guest's own display server: nothing before its desktop starts, or once that hangs.
+  `read_vm_log` works then.
+- They need Linux 5.12 or newer, cgroup2, root with the right to mount and to make namespaces (an ordinary Docker container
+  hasn't got that), `/dev/fuse`, `/dev/net/tun`, loop devices, and `qemu-storage-daemon` (it comes with QEMU) and
+  `e2fsprogs`. Where one is missing, Ubuntu and Arch VMs run in emulation too.
+
+**Emulation** is used for Windows and macOS, and for all with `AGENTPC_CONTAINERS=0`:
+
+- **Build the image beforehand**, in the machine's setup and not in an agent's first `create_vm`. Keep `~/.agentpc` if
+  the machine is thrown away after each session, or it is built again.
+- **Checkpoint a VM that is set up**, and restore it, instead of repeating slow installs. Stopping one is what costs a slow start.
+- Give `run_command` a longer `timeout` or `background: true`, and `get_window_state` a `timeout_ms` of 30000 for a browser window.
+- One VM uses up to 4 of the computer's cores. Run few at once.
+- **Windows**: `launch_app` finds apps by name too slowly here and may give up; pass the program's `path` instead, and look for
+  its window with `list_windows` without a `pid`.
+- **Building Windows**: install two more packages before `agentpc image build windows` (`sudo apt install wimtools ntfs-3g`). With
+  them, and what containers need, agentpc copies Windows' files to its disk itself. Without them Windows' installer does,
+  which takes over an hour longer. Such an image also leaves out apps that take long to prepare (Xbox, Teams, Widgets,
+  Outlook and others; the Store has them), **turns off Microsoft Defender** and file indexing, which take most of an
+  emulated processor. If agentpc couldn't copy the files, and Windows' installer did, all of those are there.
+
+An image built in emulation has no snap, and no "command not found" hints: `sudo systemctl unmask --now snapd.socket
+snapd.service` brings snap back in an emulated VM. VMs get the computer's proxy and certificates, see
+[Networking](#networking). ARM64 computers without KVM are untried.
+
 ## Quick start
 
 **Ubuntu:**
@@ -148,7 +215,7 @@ builds its own once. agentpc downloads the official Windows 11 ARM64 ISO from Mi
 (7.3 GB, checksum-verified) unless you already have one:
 
 ```sh
-agentpc image build windows    # once: download + ~12 min install; or pass --iso <path>
+agentpc image build windows    # once: download + ~14 min install; or pass --iso <path>
 agentpc create windows         # ~4 s per VM
 ```
 
@@ -237,7 +304,7 @@ pick the server up automatically.
 | `create_vm` | Create a VM (optionally of a given version, size, or offline) and wait until its desktop is ready. Retrying it with the same `name` and image in the same session returns the VM already created, booting it if it was stopped. `open_in_browser: true` opens its viewer in the Mac’s default browser after readiness (default false; per-call only). Browser-launch failure warns without failing creation. `from_checkpoint: "<vm>/<label>"` makes a new, independent VM from a checkpoint's disk instead: it boots cold, `os`/`version` may be omitted (if given, they must be the source's image), and the checkpoint's memory, port forwards, owner, `offline` and job records are not carried over. Errors before any work: `invalid_checkpoint_ref`, `no_such_vm`, `no_such_checkpoint`, `image_mismatch` |
 | `start_vm` / `stop_vm` | Boot a stopped VM / shut one down cleanly |
 | `reset_vm` | Discard all changes: back to a fresh copy of the image |
-| `checkpoint_vm` / `restore_vm` | Save a VM's disk and memory under a label; go back to it in seconds. A running VM's guest first writes its pending data to disk (at most ~10 s; otherwise the reply says "not flushed") |
+| `checkpoint_vm` / `restore_vm` | Save a VM's disk and memory under a label; go back to it in seconds. A running VM's guest first writes its pending data to disk (at most ~10 s, or ~80 s on Windows without KVM; otherwise the reply says "not flushed") |
 | `delete_checkpoint` | Delete one checkpoint by label; the VM is untouched |
 | `delete_vm` | Delete a VM with its disk and checkpoints |
 | `take_screenshot` | PNG screenshot from the hypervisor; `save_to` also writes it to a path on your Mac |
@@ -338,7 +405,7 @@ blocks see no extra output. Read the typed fields and `isError`; the full contra
   `status_mismatched`, `no_response`, `malformed`) / `http_status`, `attempts`, `waited_ms` and `error_code`
   (such as `probe_unsupported` when the guest's bash has no `/dev/tcp` or it has no `timeout` command).
   Anything but `ready` is a tool error, and `timed_out` keeps the last observation. `timeout_seconds` bounds
-  the waiting, not the wall clock: a call can run about 5 s past it. With `job_id` the wait ends early
+  the waiting, not the wall clock: a call can run about 5 s past it (on Windows without KVM, up to about 25 s). With `job_id` the wait ends early
   (`job_failed`) only for a proven failure: a nonzero exit, a stopped job or one that never started; a job
   that exited 0 (a server may outlive its wrapper), is queued, running, missing or unreadable is not
   failure. Ready describes the endpoint, not a process: nothing checks who owns the port, so it does not
@@ -408,7 +475,7 @@ doing anything, and carry on past a failure (exit status 1 if any failed). Every
 | Command | Description |
 | --- | --- |
 | `agentpc image pull <image>` | Download a published image, e.g. `ubuntu`, `ubuntu-22.04`, `ubuntu-x86apps`, `t3os`, `arch`, `arch-x86apps` or a pinned `ubuntu-24.04-YYYYMMDD` / `arch-rolling-YYYYMMDD`. Pulling again after a failure continues where the download stopped |
-| `agentpc image build <image> [--iso <path>]` | Build an image locally (Ubuntu ~3 min, Arch ~6 min, `ubuntu-x86apps` ~8 min, `arch-x86apps` and `t3os` ~10 min, Windows ~12 min + ISO download, macOS ~11 min + ~18 GB download; for macOS `--iso` takes a restore image, `.ipsw`). macOS on x86_64 Linux needs `--accept-apple-license`, and its `--iso` is a `BaseSystem.dmg` |
+| `agentpc image build <image> [--iso <path>]` | Build an image locally (Ubuntu ~3 min, Arch ~6 min, `ubuntu-x86apps` ~8 min, `arch-x86apps` and `t3os` ~10 min, Windows ~14 min + ISO download, macOS ~11 min + ~18 GB download; for macOS `--iso` takes a restore image, `.ipsw`). macOS on x86_64 Linux needs `--accept-apple-license`, and its `--iso` is a `BaseSystem.dmg` |
 | `agentpc image ls` (`list`) | List local images with their OS versions |
 | `agentpc image info <image>` | Version, source, build date and desktop server of an image |
 | `agentpc image rm <image>…` (`delete`) | Delete local images (refused while VMs, or a build, pull or snapshot, use one) |
@@ -530,6 +597,8 @@ registry-side immutable tags, a tag check and creation are not atomic.
 | `AGENTPC_IMAGE_REPO` | `ghcr.io/pawanpaudel93/agentpc` | Package for `image pull`/`push` (tagged by image name) |
 | `WIN_ISO` | an earlier download, a matching ISO in `~/Downloads`, else a download | Windows ISO used by `image build windows-…` without `--iso` |
 | `AGENTPC_MAPPED_RAM` | on for Linux, off for a Mac | `0` or `1` turns starting VMs from [saved memory kept as a file](#how-it-works) off or on. Never used for macOS VMs |
+| `AGENTPC_CONTAINERS` | unset | `0` runs Ubuntu and Arch VMs in emulation on a Linux computer without KVM, not [as containers](#cloud-machines-without-kvm) |
+| `AGENTPC_GUEST_PROXY` | unset | On a Linux computer, `0` keeps its [proxy and certificates](#networking) from VMs; `1` also hands over a proxy whose address has a login in it (this computer's other users can then read that in its process list as a VM starts) |
 | `AGENTPC_KEEP_RUNNING` | unset | `1` keeps VMs running when the MCP session that started them ends |
 
 Each VM gets its own ports on `127.0.0.1`, derived from its slot number `n` (an existing VM
@@ -622,6 +691,7 @@ The guest login is `agent` / `agent` for the desktop and `sudo`; SSH takes only 
 - **Windows build.** agentpc writes a small setup disk next to the ISO: an unattended-install
   answer file (adapted from [dockur/windows-arm](https://github.com/dockur/windows-arm)), Red
   Hat's ARM64 virtio drivers, and a first-logon script that installs OpenSSH and cua-driver (telemetry off).
+  On x86_64 Linux, and wherever there is no KVM, OpenSSH is a release of Microsoft's own (v9.5.0.0p1-Beta, pinned), elsewhere Windows Update's, which takes about 10 minutes longer.
   Windows Setup then runs in QEMU with no clicks; if that script fails, the build stops at once
   (see `C:\OEM\failed.txt` and `C:\OEM\setup.log` in the guest) instead of timing out.
 - **macOS build.** Apple's installer writes the restore image to a new disk and agentpc creates the
@@ -650,7 +720,8 @@ The guest login is `agent` / `agent` for the desktop and `sudo`; SSH takes only 
 - **Agent-ready guests.** Each time a snapshot is captured, a prepare script turns off what
   interrupts unattended work (Windows SmartScreen, updates, first-run and tip pop-ups; Ubuntu's
   background apt jobs and SSH welcome text; Arch's pacman timers; macOS's automatic updates, security ones
-  included, and its screen lock) and installs Google Chrome on Ubuntu for
+  included, and its screen lock), compiles PowerShell for this very Windows (a new one recompiles it at every start, 5 s
+  each time; now a command takes under 1 s) and turns off Windows' tasks for that, and installs Google Chrome on Ubuntu for
   cua-driver's browser tools (Arch's image ships Chromium).
 
 ## Troubleshooting & guest tips
@@ -703,7 +774,16 @@ Mac's network (a VPN or proxy configured on the Mac applies to a VM's outbound t
 - **Offline VMs** (`--offline` / `offline: true`) can't reach `10.0.2.2` or the internet, but
   TCP ports you forward from the Mac still reach them. UDP forwards don't work there: the
   offline network drops every UDP datagram the guest sends, replies included.
-- **Corporate proxy / CA:** a guest inherits no proxy settings from the Mac. Set `HTTP_PROXY`
+- **Proxy / CA on Linux hosts:** Ubuntu, Arch and Windows VMs get the proxy that agentpc's own environment names
+  (`https_proxy`, `http_proxy` and `no_proxy`, in either case) and the certificates the computer's owner added to
+  its trusted ones (as files in the folders `update-ca-certificates` and `update-ca-trust` read, or with `trust anchor`), at each start (needs an agentpc newer than 0.2.2). A proxy on the computer's own `127.0.0.1`
+  becomes `10.0.2.2` in the guest. Logins, `sudo`, `apt` and the browser use them (on Windows new logins, the browsers, PowerShell and
+  services). A browser can't use a proxy with a login in its address, and Windows itself only an `http://` one without. Proxy settings
+  you made in a VM yourself stay (in `/etc/environment`, a profile or apt's settings on Linux). Images you push never contain any of it;
+  the snapshot this computer's own VMs resume from does.
+  A proxy address with a login in it is only handed over with [`AGENTPC_GUEST_PROXY=1`](#configuration); `0` turns all of this off.
+  Certificates that add up to more than 12,000 characters are not given to Windows VMs, and over 60,000 to none.
+- **Corporate proxy / CA elsewhere:** a guest inherits no proxy settings from a Mac, and macOS guests none at all. Set `HTTP_PROXY`
   and `HTTPS_PROXY` inside the guest, and import your corporate root CA with
   `Import-Certificate` (Windows), `update-ca-certificates` (Ubuntu),
   `sudo trust anchor --store <cert>` (Arch) or `sudo security add-trusted-cert -d -r trustRoot
@@ -735,7 +815,7 @@ already running — then rerun the command. If its reply was `connection_lost` w
   Stop-Service wuauserv; Set-Service wuauserv -StartupType Disabled
   ```
 
-- **Defender real-time protection is on.** agentpc only disables SmartScreen, not Defender, so
+- **Defender real-time protection is on** (usually off in an image built without KVM, see [there](#cloud-machines-without-kvm)). agentpc only disables SmartScreen, not Defender, so
   Defender may quarantine a freshly built or unsigned test binary. Exclude your work directory
   with `Add-MpPreference -ExclusionPath C:\work`, or turn real-time monitoring off with
   `Set-MpPreference -DisableRealtimeMonitoring $true` (Tamper Protection may block the latter).
@@ -768,7 +848,8 @@ already running — then rerun the command. If its reply was `connection_lost` w
 
 ### macOS on Linux
 
-Experimental: the build has only been run with a stand-in for macOS, not with macOS itself.
+Experimental: the build has only been run with a stand-in for macOS, not with macOS itself. Without KVM it is
+software emulation, which an agentpc newer than 0.2.2 tries: expect an install to take many hours.
 
 **Apple's license allows macOS only on Apple-branded computers**, and in VMs only on ones already
 running macOS. agentpc includes no Apple software; whether you may do this on your computer is for
@@ -776,8 +857,8 @@ you to know, and the build doesn't start without `--accept-apple-license`.
 
 An x86_64 computer needs:
 
-- a processor with AVX2 (Intel from 2013 on, AMD Ryzen), KVM, and 90 GB of free disk;
-- KVM set to ignore unknown processor registers: `echo 'options kvm ignore_msrs=1' | sudo tee
+- 90 GB of free disk, and for any speed KVM and a processor with AVX2 (Intel from 2013 on, AMD Ryzen);
+- KVM, where there is one, set to ignore unknown processor registers: `echo 'options kvm ignore_msrs=1' | sudo tee
   /etc/modprobe.d/agentpc-kvm.conf`, then restart;
 - the 64-character key from your Apple computer's SMC chip, in `~/.agentpc/apple-smc-key` or
   `$AGENTPC_APPLE_SMC_KEY`. agentpc doesn't include it.
@@ -820,7 +901,8 @@ and agentpc is not affiliated with it. It needs an agentpc newer than 0.2.1.
 - **Tailscale** is off for the same reason: `sudo systemctl enable --now tailscaled`, then
   `sudo tailscale up --operator=$USER`.
 - **Agent screens** are X displays of their own (`:99` and `:101` up), apart from the desktop in
-  agentpc's viewer. Their VNC password is `agent`.
+  agentpc's viewer. Their VNC password is `agent`. After a start that doesn't resume a saved VM (without KVM,
+  any) they take about 30 s, as t3os first looks for a GPU.
 - A VM gets 8 GB of memory, 4 CPUs and a 64 GB disk, which is what t3os asks for in a VM.
 - **A new t3os release** needs a new image, not a new agentpc: delete the VMs of the old one and
   run `agentpc image build t3os`, which always takes the newest release (a published image has
@@ -930,7 +1012,7 @@ To only reclaim disk space, `agentpc clean` deletes what can be downloaded again
   off. Don't use them for anything that needs those protections.
 - VMs can reach the internet and, through its gateway `10.0.2.2`, services on your Mac. Create
   a VM with `--offline` (`offline: true` in `create_vm`) to cut both off, e.g. for untrusted
-  software; SSH, the viewer and forwarded ports keep working.
+  software (not where VMs run as [containers](#cloud-machines-without-kvm)); SSH, the viewer and forwarded ports keep working.
 - The MCP tools carry annotations: `list_vms`, `take_screenshot`, `list_desktop_tools`,
   `inspect_desktop`, `get_job_status`, `list_jobs`, `wait_for_service`, `list_forwards` and `read_vm_log` are read-only, and tools that discard or overwrite state (including `download_file`, which writes
   to your Mac) are marked destructive, so clients can auto-approve or confirm accordingly.

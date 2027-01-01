@@ -34,7 +34,19 @@ as_agent() {
 if [ ! -e "$stamp" ]; then
     # Not in /tmp: in Ubuntu 26.04 that is memory.
     work=$(mktemp -d /var/tmp/agentpc-t3os.XXXXXX)
-    trap 'rm -rf "$work" /target /cdrom/t3os' EXIT
+    # A container has the computer's kernel, with its settings, and no boot loader. What t3os does
+    # to them as it is set up, by these names, then does nothing.
+    mine=
+    if [ -d /run/agentpc ]; then
+        for name in sysctl update-grub; do
+            [ ! -e "/usr/local/sbin/$name" ] || continue
+            printf '#!/bin/sh\n' > "/usr/local/sbin/$name"
+            chmod 755 "/usr/local/sbin/$name"
+            mine="$mine /usr/local/sbin/$name"
+        done
+    fi
+    # shellcheck disable=SC2086 # a list
+    trap 'rm -rf "$work" /target /cdrom/t3os $mine' EXIT
     chmod 755 "$work"
     mkdir "$work/bin" "$work/keys"
 
@@ -122,8 +134,10 @@ EOF
         sleep 20
     done
     # It also ends without a step that keeps failing, and says so. An image needs them all.
-    if ! grep -q 't3os: ready' /etc/issue; then
-        grep 't3os: ' /etc/issue >&2
+    # Older releases write it to the first of these.
+    said=$(cat /etc/issue /etc/issue.d/*.issue 2>/dev/null | grep 't3os: ' || true)
+    if ! echo "$said" | grep -q 't3os: ready'; then
+        echo "t3os: its first boot ended without saying that it is ready: $said" >&2
         tail -n 40 "$work/log" >&2
         exit 1
     fi
@@ -135,7 +149,8 @@ EOF
         chmod 600 /swapfile
         mkswap -L swap /swapfile >/dev/null
         echo '/swapfile none swap sw 0 0' >> /etc/fstab
-        swapon /swapfile
+        # Not in a container, whose swap is the computer's.
+        [ -d /run/agentpc ] || swapon /swapfile
     fi
 
     # A VM makes these for itself when it first starts T3 Code or Tailscale.

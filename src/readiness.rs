@@ -51,6 +51,15 @@ impl Pacing {
         transport: Duration::from_secs(3),
         grace: Duration::from_millis(500),
     };
+
+    /// For a guest that needs `times` as long for the same (`container::patience`).
+    pub fn patient(times: u32) -> Pacing {
+        let one = Pacing::DEFAULT;
+        Pacing {
+            transport: one.transport * times,
+            ..one
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize, JsonSchema, Clone, Copy, Debug, PartialEq, Eq)]

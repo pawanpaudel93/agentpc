@@ -7,6 +7,7 @@
 #[path = "../src/guest.rs"]
 mod guest;
 
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
@@ -293,30 +294,44 @@ fn the_windows_flush_parses() {
     parses_in_pwsh(WINDOWS_FLUSH);
 }
 
-/// Get-Volume and Write-VolumeCache exist only on Windows: stand-ins with their shape. Volumes
-/// C and D are fixed NTFS; E is removable, F is FAT32, and one fixed NTFS volume has no letter.
-const VOLUME_STUBS: &str = r#"function Get-Volume { [CmdletBinding()] param() @(
-  [pscustomobject]@{ DriveLetter = [char]'C'; DriveType = 'Fixed'; FileSystem = 'NTFS' },
-  [pscustomobject]@{ DriveLetter = [char]'D'; DriveType = 'Fixed'; FileSystem = 'NTFS' },
-  [pscustomobject]@{ DriveLetter = [char]'E'; DriveType = 'Removable'; FileSystem = 'NTFS' },
-  [pscustomobject]@{ DriveLetter = [char]'F'; DriveType = 'Fixed'; FileSystem = 'FAT32' },
-  [pscustomobject]@{ DriveLetter = $null; DriveType = 'Fixed'; FileSystem = 'NTFS' }) }
+/// `fsutil` and the volume cmdlets exist only on Windows: stand-ins. Drives C and D are fixed NTFS;
+/// E is removable, F is FAT32 and G an empty card reader. `fsutil` fails for `$global:old`, like
+/// one that can't flush, and both for `$global:failOn`. `$global:folder` is a folder's letter.
+const VOLUME_STUBS: &str = r#"function Drive($Name, $DriveType, $DriveFormat, $IsReady = $true) { [pscustomobject]@{ Name = $Name; DriveType = $DriveType; DriveFormat = $DriveFormat; IsReady = $IsReady } }
+$global:drives = @((Drive 'C:\' Fixed NTFS), (Drive 'D:\' Fixed NTFS), (Drive 'E:\' Removable NTFS), (Drive 'F:\' Fixed FAT32), (Drive 'G:\' Fixed $null $false))
 $global:flushed = @()
-function Write-VolumeCache { [CmdletBinding()] param($DriveLetter) if ("$DriveLetter" -eq $global:failOn) { throw "flush of $DriveLetter failed" }; $global:flushed += "$DriveLetter" }"#;
+function fsutil { if ("$args" -notmatch '^volume flush ([A-Z]):$') { throw "fsutil $args" }; $l = $Matches[1]; $global:LASTEXITCODE = [int]($l -in $global:old, $global:failOn); if (-not $global:LASTEXITCODE) { $global:flushed += $l } }
+function Get-Volume { [CmdletBinding()] param($DriveLetter) if ("$DriveLetter" -ne $global:folder) { 'a volume' } }
+function Write-VolumeCache { [CmdletBinding()] param($DriveLetter) if ("$DriveLetter" -eq $global:failOn) { throw "flush of $DriveLetter failed" }; $global:flushed += "cache $DriveLetter" }"#;
+
+/// Whether the flush succeeds, and what it printed, after `set`.
+fn windows_flush(set: &str) -> (bool, String) {
+    let drives = "[IO.DriveInfo]::GetDrives()";
+    assert!(WINDOWS_FLUSH.contains(drives));
+    pwsh_run(
+        &format!(
+            "$global:old = ''; $global:failOn = ''; $global:folder = ''\n{VOLUME_STUBS}\n{set}"
+        ),
+        &WINDOWS_FLUSH.replace(drives, "$global:drives"),
+        "\"FLUSHED $($global:flushed -join ',')\"",
+        None,
+    )
+}
 
 #[test]
 fn the_windows_flush_writes_every_fixed_ntfs_volume_and_nothing_else() {
     if !have_pwsh() {
         return;
     }
-    let (ok, out) = pwsh_run(
-        &format!("$global:failOn = ''\n{VOLUME_STUBS}"),
-        WINDOWS_FLUSH,
-        "\"FLUSHED $($global:flushed -join ',')\"",
-        None,
-    );
+    let (ok, out) = windows_flush("");
     assert!(ok, "{out}");
     assert!(out.contains("FLUSHED C,D"), "{out}");
+    let (ok, out) = windows_flush("$global:old = 'C'");
+    assert!(ok, "{out}");
+    assert!(out.contains("FLUSHED cache C,D"), "{out}");
+    let (ok, out) = windows_flush("$global:failOn = 'D'; $global:folder = 'D'");
+    assert!(ok, "{out}");
+    assert!(out.contains("FLUSHED C"), "{out}");
 }
 
 #[test]
@@ -324,14 +339,91 @@ fn a_failing_windows_flush_exits_nonzero() {
     if !have_pwsh() {
         return;
     }
+    for set in ["$global:failOn = 'D'", "$global:drives = @()"] {
+        let (ok, out) = windows_flush(set);
+        assert!(!ok, "{out}");
+        assert!(!out.contains("FLUSHED"), "{out}");
+    }
+}
+
+// =============================================================================================
+// The host's proxy and certificates in a Windows guest
+
+/// A registry, certificate store and `netsh` of its own. A certificate that says `ABC` is none.
+const WINDOWS_NETWORK_STUBS: &str = r#"$global:reg = @{}; $global:winhttp = ''; $global:roots = @(); $env:COMPUTERNAME = 'VM7'
+function Key($Path, $Name) { (($Path -split '\\')[-1]) + '.' + $Name }
+function Get-ItemProperty { param($Path, $ErrorAction) $o = [pscustomobject]@{}; $p = ($Path -split '\\')[-1] + '.'; foreach ($k in @($global:reg.Keys)) { if ($k.StartsWith($p)) { $o | Add-Member $k.Substring($p.Length) $global:reg[$k] } }; $o }
+function Set-ItemProperty { param($Path, $Name, $Value, $Type) $global:reg[(Key $Path $Name)] = $Value }
+function Remove-ItemProperty { [CmdletBinding()] param($Path, $Name) $global:reg.Remove((Key $Path $Name)) }
+function netsh { $global:LASTEXITCODE = 0
+  if ("$args" -eq 'winhttp show proxy') { if ($global:winhttp) { "Proxy: $($global:winhttp)" } else { 'Direct' } }
+  elseif ("$args" -eq 'winhttp reset proxy') { $global:winhttp = '' }
+  elseif ("$args" -match '^winhttp set proxy proxy-server=(\S+) ') { $global:winhttp = $Matches[1] }
+  else { throw "netsh $args" } }
+function New-Object { param($TypeName, $ArgumentList)
+  if ($TypeName -match 'X509Store$') { $s = [pscustomobject]@{}; $s | Add-Member ScriptMethod Open { }; $s | Add-Member ScriptMethod Close { }
+    $s | Add-Member ScriptMethod Add { $global:roots += $args[0] }; $s | Add-Member ScriptMethod Remove { $gone = $args[0]; $global:roots = @($global:roots | Where-Object { $_ -ne $gone }) }; return $s }
+  $said = [Text.Encoding]::ASCII.GetString($ArgumentList[0]); if ($said -eq 'ABC') { throw 'not a certificate' }; $said }
+function Give($Lines) { Apply ([Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($Lines -join "`n"))) }
+function Say($What) { "$What " + ((@($global:reg.Keys) | Sort-Object | ForEach-Object { "$_=$($global:reg[$_])" }) -join ' ') + " winhttp=$($global:winhttp) roots=$($global:roots -join ',')" }"#;
+
+#[test]
+fn a_windows_guest_gets_the_hosts_network_and_keeps_what_its_user_set() {
+    if !have_pwsh() {
+        return;
+    }
+    let script = include_str!("../guests/windows/host-network.ps1");
+    parses_in_pwsh(script);
+    // Off Windows a backslash separates no folders.
+    let here = script
+        .replace(r"$env:ProgramData\agentpc", "$env:ProgramData/agentpc")
+        .replace(r"$dir\host", "$dir/host");
+    let data = tempdir();
+    let pem = |body| format!("-----BEGIN CERTIFICATE-----\n{body}\n-----END CERTIFICATE-----");
     let (ok, out) = pwsh_run(
-        &format!("$global:failOn = 'D'\n{VOLUME_STUBS}"),
-        WINDOWS_FLUSH,
-        "\"FLUSHED $($global:flushed -join ',')\"",
+        &format!(
+            "$env:ProgramData = '{}'\n{WINDOWS_NETWORK_STUBS}\nfunction Apply {{\n{here}\n}}",
+            data.0.display()
+        ),
+        &format!(
+            r#"$certs = "{bad}", "{good}"
+Give (@('http_proxy=http://10.0.2.2:1', 'https_proxy=http://a@b:2', 'no_proxy=.corp,a.test,10.0.0.0/8') + $certs); Say given
+$global:reg['Environment.HTTP_PROXY'] = 'mine'; $global:reg['Internet Settings.ProxyServer'] = 'mine:1'; $global:winhttp = 'mine:1'
+Give $certs; Say certificates
+Give @('http_proxy=http://10.0.2.2:3'); Say again
+Give @(); Say nothing
+$global:reg = @{{}}; $global:winhttp = ''
+Give @('http_proxy=http://10.0.2.2:3'); Give @(); Say clean"#,
+            bad = pem("QUJD"),
+            good = pem("REVG"),
+        ),
+        "",
         None,
     );
-    assert!(!ok, "{out}");
-    assert!(!out.contains("FLUSHED"), "{out}");
+    assert!(ok, "{out}");
+    let pem_at = format!("{}/agentpc/host-network.pem", data.0.display());
+    let on = "Internet Settings.ProxyEnable=1";
+    let mine = format!(
+        "{on} Internet Settings.ProxyOverride=corp;*.corp;a.test;*.a.test;<local> Internet Settings.ProxyServer=mine:1 winhttp=mine:1"
+    );
+    assert_eq!(
+        out.lines().collect::<Vec<_>>(),
+        [
+            format!(
+                "given Environment.HTTP_PROXY=http://10.0.2.2:1 Environment.HTTPS_PROXY=http://a@b:2 \
+                 Environment.NO_PROXY=.corp,a.test,10.0.0.0/8,VM7 Environment.NODE_EXTRA_CA_CERTS={pem_at} \
+                 {on} Internet Settings.ProxyOverride=corp;*.corp;a.test;*.a.test;<local> \
+                 Internet Settings.ProxyServer=http=10.0.2.2:1 winhttp=http=10.0.2.2:1 roots=DEF"
+            ),
+            format!(
+                "certificates Environment.HTTP_PROXY=mine Environment.NODE_EXTRA_CA_CERTS={pem_at} \
+                 {mine} roots=DEF"
+            ),
+            format!("again Environment.HTTP_PROXY=mine {mine} roots="),
+            format!("nothing Environment.HTTP_PROXY=mine {mine} roots="),
+            "clean Internet Settings.ProxyEnable=0 winhttp= roots=".to_string(),
+        ]
+    );
 }
 
 // =============================================================================================
@@ -514,6 +606,61 @@ fn windows_cleanup_fails_when_a_task_will_not_unregister() {
     assert!(!cleared(&out), "{out}");
 }
 
+#[test]
+fn the_desktop_starts_over_when_what_an_earlier_start_gave_it_changed() {
+    let dir = tempdir();
+    let (state, calls, marker) = (
+        dir.0.join("state"),
+        dir.0.join("calls"),
+        dir.0.join("marker"),
+    );
+    let systemctl = dir.0.join("systemctl");
+    let log = format!("#!/bin/sh\necho \"$*\" >> '{}'\n", calls.display());
+    std::fs::write(&systemctl, log).unwrap();
+    std::fs::set_permissions(&systemctl, PermissionsExt::from_mode(0o755)).unwrap();
+    // `waited` is what happens while another one has the lock.
+    let restarts = |before: Option<&str>, network: &str, cut_short: bool, waited: &str| {
+        for f in [&state, &marker] {
+            let _ = std::fs::remove_file(f);
+        }
+        std::fs::write(&calls, "").unwrap();
+        if let Some(text) = before {
+            std::fs::write(&state, text).unwrap();
+        }
+        if cut_short {
+            std::fs::write(&marker, "").unwrap();
+        }
+        let given = state.to_string_lossy();
+        // It isn't ready yet: what it gets doesn't wait for that.
+        let script = linux_settle("false", None, None, network, Some(&given))
+            .replace("/run/agentpc-new-desktop", &marker.to_string_lossy());
+        let stubs = format!(
+            "flock() {{ shift; {waited}; \"$@\"; }}; sudo() {{ \"$@\"; }}; pgrep() {{ :; }}; \
+             id() {{ echo 7; }}"
+        );
+        let out = Command::new("/bin/sh")
+            .args(["-c", &format!("{stubs}\n{script}")])
+            .env("PATH", format!("{}:/usr/bin:/bin", dir.0.display()))
+            .env("STATE", &state)
+            .env("MARKER", &marker)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        assert!(!marker.exists());
+        std::fs::read_to_string(&calls).unwrap()
+    };
+    let again = "stop lightdm\nrestart user@7\nstart lightdm\n";
+    let change = "echo b > \"$STATE\"";
+    assert_eq!(restarts(Some("a"), change, false, ":"), again);
+    assert_eq!(restarts(Some("a"), "rm \"$STATE\"", false, ":"), again);
+    assert_eq!(restarts(Some("a"), "true", false, ":"), "");
+    assert_eq!(restarts(None, change, false, ":"), "");
+    assert_eq!(restarts(Some("a"), "false", false, ":"), "");
+    // An earlier try that was cut short is done again, or waited for if it still goes on.
+    assert_eq!(restarts(Some("b"), "true", true, ":"), again);
+    assert_eq!(restarts(Some("b"), "true", true, "rm \"$MARKER\""), "");
+}
+
 /// Run a Linux settle script with a `sudo` that records its arguments and fails for
 /// commands starting with one of `fail`. Returns (stdout, recorded calls).
 fn run_linux_settle(script: &str, fail: &str) -> (String, String) {
@@ -542,9 +689,16 @@ fn run_linux_settle(script: &str, fail: &str) -> (String, String) {
 
 #[test]
 fn a_linux_guest_is_settled_in_one_script_and_each_step_reports_its_own_failure() {
-    let script = linux_settle("true", Some("Asia/Kathmandu"), Some("hardware"));
+    let script = linux_settle(
+        "true",
+        Some("Asia/Kathmandu"),
+        Some("hardware"),
+        "sudo host-network",
+        None,
+    );
     let calls = "date -s @1700000000.042\n\
                  /usr/local/sbin/agentpc-fex-tso hardware\n\
+                 host-network\n\
                  timedatectl set-timezone Asia/Kathmandu\n";
     let failures = |said: &str| {
         said_lines(said)
@@ -560,8 +714,10 @@ fn a_linux_guest_is_settled_in_one_script_and_each_step_reports_its_own_failure(
     assert_eq!(did, calls);
     let (said, _) = run_linux_settle(&script, "/usr/local/sbin/agentpc-fex-tso");
     assert_eq!(failures(&said), [FEX_FAILED]);
+    let (said, _) = run_linux_settle(&script, "host-network");
+    assert_eq!(failures(&said), [NETWORK_FAILED]);
     // Zone already applied, not an x86apps guest: only the clock.
-    let (_, did) = run_linux_settle(&linux_settle("true", None, None), "");
+    let (_, did) = run_linux_settle(&linux_settle("true", None, None, "true", None), "");
     assert_eq!(did, "date -s @1700000000.042\n");
     // The time only once the guest is ready, after what a login may print.
     assert_eq!(said_lines(&said).next(), Some(TIME_WANTED));
@@ -582,15 +738,16 @@ fn a_macos_guest_is_settled_the_same_way() {
 
 #[test]
 fn a_windows_guest_looks_its_zone_up_only_when_no_guest_has() {
-    let lookup = windows_settle(1, Some("Asia/Kathmandu"), None);
+    let lookup = windows_settle(1, Some("Asia/Kathmandu"), None, "");
     assert!(lookup.contains("AgentpcIcu]::Win('Asia/Kathmandu')"));
     let known = windows_settle(
         1_700_000_000_000,
         Some("Asia/Kathmandu"),
         Some("Nepal Standard Time"),
+        "",
     );
     assert!(known.contains("$w = 'Nepal Standard Time'") && !known.contains("Add-Type"));
-    assert!(!windows_settle(1, None, None).contains("tzutil"));
+    assert!(!windows_settle(1, None, None, "").contains("tzutil"));
 
     if !have_pwsh() {
         return;
@@ -614,7 +771,7 @@ fn a_windows_guest_looks_its_zone_up_only_when_no_guest_has() {
     // No icu.dll off Windows, so the lookup fails; the clock and the reply survive it.
     assert_eq!(run(&lookup, ok), ["clock 1970-01-01T00:00:00", ZONE_FAILED]);
     assert_eq!(
-        run(&windows_settle(1, None, None), ok),
+        run(&windows_settle(1, None, None, ""), ok),
         ["clock 1970-01-01T00:00:00"]
     );
 }

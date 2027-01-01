@@ -104,7 +104,7 @@
                 <tr><th>Requirement</th><th>Details</th></tr>
               </thead>
               <tbody>
-                <tr><td>Hardware</td><td>Apple Silicon Mac, M1 or later (tested on M4), or an x86_64 or ARM64 Linux computer with KVM (tested on x86_64).</td></tr>
+                <tr><td>Hardware</td><td>Apple Silicon Mac, M1 or later (tested on M4), or an x86_64 or ARM64 Linux computer (tested on x86_64). Linux needs KVM for fast Windows and macOS VMs; without it, as on most cloud machines, an agentpc newer than 0.2.2 runs Ubuntu and Arch ones as containers at full speed (they share the computer's kernel, so not for programs you don't trust), and Windows (and, untried, macOS) in software emulation, many times slower.</td></tr>
                 <tr><td>macOS version</td><td>On a Mac: a version QEMU supports: the current one and, for up to two years, the previous one (tested on macOS 15).</td></tr>
                 <tr><td>Runtime</td><td>QEMU, from Homebrew on a Mac (the installer adds Homebrew too if needed) or the distribution's packages on Linux (8.2 or newer). The installer handles it.</td></tr>
                 <tr><td>Memory</td><td>4 GB per running Ubuntu or Arch VM, 8 GB per running Windows, macOS or t3os VM.</td></tr>
@@ -265,7 +265,7 @@
                 </tr>
                 <tr>
                   <td>Through a corporate proxy</td>
-                  <td>Guests inherit no proxy. Set <code translate="no">HTTP_PROXY</code>/<code translate="no">HTTPS_PROXY</code> in the guest and import your root CA (<code translate="no">Import-Certificate</code> on Windows, <code translate="no">update-ca-certificates</code> on Ubuntu, <code translate="no">sudo trust anchor --store &lt;cert&gt;</code> on Arch, <code translate="no">sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain &lt;cert&gt;</code> on macOS, in a Terminal on its desktop: its password dialog can't be answered over SSH).</td>
+                  <td>On a Linux host, Ubuntu, Arch and Windows guests get its proxy (<code translate="no">https_proxy</code>, <code translate="no">http_proxy</code>, <code translate="no">no_proxy</code>) and the certificates added to its trusted ones (needs an agentpc newer than 0.2.2). macOS guests, and all on a Mac, inherit no proxy. Set <code translate="no">HTTP_PROXY</code>/<code translate="no">HTTPS_PROXY</code> in the guest and import your root CA (<code translate="no">Import-Certificate</code> on Windows, <code translate="no">update-ca-certificates</code> on Ubuntu, <code translate="no">sudo trust anchor --store &lt;cert&gt;</code> on Arch, <code translate="no">sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain &lt;cert&gt;</code> on macOS, in a Terminal on its desktop: its password dialog can't be answered over SSH).</td>
                 </tr>
               </tbody>
             </table>
@@ -288,6 +288,8 @@
                 <tr><td><code translate="no">WIN_ISO</code></td><td>Windows ISO used by <code translate="no">image build windows-…</code> without <code translate="no">--iso</code>.</td></tr>
                 <tr><td><code translate="no">AGENTPC_APPLE_SMC_KEY</code></td><td>macOS on x86_64 Linux only: the key from your own Apple computer. Default: what <code translate="no">~/.agentpc/apple-smc-key</code> holds.</td></tr>
                 <tr><td><code translate="no">AGENTPC_MAPPED_RAM</code></td><td><code translate="no">0</code> or <code translate="no">1</code> turns starting VMs from saved memory kept as a file off or on. Default: on for Linux, off for a Mac.</td></tr>
+                <tr><td><code translate="no">AGENTPC_CONTAINERS</code></td><td><code translate="no">0</code> runs Ubuntu and Arch VMs in software emulation on a Linux computer without KVM, not as containers (needs an agentpc newer than 0.2.2).</td></tr>
+                <tr><td><code translate="no">AGENTPC_GUEST_PROXY</code></td><td>On a Linux computer, <code translate="no">0</code> keeps its proxy and added certificates from VMs; <code translate="no">1</code> also hands over a proxy whose address has a login in it (needs an agentpc newer than 0.2.2).</td></tr>
                 <tr><td><code translate="no">AGENTPC_KEEP_RUNNING</code></td><td>Set to <code translate="no">1</code> to keep VMs running when an MCP session ends.</td></tr>
               </tbody>
             </table>
@@ -324,7 +326,7 @@ Stop-Service wuauserv; Set-Service wuauserv -StartupType Disabled</code></pre>
             </div>
             <h3>Windows: Defender is on</h3>
             <p>
-              Only SmartScreen is off. Defender may quarantine a fresh or unsigned test binary, so
+              Only SmartScreen is off (an image that an agentpc newer than 0.2.2 built without KVM usually has Defender off too). Defender may quarantine a fresh or unsigned test binary, so
               exclude your work directory:
             </p>
             <div class="code-panel">
@@ -414,7 +416,7 @@ Stop-Service wuauserv; Set-Service wuauserv -StartupType Disabled</code></pre>
               <li>The desktop-control servers inside VMs are unauthenticated; any process on your Mac can reach them.</li>
               <li>Each VM has its own VNC password. The viewer URL from <code translate="no">agentpc info</code> carries it in the URL fragment, so the browser viewer connects without a prompt. <code translate="no">--open</code> and <code translate="no">open_in_browser: true</code> open that same local viewer. Treat these links as credentials: do not share them, include them in logs, or capture the address bar in screenshots; browsers can retain visited URLs in history.</li>
               <li>Guests use the fixed login <code translate="no">agent</code> / <code translate="no">agent</code> for the desktop and sudo; SSH takes only agentpc's key. Windows VMs have UAC prompts, SmartScreen and Windows Update turned off; macOS VMs have System Integrity Protection, automatic updates (security ones included) and the screen lock off.</li>
-              <li>VMs can reach the internet and your Mac through <code translate="no">10.0.2.2</code>. Use <code translate="no">--offline</code> for untrusted software.</li>
+              <li>VMs can reach the internet and your Mac through <code translate="no">10.0.2.2</code>. Use <code translate="no">--offline</code> for untrusted software, but not on a Linux computer without KVM: Ubuntu and Arch VMs are containers there, which share its kernel.</li>
               <li>Treat VMs as throwaway sandboxes, not a place for secrets.</li>
             </ul>
           </section>

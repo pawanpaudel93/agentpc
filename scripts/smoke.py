@@ -59,6 +59,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 CALL_TIMEOUT = 900  # create_vm of a Windows image that needs a snapshot can take minutes
+SLOW = False  # a Windows guest without KVM, in software emulation: set by windows()
 
 
 # Output hygiene. A lifecycle reply (create_vm, start_vm, reset_vm, restore_vm, checkpoint_vm,
@@ -292,7 +293,7 @@ def stdout(out):
 
 def poll(fn, seconds=30, every=2):
     """Call fn until it returns something truthy or time runs out; returns the last value."""
-    end = time.time() + seconds
+    end = time.time() + seconds * (6 if SLOW else 1)
     while True:
         value = fn()
         if value or time.time() >= end:
@@ -610,7 +611,7 @@ def execution_checks(m, vm, r, windows):
         unrelated = "pgrep -fx 'sleep 4814' | wc -l"
         leftover = "pgrep -fx 'sleep 4815' | wc -l"
     try:
-        timeout = 2
+        timeout = 20 if SLOW else 2  # long enough for the payload to have begun
         began = time.monotonic()
         res = run(payload, timeout=timeout)
         took = time.monotonic() - began
@@ -1377,7 +1378,8 @@ def t3os_tools(m, vm, r):
             "bash -lc 'claude --version && codex --version && t3 --version'",
         "Chrome and Playwright's Chromium are installed":
             "google-chrome-stable --version && ls -d ~/.cache/ms-playwright/chromium-*",
-        "the agent screens answer": "t3os-space list",
+        # After a cold start (always, in a container) they first wait 30 s for a GPU.
+        "the agent screens answer": "for i in $(seq 50); do t3os-space list && exit; sleep 1; done; exit 1",
         "T3 Code, Tailscale, Codex and Claude Code have no identity yet":
             "set -e; test \"$(ls -A ~/.t3/userdata)\" = settings.json; test ! -e ~/.codex/installation_id; "
             "test -z \"$(sudo ls -A /var/lib/tailscale)\"; jq -e '(.userID // .machineID) == null' ~/.claude.json",
@@ -1425,6 +1427,9 @@ def linux(m, vm, r, browser, label):
     # Every VM's SSH port is reachable from other VMs and local users: key logins only.
     ok, out = m.tool("run_command", name=vm, command="sudo sshd -T | grep -iE '^(passwordauthentication|kbdinteractiveauthentication) '")
     r.check("sshd takes keys only (no password logins)", ok and stdout(out).lower().split() == ["passwordauthentication", "no", "kbdinteractiveauthentication", "no"], out[-200:])
+    # Opened by every user, as on most computers: FUSE file systems (AppImages) and VPNs need them.
+    ok, out = m.tool("run_command", name=vm, command="( : <>/dev/fuse ) && ( : <>/dev/net/tun ) && echo both")
+    r.check("FUSE and the network tunnel device can be opened", ok and stdout(out).split() == ["both"], out[-200:])
     gateway_checks(m, vm, r)
 
     # Reading a page: the browser must open straight to it (no first-run or Terms of
@@ -1452,15 +1457,19 @@ def linux(m, vm, r, browser, label):
     )
     r.check(f"{label} shows the page", win is not None, str(titles))
     if win:
+        # Without KVM the driver takes ~11 s to walk Chrome's window.
+        _, listing = m.tool("list_vms")
+        limit = 30000 if json.loads(listing).get("emulated") else 5000
+
         def page_text():
             _, s = m.desktop(
                 vm, "get_window_state", pid=pid, window_id=win["window_id"],
-                include_screenshot=False, query="documentation", timeout_ms=5000,
+                include_screenshot=False, query="documentation", timeout_ms=limit,
             )
             return isinstance(s, dict) and any(
                 e.get("in_web_content") for e in s.get("elements", [])
             )
-        r.check("get_window_state reads the page's text", poll(page_text, 20))
+        r.check("get_window_state reads the page's text", poll(page_text, max(20, 3 * limit // 1000)))
         compact_observation(m, vm, r, pid, win["window_id"], query="documentation")
 
     # Driving a page with the browser tools, in the driver's own isolated browser.
@@ -1905,7 +1914,8 @@ def windows_lifecycle(m, vm, r):
     def ps(command, **kw):
         return m.tool("run_command", name=vm, command=command, **kw)
 
-    ok, out = ps("& \"$env:windir\\System32\\OpenSSH\\sshd.exe\" -T | Select-String -Pattern '^(passwordauthentication|kbdinteractiveauthentication) '")
+    # Windows' own server, or the pinned one that images built on x86_64 or without KVM have.
+    ok, out = ps("& (Get-CimInstance Win32_Service -Filter \"Name='sshd'\").PathName.Trim('\"') -T | Select-String -Pattern '^(passwordauthentication|kbdinteractiveauthentication) '")
     r.check("windows: sshd takes keys only (no password logins)", ok and "passwordauthentication no" in out and "kbdinteractiveauthentication no" in out, out[-200:])
 
     ok, out = ps("Start-Sleep 2; 'smoke-job-done'", background=True)
@@ -2022,6 +2032,9 @@ def windows_lifecycle(m, vm, r):
 
 
 def windows(m, vm, r):
+    global SLOW
+    listing = json.loads(m.tool("list_vms")[1])
+    SLOW = bool(listing.get("containers") or listing.get("emulated"))
     ok, out = m.tool("run_command", name=vm, command="$PSVersionTable.PSEdition")
     r.check("run_command runs PowerShell", ok and "Desktop" in out, out[:200])
     gateway_checks(m, vm, r)
@@ -2045,13 +2058,21 @@ def windows(m, vm, r):
         out[:300],
     )
 
-    ok, app = m.desktop(vm, "launch_app", name="notepad")
+    # In software emulation the driver gives up looking for an app by its name.
+    app = {"path": r"C:\Windows\System32\notepad.exe"} if SLOW else {"name": "notepad"}
+    ok, app = m.desktop(vm, "launch_app", **app)
     pid = app.get("pid") if isinstance(app, dict) else None
     if not r.check("launch_app starts Notepad", ok and pid, str(app)[:200]):
         return
     time.sleep(3)
-    _, w = m.desktop(vm, "list_windows", pid=pid)
-    wins = w.get("windows", []) if isinstance(w, dict) else []
+
+    def shown():
+        _, w = m.desktop(vm, "list_windows", **({} if SLOW else {"pid": pid}))
+        return [x for x in (w.get("windows", []) if isinstance(w, dict) else [])
+                if not SLOW or x.get("app_name") == "Notepad.exe"]
+    wins = poll(shown, 10)
+    if SLOW and wins:  # that notepad.exe only starts the app, a process of its own
+        pid = wins[0]["pid"]
     titles = [x.get("title", "") for x in wins]
     r.check("no Notepad first-run tip", "PopupHost" not in titles, str(titles))
     main = next((x for x in wins if "Notepad" in x.get("title", "")), None)

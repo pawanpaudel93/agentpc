@@ -77,8 +77,16 @@ fn random_id() -> Result<String> {
 
 /// Whether this VM's disk can be layered at all: it is a qcow2, and not one agentpc builds an
 /// image from. A Mac's file system shares blocks between copies, which needs none of this.
+/// A container's disk is the storage daemon's, which isn't asked to change it.
 fn suited(inst: &Instance) -> bool {
-    !crate::host::MACOS && !inst.os.in_vz() && !inst.name.starts_with('_')
+    !crate::host::MACOS
+        && !inst.os.in_vz()
+        && !inst.name.starts_with('_')
+        && !if inst.running() {
+            crate::container::runs(inst)
+        } else {
+            crate::container::wanted(inst.os)
+        }
 }
 
 /// Whether a checkpoint, restore or copy of this VM's disk should use layers: a plain copy would
