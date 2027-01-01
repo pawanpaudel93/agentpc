@@ -52,6 +52,11 @@ printf '%s\n' "$new" | awk -v dir="$tmp" '
 certificates=
 for f in "$tmp"/agentpc-host-*.crt; do
     [ -e "$f" ] || continue
+    # One that isn't a certificate after all must not keep the others away.
+    if ! hash=$(openssl x509 -subject_hash -noout -in "$f"); then
+        echo "agentpc: left out a certificate this system can't read" >&2
+        continue
+    fi
     certificates="$certificates${certificates:+,}\"$(sed '/^-----/d' "$f" | tr -d '\n')\""
     name=$(basename "$f" .crt)
     if [ -d "$arch" ]; then
@@ -62,7 +67,6 @@ for f in "$tmp"/agentpc-host-*.crt; do
     # an emulated guest). A later run of it keeps these, as they are in its folder.
     install -D -m 644 "$f" "$debian/$name.crt"
     ln -sf "$debian/$name.crt" "$root/etc/ssl/certs/$name.pem"
-    hash=$(openssl x509 -subject_hash -noout -in "$f")
     i=0
     while [ -e "$root/etc/ssl/certs/$hash.$i" ]; do i=$((i + 1)); done
     ln -s "$name.pem" "$root/etc/ssl/certs/$hash.$i"
@@ -77,6 +81,8 @@ value() { printf '%s\n' "$proxies" | sed -n "s/^$1=//p"; }
     for name in http_proxy https_proxy no_proxy; do
         v=$(value "$name")
         [ -n "$v" ] || continue
+        # The guest's own name is no more the proxy's business than its address.
+        [ "$name" != no_proxy ] || v="$v,$(cat "$root/etc/hostname" 2>/dev/null || echo localhost)"
         printf '%s=%s\n' "$name" "$v" "$(echo "$name" | tr '[:lower:]' '[:upper:]')" "$v"
     done
     # Programs that bring their own list of certificates.
@@ -86,7 +92,13 @@ value() { printf '%s\n' "$proxies" | sed -n "s/^$1=//p"; }
         done
     fi
 } > "$tmp/env"
-install -m 644 "$tmp/env" "$exports"
+# Shells read this one; no value has a quote in it.
+sed "s/=\(.*\)/='\1'/" "$tmp/env" > "$tmp/exports"
+install -m 644 "$tmp/exports" "$exports"
+for f in "$environment" "$bashrc"; do
+    # A last line without an end would take in the first of ours.
+    if [ -s "$f" ] && [ -n "$(tail -c 1 "$f")" ]; then echo >> "$f"; fi
+done
 { echo "$start"; cat "$tmp/env"; echo "$end"; } >> "$environment"
 { echo "$start"; echo "set -a; . /etc/agentpc-host-network.env; set +a"; echo "$end"; } >> "$bashrc"
 echo "Defaults env_keep += \"$(sed 's/=.*//' "$tmp/env" | tr '\n' ' ')\"" > "$tmp/sudoers"
@@ -101,16 +113,28 @@ fi
 # --- the browser, which looks at none of these ---
 servers=
 for scheme in http https; do
-    v=$(value "${scheme}_proxy")
+    # It has other names for some kinds, and would ignore an address with a login.
+    v=$(value "${scheme}_proxy" | sed 's/^socks5h:/socks5:/; s/^socks4a:/socks4:/; /@/d')
     [ -z "$v" ] || servers="$servers${servers:+;}$scheme=$v"
 done
+# A domain's name stands for what is under it too, but not here: that is `.name`.
+direct=$(value no_proxy | tr ',' '\n' | sed -n '
+    s/[[:space:]]//g
+    /^$/d
+    /^localhost$/b as_is
+    /^[0-9./]*$/b as_is
+    /[*:<]/b as_is
+    s/^\.//
+    s/.*/&,.&/
+    : as_is
+    p' | paste -s -d , -)
 {
     printf '{'
     if [ -n "$certificates" ]; then printf '"CACertificates": [%s]' "$certificates"; fi
     if [ -n "$servers" ]; then
         if [ -n "$certificates" ]; then printf ', '; fi
         printf '"ProxySettings": {"ProxyMode": "fixed_servers", "ProxyServer": "%s", "ProxyBypassList": "%s"}' \
-            "$servers" "$(value no_proxy)"
+            "$servers" "$direct"
     fi
     printf '}\n'
 } > "$tmp/$policy"

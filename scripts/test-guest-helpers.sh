@@ -186,10 +186,12 @@ check "fex-unit --undo removes its drop-in" "" "$(ls "$fu/etc" 2>/dev/null)"
 # --- agentpc-host-network ---
 g=$t/guest
 mkdir -p "$g/etc/ssl/certs" "$g/etc/sudoers.d" "$g/etc/apt/apt.conf.d" "$t/net"
-printf '#!/bin/sh\necho 1234abcd\n' > "$t/net/openssl"
+# It can't read one with BAD in it.
+printf '#!/bin/sh\nfor f; do :; done\n! grep -q BAD "$f" || exit 1\necho 1234abcd\n' > "$t/net/openssl"
 printf '#!/bin/sh\necho "$*" >> "%s/updates"\n' "$t" > "$t/net/update-ca-certificates"
 chmod 755 "$t/net"/*
-echo 'PATH="/usr/bin"' > "$g/etc/environment"
+printf 'PATH="/usr/bin"' > "$g/etc/environment"
+echo vm7 > "$g/etc/hostname"
 echo '# bashrc' > "$g/etc/bash.bashrc"
 echo stock > "$g/etc/ssl/certs/ca-certificates.crt"
 : > "$g/etc/ssl/certs/1234abcd.0"
@@ -197,27 +199,31 @@ network() { AGENTPC_ROOT=$g PATH="$t/net:$PATH" "$sh_" "$helpers/agentpc-host-ne
 cert='-----BEGIN CERTIFICATE-----\nQUJD\nREVG\n-----END CERTIFICATE-----\n'
 files() { (cd "$g" && find . -type f -o -type l | sort | tr '\n' ' '); }
 before=$(files)
-network "https_proxy=http://10.0.2.2:3128\nno_proxy=localhost,.corp\n$cert"
+bad='-----BEGIN CERTIFICATE-----\nBAD0\n-----END CERTIFICATE-----\n'
+network "https_proxy=http://10.0.2.2:3128\nno_proxy=localhost,.corp,a.test,10.0.0.0/8\n$bad$cert" 2>/dev/null
 check "logins get the proxy and the certificates" \
-    'PATH="/usr/bin"|https_proxy=http://10.0.2.2:3128|HTTPS_PROXY=http://10.0.2.2:3128|no_proxy=localhost,.corp|NO_PROXY=localhost,.corp|SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt|REQUESTS_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt|NODE_EXTRA_CA_CERTS=/etc/ssl/certs/ca-certificates.crt|' \
+    'PATH="/usr/bin"|https_proxy=http://10.0.2.2:3128|HTTPS_PROXY=http://10.0.2.2:3128|no_proxy=localhost,.corp,a.test,10.0.0.0/8,vm7|NO_PROXY=localhost,.corp,a.test,10.0.0.0/8,vm7|SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt|REQUESTS_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt|NODE_EXTRA_CA_CERTS=/etc/ssl/certs/ca-certificates.crt|' \
     "$(grep -v '^#' "$g/etc/environment" | tr '\n' '|')"
 check "sudo keeps them" \
     'Defaults env_keep += "https_proxy HTTPS_PROXY no_proxy NO_PROXY SSL_CERT_FILE REQUESTS_CA_BUNDLE NODE_EXTRA_CA_CERTS "' \
     "$(cat "$g/etc/sudoers.d/agentpc-host-network")"
 check "apt gets the proxy" 'Acquire::https::Proxy "http://10.0.2.2:3128";' "$(cat "$g/etc/apt/apt.conf.d/95agentpc-host-network")"
 check "the browser gets both" \
-    '{"CACertificates": ["QUJDREVG"], "ProxySettings": {"ProxyMode": "fixed_servers", "ProxyServer": "https=http://10.0.2.2:3128", "ProxyBypassList": "localhost,.corp"}}' \
+    '{"CACertificates": ["QUJDREVG"], "ProxySettings": {"ProxyMode": "fixed_servers", "ProxyServer": "https=http://10.0.2.2:3128", "ProxyBypassList": "localhost,corp,.corp,a.test,.a.test,10.0.0.0/8"}}' \
     "$(cat "$g/etc/opt/chrome/policies/managed/agentpc-host-network.json")"
 check "the certificate joins the trusted ones" "stock 2" \
     "$(head -n 1 "$g/etc/ssl/certs/ca-certificates.crt") $(grep -c 'CERTIFICATE' "$g/etc/ssl/certs/ca-certificates.crt")"
-check "and is found by its hash, beside another with the same" "agentpc-host-1.pem" "$(readlink "$g/etc/ssl/certs/1234abcd.1")"
+check "and is found by its hash, beside another with the same" "agentpc-host-2.pem" "$(readlink "$g/etc/ssl/certs/1234abcd.1")"
 once=$(files; cat "$g/etc/environment")
-network "https_proxy=http://10.0.2.2:3128\nno_proxy=localhost,.corp\n$cert"
+network "https_proxy=http://10.0.2.2:3128\nno_proxy=localhost,.corp,a.test,10.0.0.0/8\n$bad$cert"
 check "the same settings again change nothing" "$once" "$(files; cat "$g/etc/environment")"
-network "https_proxy=http://10.0.2.2:9999\n"
-check "new settings replace the old ones" "https_proxy=http://10.0.2.2:9999" "$(grep '^https_proxy' "$g/etc/environment")"
+network "http_proxy=http://a:p&<x@10.0.2.2:1\nhttps_proxy=socks5h://10.0.2.2:9999\n"
+check "new settings replace the old ones" "https_proxy=socks5h://10.0.2.2:9999" "$(grep '^https_proxy' "$g/etc/environment")"
+check "a shell reads them as they are" "http://a:p&<x@10.0.2.2:1" "$("$sh_" -c '. "$1"; echo "$http_proxy"' x "$g/etc/agentpc-host-network.env")"
+check "the browser gets what it can use, by its name" '"ProxyServer": "https=socks5://10.0.2.2:9999"' \
+    "$(grep -o '"ProxyServer": "[^"]*"' "$g/etc/opt/chrome/policies/managed/agentpc-host-network.json")"
 check "certificates no longer given are dropped" "--fresh" "$(cat "$t/updates")"
-rm -f "$g/etc/ssl/certs/agentpc-host-1.pem" "$g/etc/ssl/certs/1234abcd.1" # update-ca-certificates does
+rm -f "$g/etc/ssl/certs/agentpc-host-2.pem" "$g/etc/ssl/certs/1234abcd.1" # update-ca-certificates does
 network ""
 check "no settings leave nothing behind" "$before" "$(files)"
 check "nor in the environment" 'PATH="/usr/bin"' "$(cat "$g/etc/environment")"

@@ -21,10 +21,20 @@ const SWITCH: &str = "AGENTPC_GUEST_PROXY";
 /// Where the computer's owner puts certificates to trust: Debian and Ubuntu, Fedora and Red Hat,
 /// openSUSE, Arch.
 const ANCHORS: [&str; 4] = [
-    "/usr/local/share/ca-certificates",
+    DEBIAN_ANCHORS,
     "/etc/pki/ca-trust/source/anchors",
     "/etc/pki/trust/anchors",
     "/etc/ca-certificates/trust-source/anchors",
+];
+
+/// Only files that end in `.crt` count there.
+const DEBIAN_ANCHORS: &str = "/usr/local/share/ca-certificates";
+
+/// Where p11-kit's `trust anchor --store` puts them: Fedora and Red Hat, openSUSE, Arch.
+const STORED: [&str; 3] = [
+    "/etc/pki/ca-trust/source",
+    "/etc/pki/trust",
+    "/etc/ca-certificates/trust-source",
 ];
 
 /// The most that fits in one SSH command with the rest of it, before base64.
@@ -53,7 +63,11 @@ impl HostNet {
         let env = proxies(|name| std::env::var(name).ok(), switch == "1");
         let mut certificates = vec![];
         for dir in ANCHORS {
-            collect_certificates(Path::new(dir), 3, &mut certificates);
+            let suffix = if dir == DEBIAN_ANCHORS { "crt" } else { "" };
+            collect_certificates(Path::new(dir), 3, suffix, &mut certificates);
+        }
+        for dir in STORED {
+            collect_certificates(Path::new(dir), 1, "p11-kit", &mut certificates);
         }
         if certificates.iter().map(String::len).sum::<usize>() > LIMIT {
             log!("this computer trusts too many certificates of its own to give them to VMs");
@@ -85,6 +99,10 @@ fn proxies(get: impl Fn(&str) -> Option<String>, with_passwords: bool) -> Vec<St
             .filter(|v| !v.is_empty())
     };
     let mut env = vec![];
+    let direct = either("no_proxy");
+    if direct.as_deref().map(str::trim) == Some("*") {
+        return env;
+    }
     for name in ["http_proxy", "https_proxy"] {
         let Some(url) = either(name).and_then(|v| for_guest(&v)) else {
             continue;
@@ -96,11 +114,11 @@ fn proxies(get: impl Fn(&str) -> Option<String>, with_passwords: bool) -> Vec<St
         env.push(format!("{name}={url}"));
     }
     if !env.is_empty() {
-        let mut not = either("no_proxy").filter(|v| plain(v)).unwrap_or_default();
+        let mut not = direct.filter(|v| plain(v)).unwrap_or_default();
         if !not.is_empty() {
             not.push(',');
         }
-        not += "localhost,127.0.0.1,::1,";
+        not += "localhost,127.0.0.1,::1,10.0.2.15,";
         not += HOST_IN_GUEST;
         env.push(format!("no_proxy={not}"));
     }
@@ -139,8 +157,9 @@ fn plain(v: &str) -> bool {
         .all(|b| b.is_ascii_graphic() && !matches!(b, b'"' | b'\'' | b'\\' | b'`' | b'$' | b';'))
 }
 
-/// The certificates in the files under `dir`, `depth` folders deep, each once and in a fixed order.
-fn collect_certificates(dir: &Path, depth: u8, found: &mut Vec<String>) {
+/// The certificates in the files under `dir` whose names end in `suffix`, `depth` folders deep, each
+/// once and in a fixed order.
+fn collect_certificates(dir: &Path, depth: u8, suffix: &str, found: &mut Vec<String>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
@@ -149,10 +168,12 @@ fn collect_certificates(dir: &Path, depth: u8, found: &mut Vec<String>) {
     for path in paths {
         if path.is_dir() {
             if depth > 1 {
-                collect_certificates(&path, depth - 1, found);
+                collect_certificates(&path, depth - 1, suffix, found);
             }
-        } else if let Ok(text) = std::fs::read_to_string(&path) {
-            for c in certificates_in(&text) {
+        } else if (suffix.is_empty() || path.extension().is_some_and(|e| e == suffix))
+            && let Ok(body) = std::fs::read(&path)
+        {
+            for c in certificates_of(&body) {
                 if !found.contains(&c) {
                     found.push(c);
                 }
@@ -161,10 +182,36 @@ fn collect_certificates(dir: &Path, depth: u8, found: &mut Vec<String>) {
     }
 }
 
+/// The certificates in a file: one in DER, or any number in PEM, also as p11-kit writes them.
+fn certificates_of(body: &[u8]) -> Vec<String> {
+    use base64::Engine;
+    // A sequence, whose length takes up the next two bytes.
+    if let [0x30, 0x82, high, low, rest @ ..] = body
+        && rest.len() == usize::from(u16::from_be_bytes([*high, *low]))
+    {
+        return vec![pem(&base64::engine::general_purpose::STANDARD.encode(body))];
+    }
+    let text = String::from_utf8_lossy(body);
+    if text.contains("[p11-kit-object-v1]") && !text.contains("trusted: true") {
+        return vec![];
+    }
+    certificates_in(&text)
+}
+
+const BEGIN: &str = "-----BEGIN CERTIFICATE-----";
+const END: &str = "-----END CERTIFICATE-----";
+
+fn pem(body: &str) -> String {
+    let mut pem = format!("{BEGIN}\n");
+    for line in body.as_bytes().chunks(64) {
+        pem += &String::from_utf8_lossy(line);
+        pem.push('\n');
+    }
+    pem + END + "\n"
+}
+
 /// The PEM certificates in `text`, without what is around them.
 fn certificates_in(text: &str) -> Vec<String> {
-    const BEGIN: &str = "-----BEGIN CERTIFICATE-----";
-    const END: &str = "-----END CERTIFICATE-----";
     let mut found = vec![];
     let mut rest = text;
     while let Some((_, after)) = rest.split_once(BEGIN) {
@@ -177,12 +224,7 @@ fn certificates_in(text: &str) -> Vec<String> {
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
         {
-            let mut pem = format!("{BEGIN}\n");
-            for line in body.as_bytes().chunks(64) {
-                pem += &String::from_utf8_lossy(line);
-                pem.push('\n');
-            }
-            found.push(pem + END + "\n");
+            found.push(pem(&body));
         }
         rest = after;
     }
@@ -199,13 +241,17 @@ pub fn command() -> String {
 /// stay in a log on the disk of an image.
 fn command_for(net: &HostNet) -> String {
     let settings = net.text();
-    let script = format!("set -- '{}'\n{APPLY}", base64(&settings));
-    let run = format!("echo {} | base64 -d | sudo sh", base64(&script));
+    let run = run_apply(&settings);
     if settings.is_empty() {
         // The usual case, which must not cost a start anything.
         return format!("if [ -e /etc/agentpc-host-network ]; then {run}; fi");
     }
     run
+}
+
+fn run_apply(settings: &str) -> String {
+    let script = format!("set -- '{}'\n{APPLY}", base64(settings));
+    format!("echo {} | base64 -d | sudo sh", base64(&script))
 }
 
 /// The same for the first boot of a build's VM, to run before it downloads anything. None if there is
@@ -226,7 +272,13 @@ fn windows_command_for(mut net: HostNet) -> String {
         net.certificates.clear();
     }
     let settings = net.text();
-    let run = format!("& {{\n{WINDOWS_APPLY}\n}} '{}'", base64(&settings));
+    // A command line has little room, so without what only people read.
+    let script: Vec<&str> = WINDOWS_APPLY
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .collect();
+    let run = format!("& {{\n{}\n}} '{}'", script.join("\n"), base64(&settings));
     if settings.is_empty() {
         return format!(
             "if (Test-Path \"$env:ProgramData\\agentpc\\host-network.txt\") {{ {run} }}"
@@ -279,16 +331,22 @@ pub fn lend(inst: &crate::instance::Instance) -> anyhow::Result<()> {
 /// fstrim drops it (Windows does so by itself). A container's is run for it (`container`), which it may not do itself.
 pub fn take_back(inst: &crate::instance::Instance) -> anyhow::Result<()> {
     if inst.os == Os::Windows {
-        let command = windows_command_for(HostNet::default());
+        // PowerShell logs the commands it was started with, and the settings are in those.
+        let command = format!(
+            "{}\nforeach ($log in 'Windows PowerShell', 'Microsoft-Windows-PowerShell/Operational') {{ \
+             wevtutil clear-log $log; if ($LASTEXITCODE) {{ throw \"clearing the log $log failed\" }} }}",
+            windows_command_for(HostNet::default())
+        );
         return run(inst, &crate::ops::windows_command(&command));
     }
-    let command = command_for(&HostNet::default());
-    run(
-        inst,
-        &command.replace(
-            "| sudo sh;",
-            "| sudo sh && sync && { [ -d /run/agentpc ] || sudo fstrim /; };",
-        ),
+    run(inst, &take_back_command())
+}
+
+fn take_back_command() -> String {
+    format!(
+        "set -e; [ -e /etc/agentpc-host-network ] || exit 0; {}; sync; \
+         [ -d /run/agentpc ] || sudo fstrim /",
+        run_apply("")
     )
 }
 
@@ -355,9 +413,11 @@ mod tests {
             ),
             [
                 "https_proxy=http://10.0.2.2:1",
-                "no_proxy=.corp,localhost,127.0.0.1,::1,10.0.2.2"
+                "no_proxy=.corp,localhost,127.0.0.1,::1,10.0.2.15,10.0.2.2"
             ]
         );
+        let all_direct = [("https_proxy", "http://proxy:1"), ("no_proxy", "*")];
+        assert!(given(&all_direct, false).is_empty());
         // A login is only handed to a VM, and what runs in it, when asked to.
         let login = [("https_proxy", "http://a@proxy:1")];
         assert!(given(&login, false).is_empty());
@@ -366,9 +426,7 @@ mod tests {
 
     #[test]
     fn only_certificates_are_taken_from_a_file() {
-        let pem = |body: &str| {
-            format!("-----BEGIN CERTIFICATE-----\n{body}\n-----END CERTIFICATE-----\n")
-        };
+        let pem = |body: &str| format!("{BEGIN}\n{body}\n{END}\n");
         let text = format!(
             "# Corp root\n{}junk\n-----BEGIN X509 CRL-----\nRw==\n-----END X509 CRL-----\n\
              {}{}-----BEGIN CERTIFICATE-----\ncut",
@@ -377,6 +435,61 @@ mod tests {
             pem("Rw==")
         );
         assert_eq!(certificates_in(&text), [pem("QUJDREVG"), pem("Rw==")]);
+    }
+
+    #[test]
+    fn a_folder_of_certificates_is_read_as_its_system_does() {
+        let dir = std::env::temp_dir().join(format!("agentpc-anchors-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("corp")).unwrap();
+        let der = [&[0x30, 0x82, 0x01, 0x00][..], &[7; 256]].concat();
+        let stored = |trusted| format!("[p11-kit-object-v1]\ntrusted: {trusted}\n{}", pem("Rw=="));
+        for (name, body) in [
+            ("a.crt", pem("QUJD").into_bytes()),
+            ("corp/b.crt", der.clone()),
+            ("note.txt", pem("REVG").into_bytes()),
+            ("c.p11-kit", stored(true).into_bytes()),
+            (
+                "d.p11-kit",
+                stored(false).replace("Rw==", "SA==").into_bytes(),
+            ),
+        ] {
+            std::fs::write(dir.join(name), body).unwrap();
+        }
+        let of = |depth, suffix| {
+            let mut found = vec![];
+            collect_certificates(&dir, depth, suffix, &mut found);
+            found
+        };
+        use base64::Engine;
+        let b = pem(&base64::engine::general_purpose::STANDARD.encode(&der));
+        assert_eq!(of(3, "crt"), [pem("QUJD"), b.clone()]);
+        assert_eq!(of(1, "p11-kit"), [pem("Rw==")]);
+        assert_eq!(of(3, ""), [pem("QUJD"), pem("Rw=="), b, pem("REVG")]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// With as many certificates as it may have, and what else a start tells it.
+    #[test]
+    fn what_windows_is_given_fits_in_a_command_line() {
+        let net = HostNet {
+            env: vec![format!("https_proxy=http://10.0.2.2:1/{}", "x".repeat(200))],
+            certificates: vec!["x".repeat(WINDOWS_LIMIT)],
+        };
+        let network = windows_command_for(net);
+        let all = crate::guest::windows_settle(1 << 40, Some("Asia/Kathmandu"), None, &network);
+        let length = crate::ops::windows_command(&all).len();
+        assert!(length < 32_000, "{length}");
+    }
+
+    /// What was deleted must not stay readable on a disk that becomes an image.
+    #[test]
+    fn what_a_build_was_given_is_trimmed_from_its_disk() {
+        let command = take_back_command();
+        assert!(command.ends_with("| sudo sh; sync; [ -d /run/agentpc ] || sudo fstrim /"));
+        let ok = std::process::Command::new("sh")
+            .args(["-nc", &command])
+            .status();
+        assert!(ok.unwrap().success());
     }
 
     #[test]

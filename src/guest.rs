@@ -122,7 +122,8 @@ foreach ($v in [IO.DriveInfo]::GetDrives()) {
   if ($v.DriveType -ne 'Fixed' -or -not $v.IsReady -or $v.DriveFormat -ne 'NTFS') { continue }
   $letter = $v.Name.Substring(0, 1); $found++
   fsutil volume flush "${letter}:" | Out-Null
-  if ($LASTEXITCODE) { Write-VolumeCache -DriveLetter $letter -ErrorAction Stop }
+  # A letter given to a folder (`subst`) is no volume.
+  if ($LASTEXITCODE -and (Get-Volume -DriveLetter $letter -ErrorAction SilentlyContinue)) { Write-VolumeCache -DriveLetter $letter -ErrorAction Stop }
 }
 if (-not $found) { exit 1 }"#;
 

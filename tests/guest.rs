@@ -293,13 +293,14 @@ fn the_windows_flush_parses() {
     parses_in_pwsh(WINDOWS_FLUSH);
 }
 
-/// `fsutil` and Write-VolumeCache exist only on Windows: stand-ins. Drives C and D are fixed NTFS;
+/// `fsutil` and the volume cmdlets exist only on Windows: stand-ins. Drives C and D are fixed NTFS;
 /// E is removable, F is FAT32 and G an empty card reader. `fsutil` fails for `$global:old`, like
-/// one that can't flush, and both for `$global:failOn`.
+/// one that can't flush, and both for `$global:failOn`. `$global:folder` is a folder's letter.
 const VOLUME_STUBS: &str = r#"function Drive($Name, $DriveType, $DriveFormat, $IsReady = $true) { [pscustomobject]@{ Name = $Name; DriveType = $DriveType; DriveFormat = $DriveFormat; IsReady = $IsReady } }
 $global:drives = @((Drive 'C:\' Fixed NTFS), (Drive 'D:\' Fixed NTFS), (Drive 'E:\' Removable NTFS), (Drive 'F:\' Fixed FAT32), (Drive 'G:\' Fixed $null $false))
 $global:flushed = @()
 function fsutil { if ("$args" -notmatch '^volume flush ([A-Z]):$') { throw "fsutil $args" }; $l = $Matches[1]; $global:LASTEXITCODE = [int]($l -in $global:old, $global:failOn); if (-not $global:LASTEXITCODE) { $global:flushed += $l } }
+function Get-Volume { [CmdletBinding()] param($DriveLetter) if ("$DriveLetter" -ne $global:folder) { 'a volume' } }
 function Write-VolumeCache { [CmdletBinding()] param($DriveLetter) if ("$DriveLetter" -eq $global:failOn) { throw "flush of $DriveLetter failed" }; $global:flushed += "cache $DriveLetter" }"#;
 
 /// Whether the flush succeeds, and what it printed, after `set`.
@@ -307,7 +308,9 @@ fn windows_flush(set: &str) -> (bool, String) {
     let drives = "[IO.DriveInfo]::GetDrives()";
     assert!(WINDOWS_FLUSH.contains(drives));
     pwsh_run(
-        &format!("$global:old = ''; $global:failOn = ''\n{VOLUME_STUBS}\n{set}"),
+        &format!(
+            "$global:old = ''; $global:failOn = ''; $global:folder = ''\n{VOLUME_STUBS}\n{set}"
+        ),
         &WINDOWS_FLUSH.replace(drives, "$global:drives"),
         "\"FLUSHED $($global:flushed -join ',')\"",
         None,
@@ -325,6 +328,9 @@ fn the_windows_flush_writes_every_fixed_ntfs_volume_and_nothing_else() {
     let (ok, out) = windows_flush("$global:old = 'C'");
     assert!(ok, "{out}");
     assert!(out.contains("FLUSHED cache C,D"), "{out}");
+    let (ok, out) = windows_flush("$global:failOn = 'D'; $global:folder = 'D'");
+    assert!(ok, "{out}");
+    assert!(out.contains("FLUSHED C"), "{out}");
 }
 
 #[test]
@@ -337,6 +343,86 @@ fn a_failing_windows_flush_exits_nonzero() {
         assert!(!ok, "{out}");
         assert!(!out.contains("FLUSHED"), "{out}");
     }
+}
+
+// =============================================================================================
+// The host's proxy and certificates in a Windows guest
+
+/// A registry, certificate store and `netsh` of its own. A certificate that says `ABC` is none.
+const WINDOWS_NETWORK_STUBS: &str = r#"$global:reg = @{}; $global:winhttp = ''; $global:roots = @(); $env:COMPUTERNAME = 'VM7'
+function Key($Path, $Name) { (($Path -split '\\')[-1]) + '.' + $Name }
+function Get-ItemProperty { param($Path, $ErrorAction) $o = [pscustomobject]@{}; $p = ($Path -split '\\')[-1] + '.'; foreach ($k in @($global:reg.Keys)) { if ($k.StartsWith($p)) { $o | Add-Member $k.Substring($p.Length) $global:reg[$k] } }; $o }
+function Set-ItemProperty { param($Path, $Name, $Value, $Type) $global:reg[(Key $Path $Name)] = $Value }
+function Remove-ItemProperty { [CmdletBinding()] param($Path, $Name) $global:reg.Remove((Key $Path $Name)) }
+function netsh { $global:LASTEXITCODE = 0
+  if ("$args" -eq 'winhttp show proxy') { if ($global:winhttp) { "Proxy: $($global:winhttp)" } else { 'Direct' } }
+  elseif ("$args" -eq 'winhttp reset proxy') { $global:winhttp = '' }
+  elseif ("$args" -match '^winhttp set proxy proxy-server=(\S+) ') { $global:winhttp = $Matches[1] }
+  else { throw "netsh $args" } }
+function New-Object { param($TypeName, $ArgumentList)
+  if ($TypeName -match 'X509Store$') { $s = [pscustomobject]@{}; $s | Add-Member ScriptMethod Open { }; $s | Add-Member ScriptMethod Close { }
+    $s | Add-Member ScriptMethod Add { $global:roots += $args[0] }; $s | Add-Member ScriptMethod Remove { $gone = $args[0]; $global:roots = @($global:roots | Where-Object { $_ -ne $gone }) }; return $s }
+  $said = [Text.Encoding]::ASCII.GetString($ArgumentList[0]); if ($said -eq 'ABC') { throw 'not a certificate' }; $said }
+function Give($Lines) { Apply ([Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($Lines -join "`n"))) }
+function Say($What) { "$What " + ((@($global:reg.Keys) | Sort-Object | ForEach-Object { "$_=$($global:reg[$_])" }) -join ' ') + " winhttp=$($global:winhttp) roots=$($global:roots -join ',')" }"#;
+
+#[test]
+fn a_windows_guest_gets_the_hosts_network_and_keeps_what_its_user_set() {
+    if !have_pwsh() {
+        return;
+    }
+    let script = include_str!("../guests/windows/host-network.ps1");
+    parses_in_pwsh(script);
+    // Off Windows a backslash separates no folders.
+    let here = script
+        .replace(r"$env:ProgramData\agentpc", "$env:ProgramData/agentpc")
+        .replace(r"$dir\host", "$dir/host");
+    let data = tempdir();
+    let pem = |body| format!("-----BEGIN CERTIFICATE-----\n{body}\n-----END CERTIFICATE-----");
+    let (ok, out) = pwsh_run(
+        &format!(
+            "$env:ProgramData = '{}'\n{WINDOWS_NETWORK_STUBS}\nfunction Apply {{\n{here}\n}}",
+            data.0.display()
+        ),
+        &format!(
+            r#"$certs = "{bad}", "{good}"
+Give (@('http_proxy=http://10.0.2.2:1', 'https_proxy=http://a@b:2', 'no_proxy=.corp,a.test,10.0.0.0/8') + $certs); Say given
+$global:reg['Environment.HTTP_PROXY'] = 'mine'; $global:reg['Internet Settings.ProxyServer'] = 'mine:1'; $global:winhttp = 'mine:1'
+Give $certs; Say certificates
+Give @('http_proxy=http://10.0.2.2:3'); Say again
+Give @(); Say nothing
+$global:reg = @{{}}; $global:winhttp = ''
+Give @('http_proxy=http://10.0.2.2:3'); Give @(); Say clean"#,
+            bad = pem("QUJD"),
+            good = pem("REVG"),
+        ),
+        "",
+        None,
+    );
+    assert!(ok, "{out}");
+    let pem_at = format!("{}/agentpc/host-network.pem", data.0.display());
+    let on = "Internet Settings.ProxyEnable=1";
+    let mine = format!(
+        "{on} Internet Settings.ProxyOverride=corp;*.corp;a.test;*.a.test;<local> Internet Settings.ProxyServer=mine:1 winhttp=mine:1"
+    );
+    assert_eq!(
+        out.lines().collect::<Vec<_>>(),
+        [
+            format!(
+                "given Environment.HTTP_PROXY=http://10.0.2.2:1 Environment.HTTPS_PROXY=http://a@b:2 \
+                 Environment.NO_PROXY=.corp,a.test,10.0.0.0/8,VM7 Environment.NODE_EXTRA_CA_CERTS={pem_at} \
+                 {on} Internet Settings.ProxyOverride=corp;*.corp;a.test;*.a.test;<local> \
+                 Internet Settings.ProxyServer=http=10.0.2.2:1 winhttp=http=10.0.2.2:1 roots=DEF"
+            ),
+            format!(
+                "certificates Environment.HTTP_PROXY=mine Environment.NODE_EXTRA_CA_CERTS={pem_at} \
+                 {mine} roots=DEF"
+            ),
+            format!("again Environment.HTTP_PROXY=mine {mine} roots="),
+            format!("nothing Environment.HTTP_PROXY=mine {mine} roots="),
+            "clean Internet Settings.ProxyEnable=0 winhttp= roots=".to_string(),
+        ]
+    );
 }
 
 // =============================================================================================
