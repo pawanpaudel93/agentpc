@@ -13,7 +13,7 @@ can run `agentpc mcp-install` (or install first: see README.md).
 computer guests are x86_64 too: x64 Windows and x86 Linux programs run directly, so ignore what is
 said about `x86apps`, FEX and Prism, and Ubuntu and Arch images are built on first use, not downloaded.
 i386 programs on Ubuntu first need `sudo dpkg --add-architecture i386 && sudo apt update`, then their
-libraries (`libc6:i386`). Without KVM (most cloud machines) `list_vms` has a `containers` note: Ubuntu and Arch VMs then run as containers, at full speed,
+libraries (`libc6:i386`). Without KVM (many cloud machines) `list_vms` has a `containers` note: Ubuntu and Arch VMs then run as containers, at full speed,
 but share the computer's kernel (no kernel modules, not for hostile programs), and `checkpoint_vm` saves their disk only. Windows and macOS VMs
 there, and all when the note is `emulated`, run in software emulation, many times slower: give commands longer timeouts or run them in the background, and make few VMs. On Windows there, `launch_app` may
 give up on a name: pass the program's `path` (`C:\Windows\System32\notepad.exe`) instead, and find its window with

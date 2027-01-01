@@ -57,7 +57,7 @@ It also works [on cloud machines without KVM](#cloud-machines-without-kvm).
   x86_64 Linux programs and amd64 containers through [FEX](https://fex-emu.com).
 - **Any version, side by side.** Run Ubuntu 22.04, 24.04 and 26.04, or several Windows 11
   releases, at the same time. Each image records its OS version, source and build date.
-- **Cloud machines too.** Where there is no KVM, as on most cloud machines, Ubuntu, Arch and t3os VMs run as containers at
+- **Cloud machines too.** Where there is no KVM, as on many cloud machines, Ubuntu, Arch and t3os VMs run as containers at
   full speed, and Windows in slow software emulation ([details](#cloud-machines-without-kvm); needs an agentpc newer than 0.2.2).
 - **Local and private.** Everything runs on your Mac and listens on `127.0.0.1` (one caveat for macOS
   VMs under [Security](#security)).
@@ -108,7 +108,7 @@ doesn't depend on the distribution.
 
 - **KVM.** VMs are fast with `/dev/kvm`: virtualization turned on in the computer's firmware settings, or nested
   virtualization in a VM. If you may not use it, `agentpc doctor` says how to join the `kvm` group.
-  Where there is none, as on most cloud machines, Ubuntu and Arch VMs run as containers at full speed, and
+  Where there is none, as on many cloud machines, Ubuntu and Arch VMs run as containers at full speed, and
   Windows ones in slow software emulation: see [Cloud machines without KVM](#cloud-machines-without-kvm).
 - **QEMU 8.2 or newer** (Ubuntu 24.04, Debian 13). The installer gets it, with its UEFI firmware, `qemu-img`, the
   OpenSSH client and `xz`, from `apt`, `dnf` (Fedora; RHEL and its rebuilds don't package this QEMU), `pacman` or `zypper`. It prints the command before
@@ -136,8 +136,14 @@ doesn't depend on the distribution.
 
 ### Cloud machines without KVM
 
-Most cloud machines, and the ones coding agents get, are VMs themselves and have no `/dev/kvm`. An agentpc newer
-than 0.2.2 works there too. It picks the way by itself, and the tools are the same:
+Many cloud machines have no `/dev/kvm`: they are VMs themselves, and KVM inside one (nested virtualization) depends on
+the provider and the machine type, and often has to be turned on. Where you can, turn it on, as it is the fastest for
+Windows and macOS: for example with `--cpu-options NestedVirtualization=enabled` on
+[Amazon EC2](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/amazon-ec2-nested-virtualization.html) or
+`--enable-nested-virtualization` on [Google Cloud](https://docs.cloud.google.com/compute/docs/instances/nested-virtualization/enabling),
+both only for some machine types.
+
+Without it, an agentpc newer than 0.2.2 works too. It picks the way by itself, and the tools are the same:
 
 | Guest | Runs | Speed |
 | --- | --- | --- |

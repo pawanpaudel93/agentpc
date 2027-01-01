@@ -143,8 +143,14 @@
           <section class="doc-section" id="cloud">
             <h2>Cloud machines without KVM</h2>
             <p>
-              Most cloud machines, and the ones coding agents get, have no <code translate="no">/dev/kvm</code>. An agentpc newer than
-              0.2.2 works there too. It picks the way by itself, and the tools are the same.
+              Many cloud machines have no <code translate="no">/dev/kvm</code>. They are VMs themselves, and KVM inside one (nested
+              virtualization) depends on the provider and the machine type, and often has to be turned on, as on
+              <a href="https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/amazon-ec2-nested-virtualization.html">Amazon EC2</a> and
+              <a href="https://docs.cloud.google.com/compute/docs/instances/nested-virtualization/enabling">Google Cloud</a>.
+              Turn it on where you can: it is the fastest way for Windows and macOS.
+            </p>
+            <p>
+              Without it, an agentpc newer than 0.2.2 works too. It picks the way by itself, and the tools are the same.
               <code translate="no">agentpc doctor</code> says which way VMs run and what is missing.
             </p>
             <table class="data-table">

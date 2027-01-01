@@ -326,7 +326,7 @@ pinned driver's schema). Tools that act still go through `use_desktop_tool`.
 - **x64 apps run, slower.** Windows is ARM64; x64 and x86 programs (installers, desktop apps,
   CLIs) run through Windows' built-in Prism emulation, roughly 2–4× slower than native. x64
   drivers, kernel-mode software and anti-cheat don't. Prefer an ARM64 build when one exists.
-- **No KVM (most cloud machines).** With a `containers` note in `list_vms`, Ubuntu and Arch VMs run as
+- **No KVM (many cloud machines).** With a `containers` note in `list_vms`, Ubuntu and Arch VMs run as
   containers: at full speed, but they share the computer's kernel (no kernel modules, not for hostile
   programs), and `checkpoint_vm` copies their disk only, so `restore_vm` starts them anew. Windows and macOS VMs there,
   and all with an `emulated` note, run in software emulation, many times slower: give commands longer
