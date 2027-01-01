@@ -217,14 +217,21 @@ check "and is found by its hash, beside another with the same" "agentpc-host-2.p
 once=$(files; cat "$g/etc/environment")
 network "https_proxy=http://10.0.2.2:3128\nno_proxy=localhost,.corp,a.test,10.0.0.0/8\n$bad$cert"
 check "the same settings again change nothing" "$once" "$(files; cat "$g/etc/environment")"
+network "http_proxy=http://10.0.2.2:1\nhttps_proxy=http://10.0.2.2:2\n"
 echo 'HTTPS_PROXY=http://mine:1' >> "$g/etc/environment"
-echo 'Acquire::http::Proxy "http://mine:1";' > "$g/etc/apt/apt.conf.d/80proxy"
+echo 'Acquire { http { Proxy "http://mine:1"; }; };' > "$g/etc/apt/apt.conf.d/80proxy"
+# The same settings as before: only the user's have changed.
 network "http_proxy=http://10.0.2.2:1\nhttps_proxy=http://10.0.2.2:2\n"
 check "a proxy the user set stays" "HTTPS_PROXY=http://mine:1|http_proxy=http://10.0.2.2:1|HTTP_PROXY=http://10.0.2.2:1|" \
     "$(grep -i 'https*_proxy=' "$g/etc/environment" | tr '\n' '|')"
 check "also apt's" 80proxy "$(ls "$g/etc/apt/apt.conf.d")"
 sed -i '/mine/d' "$g/etc/environment"
 rm "$g/etc/apt/apt.conf.d/80proxy"
+network "http_proxy=http://10.0.2.2:1\nhttps_proxy=http://10.0.2.2:2\n"
+check "and once it is gone the computer's is back" "https_proxy=http://10.0.2.2:2" "$(grep '^https_proxy=' "$g/etc/environment")"
+echo untouched > "$g/etc/agentpc-host-network.env"
+network "http_proxy=http://10.0.2.2:1\nhttps_proxy=http://10.0.2.2:2\n"
+check "nothing is done without a change" untouched "$(cat "$g/etc/agentpc-host-network.env")"
 network "http_proxy=http://a:p&<x@10.0.2.2:1\nhttps_proxy=socks5h://10.0.2.2:9999\n"
 check "new settings replace the old ones" "https_proxy=socks5h://10.0.2.2:9999" "$(grep '^https_proxy' "$g/etc/environment")"
 check "a shell reads them as they are" "http://a:p&<x@10.0.2.2:1" "$("$sh_" -c '. "$1"; echo "$http_proxy"' x "$g/etc/agentpc-host-network.env")"

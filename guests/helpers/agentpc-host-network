@@ -2,12 +2,14 @@
 # Gives a Linux guest its host's way to the internet (src/hostnet.rs): the proxy settings and the
 # certificates to trust in the argument, base64 of `name=value` lines and then PEM certificates.
 # Run as root at each start, with nothing to do when they are the ones the guest has. What an
-# earlier start gave and the argument doesn't hold is taken back. AGENTPC_ROOT is for tests.
+# earlier start gave and the argument doesn't hold is taken back. What the user set instead stays.
+# AGENTPC_ROOT is for tests.
 set -eu
 root=${AGENTPC_ROOT:-}
 state=$root/etc/agentpc-host-network
 new=$(printf %s "${1:-}" | base64 -d)
-if [ -f "$state" ] && [ "$(cat "$state")" = "$new" ]; then exit 0; fi
+# What the user's own settings were then.
+seen=$state.seen
 
 environment=$root/etc/environment
 bashrc=$root/etc/bash.bashrc
@@ -20,6 +22,19 @@ arch=$root/etc/ca-certificates/trust-source/anchors
 bundle=$root/etc/ssl/certs/ca-certificates.crt
 start='# agentpc: the host network settings, written at each start'
 end='# agentpc: end'
+
+# The lines in which the system or its user may set these themselves.
+theirs() {
+    cat "$environment" "$root/etc/profile" "$root"/etc/profile.d/*.sh "$root/home/agent/.profile" \
+        "$root/home/agent/.bash_profile" "$root/home/agent/.pam_environment" 2>/dev/null |
+        sed "/^$start\$/,/^$end\$/d" |
+        grep -iE '^[[:space:]]*(export[[:space:]]+)?[a-z_]*(_proxy|_cert_file|_ca_bundle|_ca_certs)[[:space:]=]' || true
+}
+their_apt() {
+    grep -rhiE '^[^/#]*Proxy' --exclude="$(basename "$apt")" "$root/etc/apt/apt.conf" "$(dirname "$apt")" 2>/dev/null || true
+}
+if [ -f "$state" ] && [ "$(cat "$state")" = "$new" ] && [ -f "$seen" ] &&
+    [ "$(theirs; their_apt)" = "$(cat "$seen")" ]; then exit 0; fi
 
 # --- take back the last ones ---
 had=
@@ -35,7 +50,7 @@ done
 for f in "$root/home/agent/.xsession-errors" "$root/home/agent/.xsession-errors.old"; do
     if [ -f "$f" ]; then : > "$f"; fi
 done
-rm -f "$state" "$exports" "$sudoers" "$apt" \
+rm -f "$state" "$seen" "$exports" "$sudoers" "$apt" \
     "$root/etc/opt/chrome/policies/managed/$policy" "$root/etc/chromium/policies/managed/$policy"
 if [ -n "$had" ]; then
     if [ -d "$arch" ]; then update-ca-trust; else update-ca-certificates --fresh >/dev/null; fi
@@ -76,12 +91,8 @@ if [ -n "$certificates" ] && [ -d "$arch" ]; then update-ca-trust; fi
 
 # --- the environment of logins, sudo, desktop terminals and apt ---
 proxies=$(printf '%s\n' "$new" | sed -n '/^-----BEGIN/q; /^[a-z_]*_proxy=/p')
-# Whether the system or its user set it themselves, in either case: then it stays as it is.
-own() {
-    cat "$environment" "$root/etc/profile" "$root"/etc/profile.d/*.sh "$root/home/agent/.profile" \
-        "$root/home/agent/.bash_profile" "$root/home/agent/.pam_environment" 2>/dev/null |
-        grep -qiE "^[[:space:]]*(export[[:space:]]+)?$1[[:space:]=]"
-}
+# Whether they set this one, in either case: then it stays as it is.
+own() { theirs | grep -qiE "^[[:space:]]*(export[[:space:]]+)?$1[[:space:]=]"; }
 value() { printf '%s\n' "$proxies" | sed -n "s/^$1=//p"; }
 {
     for name in http_proxy https_proxy no_proxy; do
@@ -110,8 +121,7 @@ done
 { echo "$start"; echo "set -a; . /etc/agentpc-host-network.env; set +a"; echo "$end"; } >> "$bashrc"
 echo "Defaults env_keep += \"$(sed 's/=.*//' "$tmp/env" | tr '\n' ' ')\"" > "$tmp/sudoers"
 install -D -m 440 "$tmp/sudoers" "$sudoers"
-if [ -d "$(dirname "$apt")" ] && [ -n "$proxies" ] &&
-    ! grep -rqiE '^[^/#]*Acquire::https?::Proxy' "$root/etc/apt/apt.conf" "$(dirname "$apt")" 2>/dev/null; then
+if [ -d "$(dirname "$apt")" ] && [ -n "$proxies" ] && [ -z "$(their_apt)" ]; then
     for scheme in http https; do
         v=$(value "${scheme}_proxy")
         [ -z "$v" ] || echo "Acquire::$scheme::Proxy \"$v\";"
@@ -150,5 +160,7 @@ for dir in "$root/etc/opt/chrome/policies/managed" "$root/etc/chromium/policies/
     install -D -m 644 "$tmp/$policy" "$dir/$policy"
 done
 
+{ theirs; their_apt; } > "$tmp/seen"
+install -m 600 "$tmp/seen" "$seen"
 # Last: a run cut short does it all again.
 printf '%s\n' "$new" > "$state"

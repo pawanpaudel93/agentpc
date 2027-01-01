@@ -1526,13 +1526,14 @@ mod tests {
         check_same_cpu(&state, None).unwrap();
         let e = check_same_cpu(&state, Some("Intel 6")).unwrap_err();
         assert!(e.to_string().contains("(AMD 17; this is Intel 6)"), "{e}");
-        // A Mac records the machine alone, as before.
         // What the VM was started on counts, not what it would be now.
         std::fs::write(&sidecar, saved_on("pc-q35-8.2\nAMD 18\n")).unwrap();
+        check_same_cpu(&state, Some("AMD 18")).unwrap();
         assert!(check_same_cpu(&state, Some("AMD 17")).is_err());
         assert_eq!(saved_on("virt-11.1"), {
             sidecar_text("virt-11.1", crate::host::cpu_model().as_deref())
         });
+        // A Mac records the machine alone, as before.
         std::fs::write(&sidecar, sidecar_text("virt-11.1", None)).unwrap();
         assert_eq!(std::fs::read_to_string(&sidecar).unwrap(), "virt-11.1");
         check_same_cpu(&state, Some("Intel 6")).unwrap();
