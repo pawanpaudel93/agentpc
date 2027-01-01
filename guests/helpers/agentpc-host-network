@@ -49,7 +49,8 @@ for f in "$debian"/agentpc-host-*.crt "$arch"/agentpc-host-*.crt; do
     rm -f "$f"
 done
 for f in "$environment" "$bashrc"; do
-    if [ -f "$f" ]; then sed -i "/^$start\$/,/^$end\$/d" "$f"; fi
+    # -i with a suffix and mkdir before install, not install -D: the tests run on a Mac too.
+    if [ -f "$f" ]; then sed -i.agentpc-old "/^$start\$/,/^$end\$/d" "$f"; rm -f "$f.agentpc-old"; fi
 done
 # The desktop session logs its environment.
 for f in "$root/home/agent/.xsession-errors" "$root/home/agent/.xsession-errors.old"; do
@@ -88,7 +89,7 @@ for f in "$tmp"/agentpc-host-*.crt; do
     fi
     # What update-ca-certificates would do, without its going through all the others (seconds in
     # an emulated guest). A later run of it keeps these, as they are in its folder.
-    install -D -m 644 "$f" "$debian/$name.crt"
+    mkdir -p "$debian"; install -m 644 "$f" "$debian/$name.crt"
     ln -sf "$debian/$name.crt" "$root/etc/ssl/certs/$name.pem"
     i=0
     while [ -e "$root/etc/ssl/certs/$hash.$i" ]; do i=$((i + 1)); done
@@ -122,7 +123,7 @@ value() { printf '%s\n' "$proxies" | sed -n "s/^$1=//p"; }
 sed "s/=\(.*\)/='\1'/" "$tmp/env" > "$tmp/exports"
 install -m 644 "$tmp/exports" "$exports"
 echo "set -a; . /etc/agentpc-host-network.env; set +a" > "$tmp/profile"
-install -D -m 644 "$tmp/profile" "$profile"
+mkdir -p "$(dirname "$profile")"; install -m 644 "$tmp/profile" "$profile"
 for f in "$environment" "$bashrc"; do
     # A last line without an end would take in the first of ours.
     if [ -s "$f" ] && [ -n "$(tail -c 1 "$f")" ]; then echo >> "$f"; fi
@@ -132,7 +133,7 @@ done
 # sudo takes no empty list, which it is when they set all of these themselves.
 if [ -s "$tmp/env" ]; then
     echo "Defaults env_keep += \"$(sed 's/=.*//' "$tmp/env" | tr '\n' ' ')\"" > "$tmp/sudoers"
-    install -D -m 440 "$tmp/sudoers" "$sudoers"
+    mkdir -p "$(dirname "$sudoers")"; install -m 440 "$tmp/sudoers" "$sudoers"
 fi
 if [ -d "$(dirname "$apt")" ] && [ -n "$proxies" ] && [ -z "$(their_apt)" ]; then
     for scheme in http https; do
@@ -170,7 +171,7 @@ direct=$(value no_proxy | tr ',' '\n' | sed -n '
     printf '}\n'
 } > "$tmp/$policy"
 for dir in "$root/etc/opt/chrome/policies/managed" "$root/etc/chromium/policies/managed"; do
-    install -D -m 644 "$tmp/$policy" "$dir/$policy"
+    mkdir -p "$dir"; install -m 644 "$tmp/$policy" "$dir/$policy"
 done
 
 { theirs; their_apt; } > "$tmp/seen"
