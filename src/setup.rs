@@ -408,6 +408,11 @@ pub fn doctor() -> Result<bool> {
         );
         if crate::host::emulated() {
             let instead = match crate::container::usable() {
+                Ok(()) if !crate::container::wanted(Os::Ubuntu) => {
+                    "so VMs run in software emulation, many times slower (Ubuntu and Arch ones \
+                     could run as containers, but AGENTPC_CONTAINERS=0 turns that off)"
+                        .to_string()
+                }
                 Ok(()) => {
                     "so Ubuntu and Arch VMs run as containers, at full speed but sharing this \
                            computer's kernel, and others in software emulation, many times slower"

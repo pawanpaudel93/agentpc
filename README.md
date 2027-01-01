@@ -165,13 +165,16 @@ computer's kernel, because only a guest's kernel needs KVM. So:
 
 - **It isn't as closed as a VM.** `root` in it is an unprivileged user outside, but it shares the kernel, and
   a hole in that is a way out. For programs you don't trust, use a computer with KVM, or set `AGENTPC_CONTAINERS=0`:
-  `--offline` cuts a container off from the network, but doesn't make it a VM.
+  `--offline` cuts a container off from the network, but doesn't make it a VM. (32-bit x86 programs have no sockets in an offline one.)
 - **Building the Arch image** is the one time `root` in the container is this computer's own, as the build makes and mounts
   file systems: the packages it installs run with those rights. `AGENTPC_CONTAINERS=0` avoids that (the build takes longer).
 - **Checkpoints save the disk, not the memory**: restoring one starts the VM, which takes a few seconds. They copy all
   the VM has written so far, except on Btrfs and XFS.
 - Kernel modules can't be loaded, and `uname -r` shows this computer's kernel.
-- They need root, `/dev/fuse`, `/dev/net/tun`, loop devices, and `qemu-storage-daemon` (it comes with QEMU) and
+- Screenshots and the viewer show the guest's own display server: nothing before its desktop starts, or once that hangs.
+  `read_vm_log` works then.
+- They need Linux 5.12 or newer, cgroup2, root with the right to mount and to make namespaces (an ordinary Docker container
+  hasn't got that), `/dev/fuse`, `/dev/net/tun`, loop devices, and `qemu-storage-daemon` (it comes with QEMU) and
   `e2fsprogs`. Where one is missing, Ubuntu and Arch VMs run in emulation too.
 
 **Emulation** is used for Windows and macOS, and for all with `AGENTPC_CONTAINERS=0`:
@@ -776,7 +779,8 @@ Mac's network (a VPN or proxy configured on the Mac applies to a VM's outbound t
   its trusted ones (as files in the folders `update-ca-certificates` and `update-ca-trust` read, or with `trust anchor`), at each start (needs an agentpc newer than 0.2.2). A proxy on the computer's own `127.0.0.1`
   becomes `10.0.2.2` in the guest. Logins, `sudo`, `apt` and the browser use them (on Windows new logins, the browsers, PowerShell and
   services). A browser can't use a proxy with a login in its address, and Windows itself only an `http://` one without. Proxy settings
-  you made in a Windows VM yourself stay. Images never contain any of it.
+  you made in a VM yourself stay (in `/etc/environment`, a profile or apt's settings on Linux). Images you push never contain any of it;
+  the snapshot this computer's own VMs resume from does.
   A proxy address with a login in it is only handed over with [`AGENTPC_GUEST_PROXY=1`](#configuration); `0` turns all of this off.
 - **Corporate proxy / CA elsewhere:** a guest inherits no proxy settings from a Mac, and macOS guests none at all. Set `HTTP_PROXY`
   and `HTTPS_PROXY` inside the guest, and import your corporate root CA with

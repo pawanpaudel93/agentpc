@@ -262,7 +262,12 @@ else
   ARCH_LINUX="Arch Linux ARM (Chromium, pacman):"
 fi
 WINDOWS="~14 min"
-[ "$OS" = Darwin ] || [ -e /dev/kvm ] || WINDOWS="1.5 hours or more without KVM"
+if [ "$OS" != Darwin ] && [ ! -e /dev/kvm ]; then
+  WINDOWS="1.5 hours or more without KVM"
+  case "$VERSION" in
+    0.1.* | 0.2.[012]) warn "agentpc $VERSION needs KVM (/dev/kvm), which this computer lacks: only newer versions run VMs here." ;;
+  esac
+fi
 
 cat <<EOF
 
