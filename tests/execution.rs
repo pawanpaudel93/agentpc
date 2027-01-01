@@ -806,6 +806,45 @@ fn a_windows_run_stopped_just_before_its_command_is_recorded_as_stopped() {
     assert_eq!(std::fs::read_to_string(stopped).unwrap().trim(), "timeout");
 }
 
+/// A job Task Scheduler hasn't started yet: stop_job must keep it from starting, not only say so.
+#[test]
+fn a_queued_windows_job_is_stopped_in_the_task_scheduler() {
+    if !have_pwsh() {
+        return;
+    }
+    let home = tempdir();
+    let real = home.join("agentpc-bg");
+    std::fs::create_dir_all(&real).unwrap();
+    std::fs::write(real.join("213.ps1"), "").unwrap();
+    let stubs = r#"function New-Object { param($TypeName, $ArgumentList, $ComObject)
+  $s = [pscustomobject]@{}
+  $s | Add-Member ScriptMethod Connect { }
+  $s | Add-Member ScriptMethod GetFolder { $this }
+  $s | Add-Member ScriptMethod GetTask {
+    $t = [pscustomobject]@{ Name = $args[0]; LastRunTime = [datetime]'1999-11-30' }
+    $t | Add-Member ScriptProperty Enabled { $true } { Write-Host "task $($this.Name) enabled: $($args[0])" }
+    $t | Add-Member ScriptMethod Stop { Write-Host "task $($this.Name) stop $($args[0])" }
+    $t
+  }
+  $s
+}
+function Get-CimInstance { [pscustomobject]@{ ProcessId = [uint32]1; ParentProcessId = [uint32]0; CommandLine = 'x'; CreationDate = Get-Date } }
+"#;
+    let out = pwsh(
+        &home,
+        &format!("{stubs}{}", windows_stop_script(213, false)),
+    );
+    let said = String::from_utf8_lossy(&out.stdout).to_string();
+    assert_eq!(out.status.code(), Some(0), "{said}");
+    for what in [
+        "task agentpc-bg-213 enabled: False",
+        "stopped job 213 before it started",
+    ] {
+        assert!(said.contains(what), "{what}: {said}");
+    }
+    assert!(real.join("213.stopped").exists());
+}
+
 /// Runs a Linux job script with HOME pointing at `home`, as far as it gets without /proc:
 /// the record checks before any process work.
 fn bash_in(home: &TempDir, script: &str) -> std::process::Output {

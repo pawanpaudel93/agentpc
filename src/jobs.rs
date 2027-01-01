@@ -1442,6 +1442,9 @@ $fg = [IO.File]::Exists("$d\__ID__.fg")
 $t = $null
 __TASKS__
 if (-not $fg) { try { $t = (JobTasks).GetTask('agentpc-bg-__ID__') } catch { } }
+# Asked before the exit code is looked for: a job that has ended by now has written that.
+$ran = $false; $tstate = ''
+if ($t) { try { $ran = ($t.LastRunTime.Year -gt 2000) } catch { }; $tstate = $tstates[[int]$t.State] }
 if (-not ($fg -or $t -or [IO.File]::Exists($log) -or [IO.File]::Exists($exitp) -or [IO.File]::Exists("$d\__ID__.stopped") -or [IO.File]::Exists("$d\__ID__.pid"))) { Emit state missing; Emit end ok; exit 0 }
 if ($fg) { Emit kind foreground } else { Emit kind background }
 __OWN__
@@ -1451,10 +1454,6 @@ Emit boot $boot
 $x = ''
 if ([IO.File]::Exists($exitp)) { try { $x = [IO.File]::ReadAllText($exitp).Trim() } catch { } }
 __XCHECK__
-$ran = $false
-if ($t) { try { $ran = ($t.LastRunTime.Year -gt 2000) } catch { } }
-$tstate = ''
-if ($t) { $tstate = $tstates[[int]$t.State] }
 __STATE__
 if ($fg) { Emit log none; Emit end ok; exit 0 }
 if (-not [IO.File]::Exists($log)) { Emit log absent; Emit end ok; exit 0 }
@@ -2620,11 +2619,15 @@ foreach ($id in $ids) {
   $cnt++; $script:jst = ''
   $log = "$d\$id.log"
   $fg = $recs -contains 'fg'
-  $x = ''; $bad = $false
+  $x = ''; $bad = $false; $t = $null; $ran = $false; $tstate = ''
   if ($recs -contains 'exit') { try { $x = [IO.File]::ReadAllText("$d\$id.exit").Trim() } catch { $bad = $true } }
+  if ((-not $fg) -and $x -eq '') {
+    try { if (-not $tasks) { $tasks = JobTasks }; $t = $tasks.GetTask("agentpc-bg-$id") } catch { }
+    if ($t) { try { $ran = ($t.LastRunTime.Year -gt 2000) } catch { }; $tstate = $tstates[[int]$t.State] }
+    # It may have ended meanwhile.
+    if ([IO.File]::Exists("$d\$id.exit")) { $bad = $false; if ($recs -notcontains 'exit') { $recs += 'exit' }; try { $x = [IO.File]::ReadAllText("$d\$id.exit").Trim() } catch { $bad = $true } }
+  }
 __XCHECK__
-  $t = $null
-  if ((-not $fg) -and $x -eq '') { try { if (-not $tasks) { $tasks = JobTasks }; $t = $tasks.GetTask("agentpc-bg-$id") } catch { } }
   if ($t) { $recs += 'task' }
   Emit job $id
   Emit recs ($recs -join ',')
@@ -2633,10 +2636,6 @@ __XCHECK__
   if (-not $have) { Emit state missing }
   elseif ($bad) { Emit state unknown }
   else {
-    $ran = $false
-    if ($t) { try { $ran = ($t.LastRunTime.Year -gt 2000) } catch { } }
-    $tstate = ''
-    if ($t) { $tstate = $tstates[[int]$t.State] }
 __STATE__
   }
   if ($fg) { Emit log none } elseif ($recs -contains 'log') { Emit log present } else { Emit log absent }
