@@ -200,7 +200,7 @@ Rules:
   URL, with no credentials in it: it is echoed back and visible in the VM's process list) answers
   expected_status (default 200), with redirects not followed and no response body, header or guest
   text returned. timeout_seconds is 1 to 120 (default 30) and bounds the waiting, not the wall clock (a
-  call can run about 5 s past it). The result is structured (state ready, timed_out, job_failed,
+  call can run about 5 s past it, 25 s on Windows without KVM). The result is structured (state ready, timed_out, job_failed,
   cancelled or error; the last observation; error_code such as probe_unsupported) and anything but
   ready is an error. With job_id (a run_command job) the wait ends early only for a proven failure: a
   nonzero exit, stopped or never started. A job that exited 0 (a server may outlive its wrapper), is
@@ -535,7 +535,8 @@ struct CreateArgs {
     #[schemars(range(min = 1, max = 16))]
     cpus: Option<u32>,
     /// Cut the VM off from the internet and this computer; run_command, files, the desktop tools
-    /// and forward_port (TCP only) still work. For testing offline behaviour or untrusted software.
+    /// and forward_port (TCP only) still work. For testing offline behaviour or untrusted software (the
+    /// latter not where `list_vms` has a `containers` note: such VMs share this computer's kernel).
     #[serde(default)]
     offline: bool,
     /// Open the ready VM's desktop viewer in this computer's default browser (not inside the guest).
@@ -1441,7 +1442,7 @@ impl Gateway {
                           the VM's process list.\n\
                           path and expected_status are http only and refused with tcp. timeout_seconds is 1 to\n\
                           120 (default 30) and bounds the waiting, not the wall clock: a call can run about 5 s past\n\
-                          it while a last probe finishes, and a client with a shorter request timeout should use a\n\
+                          it (25 s on Windows without KVM) while a last probe finishes, and a client with a shorter request timeout should use a\n\
                           shorter one and call again. The\n\
                           result is structured: state (ready, timed_out, job_failed, cancelled, error), the last\n\
                           observation (tcp: accepted|refused|timed_out|failed|unsupported; http_outcome:\n\

@@ -1910,7 +1910,7 @@ def windows_lifecycle(m, vm, r):
     def ps(command, **kw):
         return m.tool("run_command", name=vm, command=command, **kw)
 
-    # Windows' own server, or the one an image built without KVM gets instead.
+    # Windows' own server, or the pinned one that images built on x86_64 or without KVM have.
     ok, out = ps("& (Get-CimInstance Win32_Service -Filter \"Name='sshd'\").PathName.Trim('\"') -T | Select-String -Pattern '^(passwordauthentication|kbdinteractiveauthentication) '")
     r.check("windows: sshd takes keys only (no password logins)", ok and "passwordauthentication no" in out and "kbdinteractiveauthentication no" in out, out[-200:])
 

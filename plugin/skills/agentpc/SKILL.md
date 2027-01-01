@@ -189,7 +189,7 @@ and is read-only.
   VM's process list) answers `expected_status` (default 200). `path` and `expected_status` are HTTP-only
   and refused with `tcp`. Redirects are not followed; no body, header or guest text is returned.
 - `timeout_seconds` is 1 to 120 (default 30) and bounds the waiting, not the wall clock: a call can run
-  about 5 s past it, so with a short client timeout use a shorter one and call again.
+  about 5 s past it (on Windows without KVM, up to about 25 s), so with a short client timeout use a shorter one and call again.
 - The result has `state` (`ready`, `timed_out`, `job_failed`, `cancelled`, `error`), the last `tcp`
   (`accepted`, `refused`, `timed_out`, `failed`, `unsupported`) or `http_outcome` (`status_matched`,
   `redirect`, `status_mismatched`, `no_response`, `malformed`) with `http_status`, `attempts`, `waited_ms`
@@ -320,7 +320,7 @@ pinned driver's schema). Tools that act still go through `use_desktop_tool`.
 - **Windows Update is disabled** in the image, which breaks DISM/`Add-WindowsCapability` optional
   features (.NET 3.5, RSAT, language packs). Re-enable temporarily:
   `Set-Service wuauserv -StartupType Manual; Start-Service wuauserv`, then set it back to `Disabled`.
-- **Defender real-time protection is on** (only SmartScreen is disabled; an image built without KVM has it off) and may quarantine freshly
+- **Defender real-time protection is on** (only SmartScreen is disabled; an image built without KVM usually has it off) and may quarantine freshly
   built or unsigned test binaries. Exclude a path: `Add-MpPreference -ExclusionPath C:\work`
   (Tamper Protection can block `Set-MpPreference -DisableRealtimeMonitoring $true`).
 - **x64 apps run, slower.** Windows is ARM64; x64 and x86 programs (installers, desktop apps,
@@ -355,6 +355,8 @@ pinned driver's schema). Tools that act still go through `use_desktop_tool`.
   action, so a retry with it set can open another tab.
 - To test untrusted software or offline behaviour, `create_vm` with `offline: true`: no internet
   and no access to the Mac, while `run_command`, files, desktop tools and `forward_port` work.
+  Not for untrusted software where `list_vms` has a `containers` note: those VMs share the
+  computer's kernel.
 - For a heavy build, `create_vm` accepts `memory_gb` and `cpus`; a non-default size boots
   cold (~25 s Windows, ~15 s Ubuntu and Arch) instead of resuming in seconds.
 - To set something up once and start many VMs from it: set up your VM, `checkpoint_vm` it,

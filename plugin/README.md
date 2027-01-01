@@ -12,7 +12,8 @@ The plugin bundles:
 ## Requirements
 
 - An Apple Silicon Mac (M1 or later) running a recent macOS (one QEMU supports), or an x86_64 or ARM64
-  Linux computer with KVM.
+  Linux computer. Without KVM, as on most cloud machines, it needs an `agentpc` newer than 0.2.2,
+  and Windows VMs are slow.
 - The `agentpc` binary on your `PATH`:
 
   ```sh

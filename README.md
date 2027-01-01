@@ -164,7 +164,10 @@ Ubuntu 24.04's 8.2 (~200 s and ~150 s until it answered SSH).
 computer's kernel, because only a guest's kernel needs KVM. So:
 
 - **It isn't as closed as a VM.** `root` in it is an unprivileged user outside, but it shares the kernel, and
-  a hole in that is a way out. For programs you don't trust, use a computer with KVM, or set `AGENTPC_CONTAINERS=0`.
+  a hole in that is a way out. For programs you don't trust, use a computer with KVM, or set `AGENTPC_CONTAINERS=0`:
+  `--offline` cuts a container off from the network, but doesn't make it a VM.
+- **Building the Arch image** is the one time `root` in the container is this computer's own, as the build makes and mounts
+  file systems: the packages it installs run with those rights. `AGENTPC_CONTAINERS=0` avoids that (the build takes longer).
 - **Checkpoints save the disk, not the memory**: restoring one starts the VM, which takes a few seconds. They copy all
   the VM has written so far, except on Btrfs and XFS.
 - Kernel modules can't be loaded, and `uname -r` shows this computer's kernel.
@@ -184,9 +187,9 @@ computer's kernel, because only a guest's kernel needs KVM. So:
   them, and what containers need, agentpc copies Windows' files to its disk itself. Without them Windows' installer does,
   which takes over an hour longer. Such an image also leaves out apps that take long to prepare (Xbox, Teams, Widgets,
   Outlook and others; the Store has them), **turns off Microsoft Defender** and file indexing, which take most of an
-  emulated processor.
+  emulated processor. If agentpc couldn't copy the files, and Windows' installer did, all of those are there.
 
-An image built without KVM has no snap, and no "command not found" hints: `sudo systemctl unmask --now snapd.socket
+An image built in emulation has no snap, and no "command not found" hints: `sudo systemctl unmask --now snapd.socket
 snapd.service` brings snap back in an emulated VM. VMs get the computer's proxy and certificates, see
 [Networking](#networking). ARM64 computers without KVM are untried.
 
@@ -399,7 +402,7 @@ blocks see no extra output. Read the typed fields and `isError`; the full contra
   `status_mismatched`, `no_response`, `malformed`) / `http_status`, `attempts`, `waited_ms` and `error_code`
   (such as `probe_unsupported` when the guest's bash has no `/dev/tcp` or it has no `timeout` command).
   Anything but `ready` is a tool error, and `timed_out` keeps the last observation. `timeout_seconds` bounds
-  the waiting, not the wall clock: a call can run about 5 s past it. With `job_id` the wait ends early
+  the waiting, not the wall clock: a call can run about 5 s past it (on Windows without KVM, up to about 25 s). With `job_id` the wait ends early
   (`job_failed`) only for a proven failure: a nonzero exit, a stopped job or one that never started; a job
   that exited 0 (a server may outlive its wrapper), is queued, running, missing or unreadable is not
   failure. Ready describes the endpoint, not a process: nothing checks who owns the port, so it does not
@@ -592,6 +595,7 @@ registry-side immutable tags, a tag check and creation are not atomic.
 | `WIN_ISO` | an earlier download, a matching ISO in `~/Downloads`, else a download | Windows ISO used by `image build windows-…` without `--iso` |
 | `AGENTPC_MAPPED_RAM` | on for Linux, off for a Mac | `0` or `1` turns starting VMs from [saved memory kept as a file](#how-it-works) off or on. Never used for macOS VMs |
 | `AGENTPC_CONTAINERS` | unset | `0` runs Ubuntu and Arch VMs in emulation on a Linux computer without KVM, not [as containers](#cloud-machines-without-kvm) |
+| `AGENTPC_GUEST_PROXY` | unset | On a Linux computer, `0` keeps its [proxy and certificates](#networking) from VMs; `1` also hands over a proxy whose address has a login in it (this computer's other users can then read that in its process list as a VM starts) |
 | `AGENTPC_KEEP_RUNNING` | unset | `1` keeps VMs running when the MCP session that started them ends |
 
 Each VM gets its own ports on `127.0.0.1`, derived from its slot number `n` (an existing VM
@@ -684,7 +688,7 @@ The guest login is `agent` / `agent` for the desktop and `sudo`; SSH takes only 
 - **Windows build.** agentpc writes a small setup disk next to the ISO: an unattended-install
   answer file (adapted from [dockur/windows-arm](https://github.com/dockur/windows-arm)), Red
   Hat's ARM64 virtio drivers, and a first-logon script that installs OpenSSH and cua-driver (telemetry off).
-  On x86_64 Linux OpenSSH is Microsoft's own release (pinned), elsewhere Windows Update's, which takes about 10 minutes longer.
+  On x86_64 Linux, and wherever there is no KVM, OpenSSH is a release of Microsoft's own (v9.5.0.0p1-Beta, pinned), elsewhere Windows Update's, which takes about 10 minutes longer.
   Windows Setup then runs in QEMU with no clicks; if that script fails, the build stops at once
   (see `C:\OEM\failed.txt` and `C:\OEM\setup.log` in the guest) instead of timing out.
 - **macOS build.** Apple's installer writes the restore image to a new disk and agentpc creates the
@@ -769,10 +773,11 @@ Mac's network (a VPN or proxy configured on the Mac applies to a VM's outbound t
   offline network drops every UDP datagram the guest sends, replies included.
 - **Proxy / CA on Linux hosts:** Ubuntu, Arch and Windows VMs get the proxy that agentpc's own environment names
   (`https_proxy`, `http_proxy` and `no_proxy`, in either case) and the certificates the computer's owner added to
-  its trusted ones, at each start (needs an agentpc newer than 0.2.2). A proxy on the computer's own `127.0.0.1`
+  its trusted ones (as files in the folders `update-ca-certificates` and `update-ca-trust` read, or with `trust anchor`), at each start (needs an agentpc newer than 0.2.2). A proxy on the computer's own `127.0.0.1`
   becomes `10.0.2.2` in the guest. Logins, `sudo`, `apt` and the browser use them (on Windows new logins, the browsers, PowerShell and
-  services; a proxy with a login in its address only new logins); images never contain them.
-  A proxy address with a login in it isn't handed over unless `AGENTPC_GUEST_PROXY=1` is set; `0` turns all of this off.
+  services). A browser can't use a proxy with a login in its address, and Windows itself only an `http://` one without. Proxy settings
+  you made in a Windows VM yourself stay. Images never contain any of it.
+  A proxy address with a login in it is only handed over with [`AGENTPC_GUEST_PROXY=1`](#configuration); `0` turns all of this off.
 - **Corporate proxy / CA elsewhere:** a guest inherits no proxy settings from a Mac, and macOS guests none at all. Set `HTTP_PROXY`
   and `HTTPS_PROXY` inside the guest, and import your corporate root CA with
   `Import-Certificate` (Windows), `update-ca-certificates` (Ubuntu),
@@ -805,7 +810,7 @@ already running — then rerun the command. If its reply was `connection_lost` w
   Stop-Service wuauserv; Set-Service wuauserv -StartupType Disabled
   ```
 
-- **Defender real-time protection is on** (in an image built without KVM Defender is off). agentpc only disables SmartScreen, not Defender, so
+- **Defender real-time protection is on** (usually off in an image built without KVM, see [there](#cloud-machines-without-kvm)). agentpc only disables SmartScreen, not Defender, so
   Defender may quarantine a freshly built or unsigned test binary. Exclude your work directory
   with `Add-MpPreference -ExclusionPath C:\work`, or turn real-time monitoring off with
   `Set-MpPreference -DisableRealtimeMonitoring $true` (Tamper Protection may block the latter).
@@ -1001,7 +1006,7 @@ To only reclaim disk space, `agentpc clean` deletes what can be downloaded again
   off. Don't use them for anything that needs those protections.
 - VMs can reach the internet and, through its gateway `10.0.2.2`, services on your Mac. Create
   a VM with `--offline` (`offline: true` in `create_vm`) to cut both off, e.g. for untrusted
-  software; SSH, the viewer and forwarded ports keep working.
+  software (not where VMs run as [containers](#cloud-machines-without-kvm)); SSH, the viewer and forwarded ports keep working.
 - The MCP tools carry annotations: `list_vms`, `take_screenshot`, `list_desktop_tools`,
   `inspect_desktop`, `get_job_status`, `list_jobs`, `wait_for_service`, `list_forwards` and `read_vm_log` are read-only, and tools that discard or overwrite state (including `download_file`, which writes
   to your Mac) are marked destructive, so clients can auto-approve or confirm accordingly.

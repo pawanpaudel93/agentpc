@@ -191,7 +191,7 @@ and `--- log tail ---`.
 - `wait_seconds` (0 to 30, default 0; more is an `invalid_wait_seconds` error) waits for the job to
   leave `running`, or, with a `cursor`, for new output or a reset. If neither happens it returns the
   current state with `wait_timed_out: true`. A wait only waits: it never stops the job. A slow VM can
-  make the reply run about 2 seconds past the wait; if the check at the deadline does not answer, the
+  make the reply run about 2 seconds past the wait (Windows without KVM: up to about 16); if the check at the deadline does not answer, the
   last good state comes back with a note saying so. To wait longer, call again with the last
   `next_cursor`.
 - `cursor` is a `next_cursor` from an earlier reply about this VM and job, or `"start"`. It is opaque:
@@ -259,7 +259,7 @@ stops, restarts or signals the service or a job, and cancelling it only stops pr
   header, credential or body is sent or returned. Do not put credentials in `path` or its query: it is
   echoed in the result and visible in the VM's process list.
 - `timeout_seconds` is 1 to 120 (default 30). It bounds the waiting, not the wall clock: a call can run
-  about 5 s past it while a last probe finishes, so a client with a short request timeout should use a
+  about 5 s past it (on Windows without KVM, up to about 25 s) while a last probe finishes, so a client with a short request timeout should use a
   shorter `timeout_seconds` and call again. Probing is async and monotonic, and polls about every
   500 ms.
 - The result is one typed object and one readable text block: `state` (`ready`, `timed_out`,
@@ -326,7 +326,7 @@ that act, it is marked destructive, and driver updates inside a VM stay blocked.
   -PassThru` and check `ExitCode`. Windows Update is disabled (`wuauserv` off + `NoAutoUpdate`),
   which blocks DISM/`Add-WindowsCapability`; re-enable with `Set-Service wuauserv -StartupType
   Manual; Start-Service wuauserv`, then set it back to `Disabled`. Defender real-time protection
-  is on (only SmartScreen is off; in an image built without KVM Defender is off too) and may quarantine test binaries — `Add-MpPreference
+  is on (only SmartScreen is off; in an image built without KVM Defender is usually off too) and may quarantine test binaries — `Add-MpPreference
   -ExclusionPath C:\work`. The guest is ARM64; x64 and x86 programs run through Windows' Prism
   emulation (roughly 2–4× slower), but x64 drivers and kernel-mode software don't. Prefer an
   ARM64 build when one exists.
