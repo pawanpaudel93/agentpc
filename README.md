@@ -14,6 +14,7 @@ agentpc gives AI agents (Claude Code, Claude Desktop, Codex, Cursor, Gemini CLI,
 any MCP client) real desktop computers to work in: create a VM in seconds, let the agent click,
 type, take screenshots and run commands, then reset it to a clean state. It is a single Rust
 binary that runs VMs with QEMU on Apple's hypervisor or Linux's KVM (on a Mac, macOS guests in Apple's Virtualization framework) and serves them to agents over MCP.
+It also works [on cloud machines without KVM](#cloud-machines-without-kvm).
 
 ## Contents
 
@@ -44,7 +45,7 @@ binary that runs VMs with QEMU on Apple's hypervisor or Linux's KVM (on a Mac, m
 - **One MCP server for everything.** Agents create, drive, screenshot and delete VMs
   themselves. Works with any MCP client; `agentpc mcp-install` sets up the popular ones.
 - **Shell and screen access.** Run PowerShell or bash over SSH; take PNG screenshots straight
-  from the hypervisor in ~40 ms, even while a guest is booting or hung.
+  from the hypervisor in ~40 ms, even while a guest is booting or hung (not in [containers](#cloud-machines-without-kvm)).
 - **Files and ports.** Copy files and folders between your Mac and a VM, and reach servers
   running inside a VM from your Mac.
 - **Agent-ready guests.** 1280x800 desktops with a browser (Edge on Windows, Chrome on macOS and Ubuntu, Chromium on Arch)
@@ -56,6 +57,8 @@ binary that runs VMs with QEMU on Apple's hypervisor or Linux's KVM (on a Mac, m
   x86_64 Linux programs and amd64 containers through [FEX](https://fex-emu.com).
 - **Any version, side by side.** Run Ubuntu 22.04, 24.04 and 26.04, or several Windows 11
   releases, at the same time. Each image records its OS version, source and build date.
+- **Cloud machines too.** Where there is no KVM, as on many cloud machines, Ubuntu, Arch and t3os VMs run as containers at
+  full speed, and Windows in slow software emulation ([details](#cloud-machines-without-kvm); needs an agentpc newer than 0.2.2).
 - **Local and private.** Everything runs on your Mac and listens on `127.0.0.1` (one caveat for macOS
   VMs under [Security](#security)).
 
@@ -105,13 +108,13 @@ doesn't depend on the distribution.
 
 - **KVM.** VMs are fast with `/dev/kvm`: virtualization turned on in the computer's firmware settings, or nested
   virtualization in a VM. If you may not use it, `agentpc doctor` says how to join the `kvm` group.
-  Where there is none, as on most cloud machines, Ubuntu and Arch VMs run as containers at full speed, and
+  Where there is none, as on many cloud machines, Ubuntu and Arch VMs run as containers at full speed, and
   Windows ones in slow software emulation: see [Cloud machines without KVM](#cloud-machines-without-kvm).
 - **QEMU 8.2 or newer** (Ubuntu 24.04, Debian 13). The installer gets it, with its UEFI firmware, `qemu-img`, the
   OpenSSH client and `xz`, from `apt`, `dnf` (Fedora; RHEL and its rebuilds don't package this QEMU), `pacman` or `zypper`. It prints the command before
   running it; without one of these or `sudo` it says what to install.
 - **Claude Desktop** and VS Code are registered in `~/.config` (or `$XDG_CONFIG_HOME`).
-- Tested on x86_64 only so far, on an AMD processor; ARM64 Linux is built but untried.
+- Tested on x86_64 only so far: with KVM on an AMD processor, without it on an Intel one. ARM64 Linux is built but untried.
 - VMs run on the computer's own processor type. The published Ubuntu and Arch images are ARM64;
   on an x86_64 computer, the first `agentpc create ubuntu` or `agentpc create arch` builds an
   x86_64 image instead (Arch is then Arch Linux itself, not Arch Linux ARM). Those run x86
@@ -124,7 +127,8 @@ doesn't depend on the distribution.
   agentpc 0.2.1 and older copy it whole on ext4 too, with the VM paused.
 - **Speed.** With an agentpc newer than 0.2.1 on an 8-core cloud computer with KVM (itself a VM, on ext4),
   a new Ubuntu VM was ready in 0.2 to 0.3 s and a Windows one in about 7 s; `run_command` in an Ubuntu VM
-  answered in about 7 ms, and restoring its checkpoint took 0.3 to 0.6 s.
+  answered in about 7 ms, and restoring its checkpoint took 0.3 to 0.6 s. Installing Windows for its image took 46 min there,
+  not the ~14 min of a Mac.
 - Windows images are built from the ISO for the computer's processor type: `agentpc image build
   windows` downloads Microsoft's x64 or ARM64 one. On x86_64 only 25H2 has a download; other
   releases need `--iso <path>`. Unpacking the drivers needs `xz`.
@@ -133,12 +137,18 @@ doesn't depend on the distribution.
 
 ### Cloud machines without KVM
 
-Most cloud machines, and the ones coding agents get, are VMs themselves and have no `/dev/kvm`. An agentpc newer
-than 0.2.2 works there too. It picks the way by itself, and the tools are the same:
+Many cloud machines have no `/dev/kvm`: they are VMs themselves, and KVM inside one (nested virtualization) depends on
+the provider and the machine type, and often has to be turned on. Where you can, turn it on, as it is the fastest for
+Windows and macOS: for example with `--cpu-options NestedVirtualization=enabled` on
+[Amazon EC2](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/amazon-ec2-nested-virtualization.html) or
+`--enable-nested-virtualization` on [Google Cloud](https://docs.cloud.google.com/compute/docs/instances/nested-virtualization/enabling),
+both only for some machine types.
+
+Without it, an agentpc newer than 0.2.2 works too. It picks the way by itself, and the tools are the same:
 
 | Guest | Runs | Speed |
 | --- | --- | --- |
-| Ubuntu, Arch | directly on the computer's processor, as a **container** with the same disk, desktop and network | full |
+| Ubuntu (any release, and t3os), Arch | directly on the computer's processor, as a **container** with the same disk, desktop and network | full |
 | Windows | in QEMU's software emulation | many times slower than with KVM |
 | macOS (x86_64 computers) | in QEMU's software emulation, **not yet tried with macOS itself**: see [macOS on Linux](#macos-on-linux) | many times slower than with KVM |
 
@@ -148,14 +158,14 @@ Measured on a 4-core, 15 GB cloud machine without KVM, with Ubuntu 24.04:
 
 | Step | Ubuntu, container | Ubuntu, emulation | Windows, emulation |
 | --- | --- | --- | --- |
-| Build the image (once) | ~2.5 min | ~25 min | ~1 h 40 min |
+| Build the image (once) | ~2.5 min (t3os: ~6 min) | ~25 min | 1 h 15 min to 1 h 40 min |
 | New VM, or `reset_vm` | ~2 s | ~6 s | ~14 s |
 | `run_command` | ~0.1 s | ~0.4 s | ~6 s (a background job's start or status: ~9 s) |
 | Screenshot | under 0.1 s | under 0.1 s | under 0.1 s |
 | Checkpoint / restore | ~0.3 s / ~2 s | ~2 s / ~4 s | ~17 s / ~15 s |
 | Start a stopped VM | ~2 s | ~70 s | ~6 min |
 | Open a web page in Chrome | ~2 s | ~30 s | not measured |
-| agentpc's own test of all tools (`scripts/smoke.py`) | ~1 min 45 s | ~10 min | ~31 min |
+| agentpc's own test of all tools (`scripts/smoke.py`) | ~1 min 40 s (t3os: ~2 min 35 s) | ~10 min | 18 to 31 min |
 
 A newer or specially compiled QEMU doesn't help: 11.2 built with every optimization started Windows more slowly than
 Ubuntu 24.04's 8.2 (~200 s and ~150 s until it answered SSH).
@@ -475,7 +485,7 @@ doing anything, and carry on past a failure (exit status 1 if any failed). Every
 | Command | Description |
 | --- | --- |
 | `agentpc image pull <image>` | Download a published image, e.g. `ubuntu`, `ubuntu-22.04`, `ubuntu-x86apps`, `t3os`, `arch`, `arch-x86apps` or a pinned `ubuntu-24.04-YYYYMMDD` / `arch-rolling-YYYYMMDD`. Pulling again after a failure continues where the download stopped |
-| `agentpc image build <image> [--iso <path>]` | Build an image locally (Ubuntu ~3 min, Arch ~6 min, `ubuntu-x86apps` ~8 min, `arch-x86apps` and `t3os` ~10 min, Windows ~14 min + ISO download, macOS ~11 min + ~18 GB download; for macOS `--iso` takes a restore image, `.ipsw`). macOS on x86_64 Linux needs `--accept-apple-license`, and its `--iso` is a `BaseSystem.dmg` |
+| `agentpc image build <image> [--iso <path>]` | Build an image locally (Ubuntu ~3 min, Arch ~6 min, `ubuntu-x86apps` ~8 min, `arch-x86apps` and `t3os` ~10 min, Windows ~14 min + ISO download, macOS ~11 min + ~18 GB download; Windows takes about 1.5 h [without KVM](#cloud-machines-without-kvm); for macOS `--iso` takes a restore image, `.ipsw`). macOS on x86_64 Linux needs `--accept-apple-license`, and its `--iso` is a `BaseSystem.dmg` |
 | `agentpc image ls` (`list`) | List local images with their OS versions |
 | `agentpc image info <image>` | Version, source, build date and desktop server of an image |
 | `agentpc image rm <image>…` (`delete`) | Delete local images (refused while VMs, or a build, pull or snapshot, use one) |

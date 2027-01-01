@@ -85,6 +85,7 @@
           <div class="doc-nav-links">
             <a href="#requirements">Requirements</a>
             <a href="#install">Install</a>
+            <a href="#cloud">Cloud machines</a>
             <a href="#images">Images</a>
             <a href="#how">How it works</a>
             <a href="#networking">Networking</a>
@@ -104,7 +105,7 @@
                 <tr><th>Requirement</th><th>Details</th></tr>
               </thead>
               <tbody>
-                <tr><td>Hardware</td><td>Apple Silicon Mac, M1 or later (tested on M4), or an x86_64 or ARM64 Linux computer (tested on x86_64). Linux needs KVM for fast Windows and macOS VMs; without it, as on most cloud machines, an agentpc newer than 0.2.2 runs Ubuntu and Arch ones as containers at full speed (they share the computer's kernel, so not for programs you don't trust), and Windows (and, untried, macOS) in software emulation, many times slower.</td></tr>
+                <tr><td>Hardware</td><td>Apple Silicon Mac, M1 or later (tested on M4), or an x86_64 or ARM64 Linux computer (tested on x86_64). Linux needs KVM for fast Windows and macOS VMs; without it, see <a href="#cloud">Cloud machines without KVM</a>.</td></tr>
                 <tr><td>macOS version</td><td>On a Mac: a version QEMU supports: the current one and, for up to two years, the previous one (tested on macOS 15).</td></tr>
                 <tr><td>Runtime</td><td>QEMU, from Homebrew on a Mac (the installer adds Homebrew too if needed) or the distribution's packages on Linux (8.2 or newer). The installer handles it.</td></tr>
                 <tr><td>Memory</td><td>4 GB per running Ubuntu or Arch VM, 8 GB per running Windows, macOS or t3os VM.</td></tr>
@@ -137,6 +138,39 @@
                 <tr><td><code translate="no">AGENTPC_NO_MCP=1</code></td><td>Skip registering the MCP server.</td></tr>
               </tbody>
             </table>
+          </section>
+
+          <section class="doc-section" id="cloud">
+            <h2>Cloud machines without KVM</h2>
+            <p>
+              Many cloud machines have no <code translate="no">/dev/kvm</code>. They are VMs themselves, and KVM inside one (nested
+              virtualization) depends on the provider and the machine type, and often has to be turned on, as on
+              <a href="https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/amazon-ec2-nested-virtualization.html">Amazon EC2</a> and
+              <a href="https://docs.cloud.google.com/compute/docs/instances/nested-virtualization/enabling">Google Cloud</a>.
+              Turn it on where you can: it is the fastest way for Windows and macOS.
+            </p>
+            <p>
+              Without it, an agentpc newer than 0.2.2 works too. It picks the way by itself, and the tools are the same.
+              <code translate="no">agentpc doctor</code> says which way VMs run and what is missing.
+            </p>
+            <table class="data-table">
+              <thead>
+                <tr><th>Guest</th><th>Runs</th><th>Speed</th></tr>
+              </thead>
+              <tbody>
+                <tr><td>Ubuntu (any release, and t3os), Arch</td><td>As a container: the same disk, desktop and network, on this computer's kernel</td><td>Full: a new VM in ~2 s, an image built in ~2.5 min (t3os ~6 min)</td></tr>
+                <tr><td>Windows</td><td>In QEMU's software emulation</td><td>Many times slower: a new VM in ~14 s, a command in ~6 s, an image built in about 1.5 hours</td></tr>
+                <tr><td>macOS (x86_64 computers)</td><td>In QEMU's software emulation</td><td>Not yet tried with real macOS</td></tr>
+              </tbody>
+            </table>
+            <p>Measured on a 4-core, 15 GB cloud machine.</p>
+            <ul>
+              <li><strong>A container isn't as closed as a VM.</strong> It shares the computer's kernel, so don't run programs you don't trust in one, even with <code translate="no">--offline</code>. <code translate="no">AGENTPC_CONTAINERS=0</code> emulates Linux VMs instead, which is slower.</li>
+              <li><strong>Checkpoints of a container save its disk, not its memory.</strong> Restoring one starts the VM, in a few seconds.</li>
+              <li><strong>Containers need</strong> Linux 5.12 or newer and root with the right to mount and to make namespaces, which an ordinary Docker container hasn't got. Where that is missing, Linux VMs are emulated too.</li>
+              <li><strong>Build Windows beforehand,</strong> not in an agent's first <code translate="no">create_vm</code>, and first install two packages that save over an hour: <code translate="no">sudo apt install wimtools ntfs-3g</code>. Such an image has Microsoft Defender turned off.</li>
+            </ul>
+            <p>The <a href="https://github.com/pawanpaudel93/agentpc#cloud-machines-without-kvm">README</a> has all measured times and limits.</p>
           </section>
 
           <section class="doc-section" id="images">
@@ -225,7 +259,7 @@
           <section class="doc-section" id="how">
             <h2>How it works</h2>
             <ul>
-              <li><strong>Hypervisor.</strong> VMs run in QEMU on Apple's Hypervisor.framework on a Mac and on KVM on Linux, natively on the computer's own processor type. macOS guests on a Mac use Apple's Virtualization framework in a helper process that takes QEMU's place, on the same network and ports.</li>
+              <li><strong>Hypervisor.</strong> VMs run in QEMU on Apple's Hypervisor.framework on a Mac and on KVM on Linux, natively on the computer's own processor type (without KVM, <a href="#cloud">as containers or in emulation</a>). macOS guests on a Mac use Apple's Virtualization framework in a helper process that takes QEMU's place, on the same network and ports.</li>
               <li><strong>Instant start.</strong> After building or downloading an image, agentpc boots it once, waits until the desktop and its control server are running, and saves the VM's memory. New VMs resume from that state instead of booting: ~1 s / ~4 s instead of ~15 s / ~25 s. On Linux the saved memory is also kept as a plain file, which several threads copy into a new VM; <code translate="no">AGENTPC_MAPPED_RAM=0</code> turns that off. With it, on an 8-core cloud computer with KVM, a new Ubuntu VM was ready in 0.2 to 0.3 s and a Windows one in about 7 s (agentpc newer than 0.2.1).</li>
               <li><strong>One SSH login for many commands.</strong> In Ubuntu and Arch VMs, an agent's commands share a login (agentpc newer than 0.2.1), so each answers in milliseconds. agentpc checks before each one that a new login would be the same, so a changed group or environment counts for the very next command.</li>
               <li><strong>Checkpoints.</strong> A checkpoint pauses the VM for a few seconds, writes its memory to a file and clones its disk copy-on-write (APFS, Btrfs, XFS). On ext4 the disk file is frozen and the VM goes on in a new one on top of it, so the pause doesn't grow with the disk; many such files are merged later, while the VM runs. agentpc 0.2.1 and older copy the whole disk on ext4.</li>
@@ -403,6 +437,7 @@ Stop-Service wuauserv; Set-Service wuauserv -StartupType Disabled</code></pre>
                 <tr><td><code translate="no">image build</code>/<code translate="no">pull</code>/<code translate="no">rm</code> refuses</td><td>VMs still use that image; <code translate="no">agentpc rm</code> them first. Build and rm also refuse while a running build uses the image (an Arch build runs in a clone of the Ubuntu image), and rm while a pull or snapshot of it runs: try again when it finishes. A pinned <code translate="no">…-YYYYMMDD</code> image can only be pulled.</td></tr>
                 <tr><td>A build or snapshot says the guest runs another cua-driver</td><td>The image came from a different agentpc version: <code translate="no">agentpc image build &lt;image&gt;</code>.</td></tr>
                 <tr><td><code translate="no">agentpc update</code> can't write to its directory</td><td><code translate="no">sudo agentpc update</code>, or reinstall there with <code translate="no">AGENTPC_INSTALL_DIR=&lt;dir&gt;</code>.</td></tr>
+                <tr><td>VMs are slow, or <code translate="no">doctor</code> finds no KVM</td><td>See <a href="#cloud">Cloud machines without KVM</a>.</td></tr>
                 <tr><td>Running low on disk</td><td><code translate="no">agentpc clean</code> deletes what can be downloaded again.</td></tr>
               </tbody>
             </table>
