@@ -870,6 +870,11 @@ impl Guest {
             let _ = init.wait();
             bail!("the guest did not start");
         };
+        // A group with a process in it can't pass limits on, and the guest's systemd can't see
+        // this one to move it.
+        if let Err(e) = move_out(&init) {
+            log!("limits set inside the guest may not work: {e:#}");
+        }
         drop(init.stdin.take());
         Ok(Self { init, pid })
     }
@@ -884,6 +889,17 @@ impl Drop for Guest {
             let _ = self.init.wait();
         }
     }
+}
+
+/// Take `child` out of the guest's control group into this process's own.
+fn move_out(child: &Child) -> Result<()> {
+    let ours = std::fs::read_to_string("/proc/self/cgroup")?;
+    let ours = ours
+        .lines()
+        .find_map(|l| l.strip_prefix("0::/"))
+        .context("no unified control group")?;
+    let to = cgroup_root()?.join(ours).join("cgroup.procs");
+    std::fs::write(&to, child.id().to_string()).with_context(|| format!("write {}", to.display()))
 }
 
 /// A terminal for the guest's console: this end of it, and the other's path.
@@ -1226,6 +1242,17 @@ pub fn init_main(dir: &Path, holder: i32) -> Result<()> {
     let trusted = users.metadata()?.ino() == File::open("/proc/self/ns/user")?.metadata()?.ino();
     // SAFETY: valid descriptors and flags, in a process with one thread.
     unsafe {
+        // Namespaces don't keep the guest from the keys of the login session agentpc was started
+        // in (Kerberos tickets, for example), so it gets a session of its own.
+        const JOIN_SESSION_KEYRING: libc::c_long = 1;
+        let joined = libc::syscall(libc::SYS_keyctl, JOIN_SESSION_KEYRING, 0 as libc::c_long);
+        if joined < 0 {
+            let e = std::io::Error::last_os_error();
+            // No such keys in this kernel, or none that this process and its children may ask for.
+            if !matches!(e.raw_os_error(), Some(libc::ENOSYS | libc::EPERM)) {
+                return Err(e).context("give the guest its own session keyring");
+            }
+        }
         check_call(libc::setns(network.as_raw_fd(), libc::CLONE_NEWNET))?;
         if !trusted {
             check_call(libc::setns(users.as_raw_fd(), libc::CLONE_NEWUSER))
