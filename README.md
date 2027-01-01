@@ -900,7 +900,8 @@ and agentpc is not affiliated with it. It needs an agentpc newer than 0.2.1.
 - **Tailscale** is off for the same reason: `sudo systemctl enable --now tailscaled`, then
   `sudo tailscale up --operator=$USER`.
 - **Agent screens** are X displays of their own (`:99` and `:101` up), apart from the desktop in
-  agentpc's viewer. Their VNC password is `agent`.
+  agentpc's viewer. Their VNC password is `agent`. After a start that doesn't resume a saved VM (without KVM,
+  any) they take about 30 s, as t3os first looks for a GPU.
 - A VM gets 8 GB of memory, 4 CPUs and a 64 GB disk, which is what t3os asks for in a VM.
 - **A new t3os release** needs a new image, not a new agentpc: delete the VMs of the old one and
   run `agentpc image build t3os`, which always takes the newest release (a published image has

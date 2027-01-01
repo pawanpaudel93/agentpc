@@ -1378,7 +1378,8 @@ def t3os_tools(m, vm, r):
             "bash -lc 'claude --version && codex --version && t3 --version'",
         "Chrome and Playwright's Chromium are installed":
             "google-chrome-stable --version && ls -d ~/.cache/ms-playwright/chromium-*",
-        "the agent screens answer": "t3os-space list",
+        # After a cold start (always, in a container) they first wait 30 s for a GPU.
+        "the agent screens answer": "for i in $(seq 50); do t3os-space list && exit; sleep 1; done; exit 1",
         "T3 Code, Tailscale, Codex and Claude Code have no identity yet":
             "set -e; test \"$(ls -A ~/.t3/userdata)\" = settings.json; test ! -e ~/.codex/installation_id; "
             "test -z \"$(sudo ls -A /var/lib/tailscale)\"; jq -e '(.userID // .machineID) == null' ~/.claude.json",
