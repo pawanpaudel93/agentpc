@@ -34,7 +34,19 @@ as_agent() {
 if [ ! -e "$stamp" ]; then
     # Not in /tmp: in Ubuntu 26.04 that is memory.
     work=$(mktemp -d /var/tmp/agentpc-t3os.XXXXXX)
-    trap 'rm -rf "$work" /target /cdrom/t3os' EXIT
+    # A container has the computer's kernel, with its settings, and no boot loader. What t3os does
+    # to them as it is set up, by these names, then does nothing.
+    mine=
+    if [ -d /run/agentpc ]; then
+        for name in sysctl update-grub; do
+            [ ! -e "/usr/local/sbin/$name" ] || continue
+            printf '#!/bin/sh\n' > "/usr/local/sbin/$name"
+            chmod 755 "/usr/local/sbin/$name"
+            mine="$mine /usr/local/sbin/$name"
+        done
+    fi
+    # shellcheck disable=SC2086 # a list
+    trap 'rm -rf "$work" /target /cdrom/t3os $mine' EXIT
     chmod 755 "$work"
     mkdir "$work/bin" "$work/keys"
 
