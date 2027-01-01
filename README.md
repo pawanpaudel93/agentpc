@@ -114,7 +114,7 @@ doesn't depend on the distribution.
   OpenSSH client and `xz`, from `apt`, `dnf` (Fedora; RHEL and its rebuilds don't package this QEMU), `pacman` or `zypper`. It prints the command before
   running it; without one of these or `sudo` it says what to install.
 - **Claude Desktop** and VS Code are registered in `~/.config` (or `$XDG_CONFIG_HOME`).
-- Tested on x86_64 only so far, on an AMD processor; ARM64 Linux is built but untried.
+- Tested on x86_64 only so far: with KVM on an AMD processor, without it on an Intel one. ARM64 Linux is built but untried.
 - VMs run on the computer's own processor type. The published Ubuntu and Arch images are ARM64;
   on an x86_64 computer, the first `agentpc create ubuntu` or `agentpc create arch` builds an
   x86_64 image instead (Arch is then Arch Linux itself, not Arch Linux ARM). Those run x86
@@ -127,7 +127,8 @@ doesn't depend on the distribution.
   agentpc 0.2.1 and older copy it whole on ext4 too, with the VM paused.
 - **Speed.** With an agentpc newer than 0.2.1 on an 8-core cloud computer with KVM (itself a VM, on ext4),
   a new Ubuntu VM was ready in 0.2 to 0.3 s and a Windows one in about 7 s; `run_command` in an Ubuntu VM
-  answered in about 7 ms, and restoring its checkpoint took 0.3 to 0.6 s.
+  answered in about 7 ms, and restoring its checkpoint took 0.3 to 0.6 s. Installing Windows for its image took 46 min there,
+  not the ~14 min of a Mac.
 - Windows images are built from the ISO for the computer's processor type: `agentpc image build
   windows` downloads Microsoft's x64 or ARM64 one. On x86_64 only 25H2 has a download; other
   releases need `--iso <path>`. Unpacking the drivers needs `xz`.
