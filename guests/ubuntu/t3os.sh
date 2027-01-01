@@ -134,8 +134,10 @@ EOF
         sleep 20
     done
     # It also ends without a step that keeps failing, and says so. An image needs them all.
-    if ! grep -q 't3os: ready' /etc/issue; then
-        grep 't3os: ' /etc/issue >&2
+    # Older releases write it to the first of these.
+    said=$(cat /etc/issue /etc/issue.d/*.issue 2>/dev/null | grep 't3os: ' || true)
+    if ! echo "$said" | grep -q 't3os: ready'; then
+        echo "t3os: its first boot ended without saying that it is ready: $said" >&2
         tail -n 40 "$work/log" >&2
         exit 1
     fi
