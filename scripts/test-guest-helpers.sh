@@ -247,6 +247,17 @@ network ""
 check "no settings leave nothing behind" "$before" "$(files)"
 check "nor in the environment" 'PATH="/usr/bin"' "$(cat "$g/etc/environment")"
 check "nor in bash's setup" '# bashrc' "$(cat "$g/etc/bash.bashrc")"
+# A computer that stops while they are taken back.
+network "https_proxy=http://10.0.2.2:1\n$cert"
+mv "$t/net/update-ca-certificates" "$t/net/works"
+printf '#!/bin/sh\nexit 1\n' > "$t/net/update-ca-certificates"
+chmod 755 "$t/net/update-ca-certificates"
+network "" 2>/dev/null
+mv "$t/net/works" "$t/net/update-ca-certificates"
+: > "$t/updates"
+[ ! -e "$g/etc/agentpc-host-network" ] || network ""
+check "what was cut short is done at the next start" "--fresh" "$(cat "$t/updates")"
+check "and then over" "" "$(ls "$g/etc/agentpc-host-network" 2>/dev/null)"
 
 echo
 if [ "$fails" -gt 0 ]; then

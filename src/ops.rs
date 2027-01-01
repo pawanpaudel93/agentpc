@@ -1877,9 +1877,11 @@ fn wait_settled(inst: &Instance, untouched: bool, warm: bool, running: bool) -> 
         let mut settled = None;
         let start = Instant::now();
         let network = crate::hostnet::command();
+        // One that was resumed or is running has its user's programs on the desktop.
+        let booted = !warm && !running;
         let took = wait_usable(inst, limit, warm, || {
             let limit = login_limit(start.elapsed());
-            settled = once_more(|| ready_and_settled(inst, untouched, limit, &network));
+            settled = once_more(|| ready_and_settled(inst, untouched, limit, &network, booted));
             Ok(settled.is_some())
         })?;
         if let Some(Err(e)) = settled {
@@ -2598,6 +2600,7 @@ fn ready_and_settled(
     untouched: bool,
     limit: Duration,
     network: &str,
+    booted: bool,
 ) -> Option<std::result::Result<(), String>> {
     let settling = Settling::new(inst, untouched);
     let script = linux_settle(
@@ -2605,6 +2608,7 @@ fn ready_and_settled(
         settling.zone.as_deref(),
         settling.fex,
         network,
+        booted.then_some(crate::hostnet::GIVEN),
     );
     let mut ssh = Command::new("ssh");
     ssh.args(ssh_args(inst, &script)).stderr(Stdio::piped());
@@ -3850,7 +3854,7 @@ mod tests {
     #[test]
     fn a_ready_guest_gets_the_time_when_it_asks_and_no_earlier() {
         let script = |ready: &str| {
-            crate::guest::linux_settle(ready, None, None, "true")
+            crate::guest::linux_settle(ready, None, None, "true", None)
                 .replace("sudo date -s", "echo date")
                 .replace(">/dev/null", "")
         };

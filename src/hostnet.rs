@@ -99,8 +99,9 @@ fn proxies(get: impl Fn(&str) -> Option<String>, with_passwords: bool) -> Vec<St
             .filter(|v| !v.is_empty())
     };
     let mut env = vec![];
-    let direct = either("no_proxy");
-    if direct.as_deref().map(str::trim) == Some("*") {
+    // Many write a space after each comma.
+    let direct = either("no_proxy").map(|v| v.split_whitespace().collect::<String>());
+    if direct.as_deref() == Some("*") {
         return env;
     }
     for name in ["http_proxy", "https_proxy"] {
@@ -114,7 +115,11 @@ fn proxies(get: impl Fn(&str) -> Option<String>, with_passwords: bool) -> Vec<St
         env.push(format!("{name}={url}"));
     }
     if !env.is_empty() {
-        let mut not = direct.filter(|v| plain(v)).unwrap_or_default();
+        let mut not = direct.unwrap_or_default();
+        if !plain(&not) {
+            log!("no_proxy has characters that VMs can't be given, so they don't get it");
+            not.clear();
+        }
         if !not.is_empty() {
             not.push(',');
         }
@@ -237,6 +242,9 @@ pub fn command() -> String {
     command_for(&HostNet::read())
 }
 
+/// What a Linux guest was given last (`APPLY`).
+pub const GIVEN: &str = "/etc/agentpc-host-network";
+
 /// It reads the script from its input: sudo logs a command's arguments, and the settings must not
 /// stay in a log on the disk of an image.
 fn command_for(net: &HostNet) -> String {
@@ -244,7 +252,7 @@ fn command_for(net: &HostNet) -> String {
     let run = run_apply(&settings);
     if settings.is_empty() {
         // The usual case, which must not cost a start anything.
-        return format!("if [ -e /etc/agentpc-host-network ]; then {run}; fi");
+        return format!("if [ -e {GIVEN} ]; then {run}; fi");
     }
     run
 }
@@ -344,7 +352,7 @@ pub fn take_back(inst: &crate::instance::Instance) -> anyhow::Result<()> {
 
 fn take_back_command() -> String {
     format!(
-        "set -e; [ -e /etc/agentpc-host-network ] || exit 0; {}; sync; \
+        "set -e; [ -e {GIVEN} ] || exit 0; {}; sync; \
          [ -d /run/agentpc ] || sudo fstrim /",
         run_apply("")
     )
@@ -418,6 +426,14 @@ mod tests {
         );
         let all_direct = [("https_proxy", "http://proxy:1"), ("no_proxy", "*")];
         assert!(given(&all_direct, false).is_empty());
+        let spaced = [
+            ("https_proxy", "http://p:1"),
+            ("no_proxy", " a.test, .corp "),
+        ];
+        assert_eq!(
+            given(&spaced, false)[1],
+            "no_proxy=a.test,.corp,localhost,127.0.0.1,::1,10.0.2.15,10.0.2.2"
+        );
         // A login is only handed to a VM, and what runs in it, when asked to.
         let login = [("https_proxy", "http://a@proxy:1")];
         assert!(given(&login, false).is_empty());

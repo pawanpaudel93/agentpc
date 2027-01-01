@@ -605,6 +605,46 @@ fn windows_cleanup_fails_when_a_task_will_not_unregister() {
     assert!(!cleared(&out), "{out}");
 }
 
+#[test]
+fn the_desktop_starts_over_when_what_an_earlier_start_gave_it_changed() {
+    let dir = tempdir();
+    let (state, calls) = (dir.0.join("state"), dir.0.join("calls"));
+    let stubs = format!(
+        "sudo() {{ echo \"$*\" >> '{0}'; }}; pgrep() {{ :; }}; id() {{ echo 7; }}",
+        calls.display()
+    );
+    let restarts = |before: Option<&str>, network: &str| {
+        let _ = std::fs::remove_file(&state);
+        std::fs::write(&calls, "").unwrap();
+        if let Some(text) = before {
+            std::fs::write(&state, text).unwrap();
+        }
+        let network = network.replace("STATE", &state.to_string_lossy());
+        // It isn't ready yet: what it gets doesn't wait for that.
+        let script = linux_settle(
+            "false",
+            None,
+            None,
+            &network,
+            Some(&state.to_string_lossy()),
+        );
+        let out = Command::new("/bin/sh")
+            .args(["-c", &format!("{stubs}\n{script}")])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        std::fs::read_to_string(&calls).unwrap()
+    };
+    let again = "flock /run/agentpc-new-desktop sh -c systemctl stop lightdm; systemctl restart user@7; \
+         systemctl start lightdm; rm -f /run/agentpc-new-desktop\n";
+    let no = "";
+    assert_eq!(restarts(Some("a"), "echo b > STATE"), again);
+    assert_eq!(restarts(Some("a"), "rm STATE"), again);
+    assert_eq!(restarts(Some("a"), "true"), no);
+    assert_eq!(restarts(None, "echo b > STATE"), no);
+    assert_eq!(restarts(Some("a"), "false"), no);
+}
+
 /// Run a Linux settle script with a `sudo` that records its arguments and fails for
 /// commands starting with one of `fail`. Returns (stdout, recorded calls).
 fn run_linux_settle(script: &str, fail: &str) -> (String, String) {
@@ -638,6 +678,7 @@ fn a_linux_guest_is_settled_in_one_script_and_each_step_reports_its_own_failure(
         Some("Asia/Kathmandu"),
         Some("hardware"),
         "sudo host-network",
+        None,
     );
     let calls = "date -s @1700000000.042\n\
                  /usr/local/sbin/agentpc-fex-tso hardware\n\
@@ -660,7 +701,7 @@ fn a_linux_guest_is_settled_in_one_script_and_each_step_reports_its_own_failure(
     let (said, _) = run_linux_settle(&script, "host-network");
     assert_eq!(failures(&said), [NETWORK_FAILED]);
     // Zone already applied, not an x86apps guest: only the clock.
-    let (_, did) = run_linux_settle(&linux_settle("true", None, None, "true"), "");
+    let (_, did) = run_linux_settle(&linux_settle("true", None, None, "true", None), "");
     assert_eq!(did, "date -s @1700000000.042\n");
     // The time only once the guest is ready, after what a login may print.
     assert_eq!(said_lines(&said).next(), Some(TIME_WANTED));

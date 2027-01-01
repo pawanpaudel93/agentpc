@@ -531,6 +531,8 @@ pub(crate) fn write_t3os_for_push(image: &Image, to: &Path) -> Result<()> {
          sync\n[ -d /run/agentpc ] || fstrim /\n",
         "push",
     )?;
+    // Nothing in there should have needed this computer's settings, but nobody else may get them.
+    crate::hostnet::take_back(inst)?;
     qemu::stop(inst)?;
     compress(&inst.disk(), to)?;
     std::fs::remove_dir_all(&inst.dir)?;
@@ -2280,7 +2282,7 @@ fn answer_cd_prompt(inst: &Instance) {
                 .any(|l| l.contains("BdsDxe: starting") && l.contains("USB"))
         })
     };
-    for _ in 0..120 {
+    for _ in 0..120 * crate::host::patience() {
         if started() {
             break;
         }

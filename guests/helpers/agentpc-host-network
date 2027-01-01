@@ -39,7 +39,10 @@ if [ -f "$state" ] && [ "$(cat "$state")" = "$new" ] && [ -f "$seen" ] &&
     [ "$(theirs; their_apt)" = "$(cat "$seen")" ]; then exit 0; fi
 
 # --- take back the last ones ---
+# Until all is done: a run cut short does it all again, with settings to give or without.
 had=
+if [ -f "$state" ] && [ "$(cat "$state")" = unfinished ]; then had=1; fi
+echo unfinished > "$state"
 for f in "$debian"/agentpc-host-*.crt "$arch"/agentpc-host-*.crt; do
     [ -e "$f" ] || continue
     had=1
@@ -52,12 +55,15 @@ done
 for f in "$root/home/agent/.xsession-errors" "$root/home/agent/.xsession-errors.old"; do
     if [ -f "$f" ]; then : > "$f"; fi
 done
-rm -f "$state" "$seen" "$exports" "$profile" "$sudoers" "$apt" \
+rm -f "$seen" "$exports" "$profile" "$sudoers" "$apt" \
     "$root/etc/opt/chrome/policies/managed/$policy" "$root/etc/chromium/policies/managed/$policy"
 if [ -n "$had" ]; then
     if [ -d "$arch" ]; then update-ca-trust; else update-ca-certificates --fresh >/dev/null; fi
 fi
-[ -n "$new" ] || exit 0
+if [ -z "$new" ]; then
+    rm -f "$state"
+    exit 0
+fi
 
 # --- the certificates ---
 tmp=$(mktemp -d)
@@ -169,5 +175,4 @@ done
 
 { theirs; their_apt; } > "$tmp/seen"
 install -m 600 "$tmp/seen" "$seen"
-# Last: a run cut short does it all again.
 printf '%s\n' "$new" > "$state"

@@ -175,19 +175,44 @@ pub fn said_lines(said: &str) -> impl Iterator<Item = &str> {
         .map(|l| l.trim_start_matches('\u{feff}').trim())
 }
 
+/// There while the desktop starts over, so that the next try waits for that if one is cut short.
+const NEW_DESKTOP: &str = "/run/agentpc-new-desktop";
+
 /// `ops::ready_and_settled`'s script for a Linux guest. If `ready` succeeds, it asks for the time
 /// (`TIME_WANTED`) and settles the guest (see `ops::settle_guest`) with the one that comes back on
 /// standard input, in seconds since 1970 (not in a container, whose clock is this computer's); every step runs, and the exit code is 0. Else it
-/// exits with 1. `network` is `hostnet::command`.
-pub fn linux_settle(ready: &str, zone: Option<&str>, fex: Option<&str>, network: &str) -> String {
-    let mut s = format!(
+/// exits with 1. `network` is `hostnet::command`. A guest that has just booted gets that before it is
+/// ready, and `booted` is the file with what an earlier start gave it: the desktop may be up by then
+/// with the old settings, which it and the user's systemd hand to each program they start, so both
+/// start over.
+pub fn linux_settle(
+    ready: &str,
+    zone: Option<&str>,
+    fex: Option<&str>,
+    network: &str,
+    booted: Option<&str>,
+) -> String {
+    let mut s = format!("network() {{ {network}; }}; ");
+    if let Some(given) = booted {
+        s += &format!(
+            "old=$(cat {given} 2>/dev/null); network >&2 </dev/null; \
+             if [ -e {NEW_DESKTOP} ] || \
+             {{ [ -n \"$old\" ] && [ \"$old\" != \"$(cat {given} 2>/dev/null)\" ]; }}; then \
+             was=$(pgrep -xo xfce4-session); sudo flock {NEW_DESKTOP} sh -c \"systemctl stop lightdm; \
+             systemctl restart user@$(id -u); systemctl start lightdm; rm -f {NEW_DESKTOP}\" \
+             >&2 </dev/null; n=0; \
+             while [ -n \"$was\" ] && kill -0 \"$was\" 2>/dev/null && [ $n -lt 50 ]; do \
+             n=$((n + 1)); sleep 0.1; done; fi; "
+        );
+    }
+    s += &format!(
         "{ready} || exit 1; echo '{TIME_WANTED}'; IFS= read -r t; \
          [ -d /run/agentpc ] || sudo date -s \"@$t\" >/dev/null || echo '{CLOCK_FAILED}'"
     );
     if let Some(mode) = fex {
         s += &format!("; sudo /usr/local/sbin/agentpc-fex-tso {mode} >&2 || echo '{FEX_FAILED}'");
     }
-    s += &format!("; {{ {network}; }} >&2 || echo '{NETWORK_FAILED}'");
+    s += &format!("; network >&2 || echo '{NETWORK_FAILED}'");
     if let Some(tz) = zone {
         s += &format!("; sudo timedatectl set-timezone {tz} || echo '{ZONE_FAILED}'");
     }
