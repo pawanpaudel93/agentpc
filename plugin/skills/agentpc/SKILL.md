@@ -13,7 +13,7 @@ throwaway sandboxes.
 ## If the tools are missing
 
 If the agentpc tools (`list_vms`, `create_vm`, ...) aren't available, the `agentpc` binary isn't installed or isn't on `PATH`.
-Tell the user to install it (Apple Silicon Mac, or x86_64 or ARM64 Linux, fast only with KVM), then restart the session:
+Tell the user to install it (Apple Silicon Mac, or x86_64 or ARM64 Linux; without KVM it needs a version newer than 0.2.2, and Windows VMs are slow), then restart the session:
 
 ```sh
 curl -fsSL https://agentpc.pawanpaudel.com.np/install.sh | sh

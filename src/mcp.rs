@@ -1089,7 +1089,8 @@ impl Gateway {
     #[tool(
         title = "Take screenshot",
         description = "Screenshot the instance's display from the hypervisor. Works at any time, even while\n\
-                          booting or when the desktop server is unresponsive.",
+                          booting or when the desktop server is unresponsive (where list_vms has a containers note,\n\
+                          a Linux VM only once its desktop is up; else read_vm_log).",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn take_screenshot(&self, Parameters(a): Parameters<ScreenshotArgs>) -> CallToolResult {

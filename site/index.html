@@ -112,7 +112,7 @@
             <span class="copy-status" aria-live="polite"></span>
           </div>
           <p class="requirements">
-            Free and open source (MIT). Apple Silicon Mac (M1 or later), or x86_64 or ARM64 Linux (with KVM; without it, in an agentpc newer than 0.2.2). The installer adds QEMU
+            Free and open source (MIT). Apple Silicon Mac (M1 or later), or x86_64 or ARM64 Linux (also <a href="/guide#cloud">cloud machines without KVM</a>, with an agentpc newer than 0.2.2). The installer adds QEMU
             and registers the MCP server with the agents it finds.
           </p>
         </div>
@@ -154,7 +154,7 @@
       <section class="shell section" id="features" aria-labelledby="features-title">
         <div class="section-head">
           <h2 id="features-title">What it does</h2>
-          <p>A single Rust binary that runs VMs with QEMU on Apple's hypervisor or Linux's KVM (macOS VMs in Apple's Virtualization framework) and serves them to agents over MCP.</p>
+          <p>A single Rust binary that runs VMs with QEMU on Apple's hypervisor or Linux's KVM (macOS VMs in Apple's Virtualization framework) and serves them to agents over MCP. On <a href="/guide#cloud">cloud machines without KVM</a> it runs Linux VMs as containers.</p>
         </div>
         <dl class="feature-list">
           <div>
