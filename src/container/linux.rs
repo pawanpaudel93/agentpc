@@ -940,14 +940,17 @@ struct Machine {
     ended: AtomicBool,
 }
 
-impl Machine {
-    fn signal(&self, signal: i32) {
-        let pid = self.pid.load(Ordering::SeqCst);
-        if pid > 1 {
-            // SAFETY: a process this one's child waits for, so its number isn't another's.
-            unsafe { libc::kill(pid, signal) };
-        }
+/// Send the guest's first process a signal, unless it is between two of them (0).
+fn signal(pid: &AtomicI32, signal: i32) {
+    let pid = pid.load(Ordering::SeqCst);
+    if pid > 1 {
+        // SAFETY: a process this one's child waits for, so its number isn't another's.
+        unsafe { libc::kill(pid, signal) };
     }
+}
+
+fn power_off(pid: &AtomicI32) {
+    signal(pid, POWER_OFF);
 }
 
 impl qmp::Machine for Machine {
@@ -996,14 +999,14 @@ impl qmp::Machine for Machine {
     }
 
     fn powerdown(&self) -> Result<()> {
-        self.signal(POWER_OFF);
+        power_off(&self.pid);
         Ok(())
     }
 
     fn quit(&self) {
         self.quit.store(true, Ordering::SeqCst);
         let _ = self.resume();
-        self.signal(libc::SIGKILL);
+        signal(&self.pid, libc::SIGKILL);
     }
 
     fn screenshot(&self) -> Result<Vec<u8>> {
@@ -1022,6 +1025,10 @@ impl qmp::Machine for Machine {
 /// The helper: start the guest, and end when it does.
 pub fn run_main(dir: &Path, second_disk: Option<&Path>) -> Result<()> {
     let inst = crate::vz::instance_of(dir)?;
+    // The guest's users read what is made for them here, whatever the caller keeps to itself. (The
+    // folder it is all in is closed to others.)
+    // SAFETY: takes a number and can't fail.
+    unsafe { libc::umask(0o022) };
     std::fs::write(inst.pid_file(), std::process::id().to_string())?;
     let ran = run(inst.clone(), second_disk);
     let _ = std::fs::remove_file(inst.pid_file());
@@ -1413,7 +1420,8 @@ fn first_process(dir: &Path, console: &Path, trusted: bool) -> Result<std::conve
 /// Keep this process, and all it starts, from VM sockets. They lead to the host of a computer that
 /// is a VM itself, as most cloud ones are, and network namespaces don't divide them. `strictly`,
 /// for a guest that is to be offline, also takes the two ways around that: io_uring, whose users
-/// do without it, and the old 32-bit x86 call for every socket, which old programs need.
+/// do without it, and the 32-bit x86 call for every kind of socket, without which such programs
+/// have none.
 fn refuse_vsock(strictly: bool) -> std::io::Result<()> {
     let filter = vsock_filter(strictly);
     let program = libc::sock_fprog {
@@ -1565,6 +1573,8 @@ mod tests {
     /// Releases are built with another C library than the guests', which numbers signals its way.
     #[test]
     fn the_guest_is_told_to_power_off_in_its_own_numbers() {
-        assert_eq!(POWER_OFF, 38);
+        let mut guest = Command::new("sleep").arg("60").spawn().unwrap();
+        power_off(&AtomicI32::new(guest.id() as i32));
+        assert_eq!(guest.wait().unwrap().signal(), Some(38));
     }
 }

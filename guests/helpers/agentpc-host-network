@@ -76,11 +76,17 @@ if [ -n "$certificates" ] && [ -d "$arch" ]; then update-ca-trust; fi
 
 # --- the environment of logins, sudo, desktop terminals and apt ---
 proxies=$(printf '%s\n' "$new" | sed -n '/^-----BEGIN/q; /^[a-z_]*_proxy=/p')
+# Whether the system or its user set it themselves, in either case: then it stays as it is.
+own() {
+    cat "$environment" "$root/etc/profile" "$root"/etc/profile.d/*.sh "$root/home/agent/.profile" \
+        "$root/home/agent/.bash_profile" "$root/home/agent/.pam_environment" 2>/dev/null |
+        grep -qiE "^[[:space:]]*(export[[:space:]]+)?$1[[:space:]=]"
+}
 value() { printf '%s\n' "$proxies" | sed -n "s/^$1=//p"; }
 {
     for name in http_proxy https_proxy no_proxy; do
         v=$(value "$name")
-        [ -n "$v" ] || continue
+        [ -n "$v" ] && ! own "$name" || continue
         # The guest's own name is no more the proxy's business than its address.
         [ "$name" != no_proxy ] || v="$v,$(cat "$root/etc/hostname" 2>/dev/null || echo localhost)"
         printf '%s=%s\n' "$name" "$v" "$(echo "$name" | tr '[:lower:]' '[:upper:]')" "$v"
@@ -88,6 +94,7 @@ value() { printf '%s\n' "$proxies" | sed -n "s/^$1=//p"; }
     # Programs that bring their own list of certificates.
     if [ -n "$certificates" ]; then
         for name in SSL_CERT_FILE REQUESTS_CA_BUNDLE NODE_EXTRA_CA_CERTS; do
+            ! own "$name" || continue
             echo "$name=/etc/ssl/certs/ca-certificates.crt"
         done
     fi
@@ -103,7 +110,8 @@ done
 { echo "$start"; echo "set -a; . /etc/agentpc-host-network.env; set +a"; echo "$end"; } >> "$bashrc"
 echo "Defaults env_keep += \"$(sed 's/=.*//' "$tmp/env" | tr '\n' ' ')\"" > "$tmp/sudoers"
 install -D -m 440 "$tmp/sudoers" "$sudoers"
-if [ -d "$(dirname "$apt")" ] && [ -n "$proxies" ]; then
+if [ -d "$(dirname "$apt")" ] && [ -n "$proxies" ] &&
+    ! grep -rqiE '^[^/#]*Acquire::https?::Proxy' "$root/etc/apt/apt.conf" "$(dirname "$apt")" 2>/dev/null; then
     for scheme in http https; do
         v=$(value "${scheme}_proxy")
         [ -z "$v" ] || echo "Acquire::$scheme::Proxy \"$v\";"
