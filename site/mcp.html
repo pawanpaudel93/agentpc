@@ -231,7 +231,7 @@ tool_timeout_sec = 900</code></pre>
               <tbody>
                 <tr>
                   <td><code translate="no">checkpoint_vm</code></td>
-                  <td>Save a VM's disk and memory under a label (replacing an older one of that name) before a risky step. A running VM's guest first writes its pending data to disk (at most ~10 s; otherwise the reply says "not flushed"), then pauses for a few seconds. New VMs can start from a checkpoint with <code translate="no">create_vm</code>'s <code translate="no">from_checkpoint</code>.</td>
+                  <td>Save a VM's disk and memory under a label (replacing an older one of that name) before a risky step. A running VM's guest first writes its pending data to disk (at most ~10 s, or ~80 s on Windows without KVM; otherwise the reply says "not flushed"), then pauses for a few seconds. New VMs can start from a checkpoint with <code translate="no">create_vm</code>'s <code translate="no">from_checkpoint</code>.</td>
                 </tr>
                 <tr>
                   <td><code translate="no">restore_vm</code></td>

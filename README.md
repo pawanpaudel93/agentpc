@@ -304,7 +304,7 @@ pick the server up automatically.
 | `create_vm` | Create a VM (optionally of a given version, size, or offline) and wait until its desktop is ready. Retrying it with the same `name` and image in the same session returns the VM already created, booting it if it was stopped. `open_in_browser: true` opens its viewer in the Mac’s default browser after readiness (default false; per-call only). Browser-launch failure warns without failing creation. `from_checkpoint: "<vm>/<label>"` makes a new, independent VM from a checkpoint's disk instead: it boots cold, `os`/`version` may be omitted (if given, they must be the source's image), and the checkpoint's memory, port forwards, owner, `offline` and job records are not carried over. Errors before any work: `invalid_checkpoint_ref`, `no_such_vm`, `no_such_checkpoint`, `image_mismatch` |
 | `start_vm` / `stop_vm` | Boot a stopped VM / shut one down cleanly |
 | `reset_vm` | Discard all changes: back to a fresh copy of the image |
-| `checkpoint_vm` / `restore_vm` | Save a VM's disk and memory under a label; go back to it in seconds. A running VM's guest first writes its pending data to disk (at most ~10 s; otherwise the reply says "not flushed") |
+| `checkpoint_vm` / `restore_vm` | Save a VM's disk and memory under a label; go back to it in seconds. A running VM's guest first writes its pending data to disk (at most ~10 s, or ~80 s on Windows without KVM; otherwise the reply says "not flushed") |
 | `delete_checkpoint` | Delete one checkpoint by label; the VM is untouched |
 | `delete_vm` | Delete a VM with its disk and checkpoints |
 | `take_screenshot` | PNG screenshot from the hypervisor; `save_to` also writes it to a path on your Mac |
@@ -782,6 +782,7 @@ Mac's network (a VPN or proxy configured on the Mac applies to a VM's outbound t
   you made in a VM yourself stay (in `/etc/environment`, a profile or apt's settings on Linux). Images you push never contain any of it;
   the snapshot this computer's own VMs resume from does.
   A proxy address with a login in it is only handed over with [`AGENTPC_GUEST_PROXY=1`](#configuration); `0` turns all of this off.
+  Certificates that add up to more than 12,000 characters are not given to Windows VMs, and over 60,000 to none.
 - **Corporate proxy / CA elsewhere:** a guest inherits no proxy settings from a Mac, and macOS guests none at all. Set `HTTP_PROXY`
   and `HTTPS_PROXY` inside the guest, and import your corporate root CA with
   `Import-Certificate` (Windows), `update-ca-certificates` (Ubuntu),

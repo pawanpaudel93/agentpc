@@ -28,7 +28,7 @@ being merged: the VM runs on, so try again in a few minutes.
 | `list_vms` | VMs (owner, state, size, checkpoints, viewer and, for running x86apps VMs, `x86_tso`) and the images (with OS version) they come from. Start here. |
 | `create_vm(os, version?, name?, memory_gb?, cpus?, offline?, open_in_browser?, from_checkpoint?)` | New clone: ubuntu/arch ~1 s, windows ~4 s (resumed from a snapshot); macos resumes too when the image has a snapshot, else boots. Returns when ready; `name` is up to 64 letters, digits, `.` `-` `_`. Retrying with the same `name` and image in the same session returns the VM it already made (booting it if stopped). `memory_gb` 2–64, `cpus` 1–16 (default 4); macos needs at least 4 GB and 2. `offline` cuts off the internet. `open_in_browser: true` opens the ready VM’s viewer in the Mac’s default browser (default false; not a saved VM setting). A browser-launch failure warns without failing creation. `from_checkpoint: "<vm>/<label>"` makes a new, independent VM from that checkpoint's disk (the source may be running or stopped; `os` may then be omitted, and `os`/`version`, if given, must be the source's image): it boots cold (~15 s Ubuntu and Arch, ~25 s Windows), so `memory_gb`/`cpus` are free; the checkpoint's memory, port forwards, owner, `offline` and job records are not carried over (`list_jobs` starts empty), and deleting the source or the checkpoint later doesn't affect it. Retrying with the same `name` and `from_checkpoint` returns the VM already made. Errors before any work: `invalid_checkpoint_ref`, `no_such_vm`, `no_such_checkpoint`, `image_mismatch`. |
 | `start_vm` / `stop_vm` / `reset_vm` / `delete_vm` | Lifecycle. `reset_vm` = back to a clean install. |
-| `checkpoint_vm(name, label)` / `restore_vm(name, label)` / `delete_checkpoint(name, label)` | Save disk + memory before a risky step; restore in seconds; or drop one checkpoint. On a running VM the guest first writes its pending data to disk (`sync`; `fsutil volume flush` on Windows; a full volume sync on macOS; at most ~10 s); if that fails the reply says "not flushed" and the checkpoint is still saved. A checkpoint is also where `create_vm(from_checkpoint)` starts new VMs. |
+| `checkpoint_vm(name, label)` / `restore_vm(name, label)` / `delete_checkpoint(name, label)` | Save disk + memory before a risky step; restore in seconds; or drop one checkpoint. On a running VM the guest first writes its pending data to disk (`sync`; `fsutil volume flush` on Windows; a full volume sync on macOS; at most ~10 s, or ~80 s on Windows without KVM); if that fails the reply says "not flushed" and the checkpoint is still saved. A checkpoint is also where `create_vm(from_checkpoint)` starts new VMs. |
 | `take_screenshot(name, save_to?)` | Hypervisor screenshot; works even while booting or hung (a container's only while its desktop is up; else `read_vm_log`). `save_to` also writes the PNG to a Mac path. |
 | `run_command(name, command, timeout?, background?)` | Shell over SSH: PowerShell on windows, bash on macos, ubuntu and arch. Returns a typed result (`structuredContent`, see "Running commands") plus the readable `exit code: N` / stdout / stderr text; each stream is trimmed to its first and last 10,000 characters. At a foreground run's `timeout` (default 120 s) agentpc attempts to stop it, and the reply says whether that was confirmed; `background: true` returns a job id you poll with `get_job_status`. |
 | `get_job_status(name, id, tail_lines?, wait_seconds?, cursor?)` | State of a background job (queued, running, exited with its code, stopped, ended without an exit code, or missing) plus its log, as a typed result. `wait_seconds` (0 by default, at most 30) waits without ever stopping the job; `cursor` reads the log incrementally. Also takes the `job_id` of a foreground run whose outcome was uncertain. See "Watching jobs". |
@@ -466,7 +466,8 @@ that act, it is marked destructive, and driver updates inside a VM stay blocked.
   Linux ARM onto a blank second disk (`/dev/vdb`) that becomes the image.
   `guests/<os>/prepare.*` runs in the guest every time a snapshot is captured (agent defaults:
   no pop-ups or updates, Chrome on Ubuntu, Chromium flags on Arch), so it also upgrades
-  existing and pulled images.
+  existing and pulled images. On Windows `native.ps1` runs after it and compiles PowerShell, so that
+  commands start fast. A change to any of these marks existing images outdated.
   On `ubuntu-<release>-x86apps` images (22.04 and 24.04, which have a pinned x86 root filesystem), `guests/ubuntu/x86apps.sh` runs first: FEX (tag and
   commit pinned there) built static-pie from source with `guests/ubuntu/fex.patch` (so x86
   containers work; bumping the pin may need the patch rebased), its x86 root filesystem,
@@ -488,7 +489,8 @@ that act, it is marked destructive, and driver updates inside a VM stay blocked.
   without a VM by `scripts/test-guest-helpers.sh` (CI runs it with dash and bash).
   Changes take effect on the next `agentpc image build`, which refuses while VMs of that image exist.
   What guests download is pinned (except t3os and its tools: always the newest): FEX by tag and commit, the x86 root filesystems and
-  cua-driver's installers and binaries by sha256. Bumping cua-driver means `CUA_DRIVER_VERSION`
+  cua-driver's installers and binaries by sha256, and the SSH server of x86_64 or emulated Windows builds
+  (`windows_ssh_server` in `image.rs`). Bumping cua-driver means `CUA_DRIVER_VERSION`
   in `image.rs` plus the version and sha256s in each guest's setup (a unit test checks the
   versions); builds and snapshots refuse a guest running another version.
 - Images are `<os>-<version>` (`Image` in `instance.rs`); a bare OS means its default version.

@@ -181,7 +181,7 @@
               <tbody>
                 <tr>
                   <td><code translate="no">agentpc checkpoint &lt;name&gt; &lt;label&gt;</code></td>
-                  <td>Save a VM's disk and memory under a label (letters, digits, <code translate="no">.</code> <code translate="no">-</code> <code translate="no">_</code>). A running VM pauses for a few seconds. <code translate="no">-d</code> / <code translate="no">--delete</code> deletes the checkpoint instead. A running VM's guest first writes its pending data to disk; if it can't within ~10 s the reply says "not flushed".</td>
+                  <td>Save a VM's disk and memory under a label (letters, digits, <code translate="no">.</code> <code translate="no">-</code> <code translate="no">_</code>). A running VM pauses for a few seconds. <code translate="no">-d</code> / <code translate="no">--delete</code> deletes the checkpoint instead. A running VM's guest first writes its pending data to disk; if it can't within ~10 s (~80 s on Windows without KVM) the reply says "not flushed".</td>
                 </tr>
                 <tr>
                   <td><code translate="no">agentpc restore &lt;name&gt; &lt;label&gt;</code></td>
