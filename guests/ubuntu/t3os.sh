@@ -235,7 +235,7 @@ EOF
     systemctl start lightdm.service
     i=0
     until as_agent env DISPLAY=:99 sh -c 'xprop -root _NET_SUPPORTING_WM_CHECK | grep "#" &&
-        xdotool search --onlyvisible --class tint2 && ss -ltnH | grep "127.0.0.1:5999 "' >/dev/null 2>&1; do
+        xdotool search --onlyvisible --class tint2 && pgrep -x X0tigervnc' >/dev/null 2>&1; do
         i=$((i + 1))
         [ "$i" -le 60 ] || { echo "t3os: its main screen did not start" >&2; exit 1; }
         sleep 1
