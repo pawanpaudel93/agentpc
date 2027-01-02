@@ -1475,9 +1475,7 @@ def linux(m, vm, r, browser, label):
                 vm, "get_window_state", pid=pid, window_id=win["window_id"],
                 include_screenshot=False, query="documentation", timeout_ms=limit,
             )
-            return isinstance(s, dict) and any(
-                e.get("in_web_content") for e in s.get("elements", [])
-            )
+            return "for use in documentation" in json.dumps(s)
         r.check("get_window_state reads the page's text", poll(page_text, max(20, 3 * limit // 1000)))
         compact_observation(m, vm, r, pid, win["window_id"], query="documentation")
 
@@ -1485,25 +1483,20 @@ def linux(m, vm, r, browser, label):
     ok, prep = m.desktop(
         vm, "browser_prepare", allow_launch=True, profile={"mode": "isolated_new"}, session="smoke"
     )
-    bpid = prep.get("prepared_pid") if isinstance(prep, dict) else None
-    r.check("browser_prepare launches an isolated browser", ok and bpid, str(prep)[:200])
-    if not bpid:
+    tabs = prep.get("tabs") if isinstance(prep, dict) else None
+    if not r.check("browser_prepare launches an isolated browser and binds its tab", ok and tabs, str(prep)[:200]):
         return
-    _, w = m.desktop(vm, "list_windows", pid=bpid)
-    wins = w.get("windows", []) if isinstance(w, dict) else []
-    if not r.check("the isolated browser has a window", bool(wins), str(w)[:200]):
-        return
-    ok, state = m.desktop(
-        vm, "get_browser_state", pid=bpid, window_id=wins[0]["window_id"], session="smoke"
-    )
-    tabs = state.get("tabs") if isinstance(state, dict) else None
-    if not r.check("get_browser_state binds the tab", ok and tabs, str(state)[:200]):
-        return
-    ok, nav = m.desktop(
-        vm, "browser_navigate", target_id=state["target_id"], tab_id=tabs[0]["tab_id"],
-        url="https://example.com", session="smoke",
-    )
-    r.check("browser_navigate loads a page", ok and isinstance(nav, dict) and nav.get("status") == "ok", str(nav)[:200])
+    tab = {"target_id": prep["target_id"], "tab_id": tabs[0]["tab_id"], "session": "smoke"}
+    ok, nav = m.desktop(vm, "browser_cdp", **tab, method="Page.navigate", params={"url": "https://example.com"})
+    r.check("browser_cdp loads a page", ok and isinstance(nav, dict) and nav.get("status") == "ok", str(nav)[:200])
+
+    def page_title():
+        _, s = m.desktop(
+            vm, "browser_cdp", **tab, method="Runtime.evaluate",
+            params={"expression": "document.title", "returnByValue": True},
+        )
+        return "Example Domain" in json.dumps(s)
+    r.check("browser_cdp runs JavaScript in the page", poll(page_title))
 
     # A dropped driver connection takes its sessions with it; the next call must say so.
     subprocess.run(
@@ -2092,13 +2085,13 @@ def windows(m, vm, r):
     # Type into the page. Elements when the tree is there, pixels when it's "degraded"
     # (modern Notepad's tree is sometimes empty).
     phrase = "agentpc smoke test"
-    _, s = m.desktop(vm, "get_window_state", pid=pid, window_id=main["window_id"])
+    _, s = m.desktop(vm, "get_window_state", pid=pid, window_id=main["window_id"], tree_format="elements")
     if not isinstance(s, dict):
         r.check("get_window_state answers", False, str(s)[:200])
         return
     edit = next((e for e in s.get("elements", []) if e.get("role") in ("Document", "Edit")), None)
     if edit:
-        args = {"snapshot_id": s["snapshot_id"], "element_index": edit["element_index"]}
+        args = {"element_token": edit["element_token"]}
     else:
         args = {"x": s.get("screenshot_width", 640) // 2, "y": s.get("screenshot_height", 360) // 2}
     ok, typed = m.desktop(vm, "type_text", pid=pid, window_id=main["window_id"], text=phrase, **args)
@@ -2339,11 +2332,11 @@ def macos(m, vm, r):
         win = poll(window)
         if r.check("TextEdit has a window", win is not None):
             phrase = "agentpc smoke test"
-            _, s = m.desktop(vm, "get_window_state", pid=pid, window_id=win["window_id"])
+            _, s = m.desktop(vm, "get_window_state", pid=pid, window_id=win["window_id"], tree_format="elements")
             page = next((e for e in (s.get("elements", []) if isinstance(s, dict) else []) if e.get("role") == "AXTextArea"), None)
             if r.check("get_window_state reads TextEdit's page", page is not None, str(s)[:200]):
                 ok, typed = m.desktop(vm, "type_text", pid=pid, window_id=win["window_id"], text=phrase,
-                                      snapshot_id=s["snapshot_id"], element_index=page["element_index"])
+                                      element_token=page["element_token"])
                 r.check("type_text", ok, str(typed)[:200])
                 _, s = m.desktop(vm, "get_window_state", pid=pid, window_id=win["window_id"], include_screenshot=False)
                 r.check("the text landed in TextEdit", phrase in json.dumps(s))

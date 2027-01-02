@@ -113,8 +113,9 @@ running macOS VMs per Mac: stop or delete one before starting a third. Only the 
 the image (agentpc image build macos, which on Linux first says what it needs).
 
 Desktop tools come from cua-driver on every OS: launch_app returns a pid and window_ids;
-get_window_state(pid, window_id) returns numbered elements and a snapshot_id to pass with
-element_index to click/type_text. On Ubuntu and Arch, keyboard/mouse input needs \"delivery_mode\":
+get_window_state(pid, window_id) returns a snapshot_id and numbered elements; click/type_text take
+element [N] as \"element_token\": \"<snapshot_id>:N\" (in an image made by agentpc 0.2.4 or older,
+snapshot_id and element_index instead). On Ubuntu and Arch, keyboard/mouse input needs \"delivery_mode\":
 \"foreground\"; on Windows and macOS, typing into the focused field, scroll, drag and right-click often do.
 list_desktop_tools shows each tool's required arguments; a call with wrong arguments returns
 the tool's argument list, and a wrong tool name returns close matches (\"did you mean ...\").
@@ -126,22 +127,23 @@ pass include_screenshot: false (and optionally query) to get_window_state: the e
 If a reply starts with a reconnect note (the VM or its driver restarted), snapshot ids and browser
 sessions are gone: take a new snapshot and run browser_prepare again.
 
-If get_window_state comes back \"degraded\" (no elements), act by pixels instead: pass x/y read
-from the screenshot of a get_window_state call that included one (the default).
+If get_window_state comes back without elements, act by pixels instead: pass x/y read
+from the screenshot of that window's latest get_window_state call, which must have included one (the default).
 
 Web pages on Ubuntu and macOS (Google Chrome) and Arch (Chromium: use \"chromium\" for \"google-chrome\"):
 - To read a page: launch_app {\"name\": \"google-chrome\", \"additional_arguments\": [\"<url>\"]}
   (macOS: {\"bundle_id\": \"com.google.Chrome\", \"urls\": [\"<url>\"]}; an app already running there
   never gets additional_arguments), then get_window_state on its window; the page's text, links and fields are in the tree.
 - To drive a page with the browser_* tools: browser_prepare {\"allow_launch\": true, \"profile\":
-  {\"mode\": \"isolated_new\"}, \"session\": \"<label>\"} -> list_windows {\"pid\": <prepared_pid>} ->
-  get_browser_state {pid, window_id} for target_id/tab_id -> browser_navigate / browser_click /
-  browser_type. On Ubuntu and Arch, browser_click and browser_pointer need a ref and
-  \"input_route\": \"dom_event\". Pass the same session label on every call. A session ends after about 5
+  {\"mode\": \"isolated_new\"}, \"session\": \"<label>\"} returns target_id, tab_id, prepared_pid and window_id ->
+  browser_cdp {target_id, tab_id, \"method\", \"params\"}: Page.navigate {url}, Runtime.evaluate
+  {expression, returnByValue} (read, fill, click), or Input.* with \"delivery_mode\": \"foreground\".
+  get_browser_state {pid, window_id, \"include_snapshot\": true} lists the page's elements.
+  Pass the same session label on every call. A session ends after about 5
   minutes without calls, or if the driver connection drops (the reply then says so): run
   browser_prepare again.
 - On Ubuntu and Arch, launch_app with `urls` opens them through the default handler and returns no
-  pid. Don't use the legacy `page` tool.
+  pid.
 
 The desktop driver is pinned per image so tools match these docs; don't update it inside a VM
 (reset_vm restores it).
@@ -1950,6 +1952,8 @@ async fn connect(name: &str) -> Result<RunningService<RoleClient, ()>> {
     if !inst.running() {
         bail!("{name} is stopped; call start_vm first");
     }
+    // `--legacy-mcp`: one tool per action, each with its read-only mark, which inspect_desktop
+    // needs; cua-driver's default is three tools without marks. Older images' drivers ignore it.
     let session = async {
         match inst.os {
             // The `serve` daemon runs in the logged-in desktop session; SSH is Session 0,
@@ -1957,7 +1961,7 @@ async fn connect(name: &str) -> Result<RunningService<RoleClient, ()>> {
             Os::Windows => {
                 windows_cua_driver(&inst).await?;
                 let remote = format!(
-                    "& \"{}\" mcp --socket \\\\.\\pipe\\cua-driver",
+                    "& \"{}\" mcp --legacy-mcp --socket \\\\.\\pipe\\cua-driver",
                     ops::WINDOWS_CUA_DRIVER
                 );
                 let cmd = tokio::process::Command::new("ssh").configure(|c| {
@@ -1968,9 +1972,12 @@ async fn connect(name: &str) -> Result<RunningService<RoleClient, ()>> {
             Os::Ubuntu | Os::Arch | Os::Macos => {
                 // On macOS this proxies to the daemon in the desktop, which has the grants.
                 let remote = if inst.os == Os::Macos {
-                    format!("{} mcp", ops::MACOS_CUA_DRIVER)
+                    format!("{} mcp --legacy-mcp", ops::MACOS_CUA_DRIVER)
                 } else {
-                    format!("{} ~/.local/bin/cua-driver mcp", ops::LINUX_SESSION_ENV)
+                    format!(
+                        "{} ~/.local/bin/cua-driver mcp --legacy-mcp",
+                        ops::LINUX_SESSION_ENV
+                    )
                 };
                 let cmd = tokio::process::Command::new("ssh").configure(|c| {
                     c.args(ops::ssh_args(&inst, &remote));

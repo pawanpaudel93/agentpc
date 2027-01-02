@@ -47,15 +47,16 @@ Work in a loop: look (`take_screenshot`, or `inspect_desktop` with a snapshot to
 look again to verify. Prefer `run_command` for anything a shell can do; use `use_desktop_tool` for GUI-only work.
 
 **Windows** (desktop tools from cua-driver): `launch_app` takes a name such as `notepad` and
-returns the `pid` and `window_id`s. `get_window_state(pid, window_id)` returns numbered elements
-and a `snapshot_id`; `click`/`type_text` take `snapshot_id` with `element_index`. Typing into the
+returns the `pid` and `window_id`s. `get_window_state(pid, window_id)` returns a `snapshot_id`
+and numbered elements; `click`/`type_text` take element `[N]` as `"element_token": "<snapshot_id>:N"`
+(in an image made by agentpc 0.2.4 or older, `snapshot_id` and `element_index` instead). Typing into the
 focused field, scroll, drag and right-click often need `"delivery_mode": "foreground"`.
 
 **Ubuntu** (desktop tools from cua-driver, XFCE on X11): `get_desktop_state` returns a
 screenshot plus window pid/window_id values to pass to other tools. Keyboard and mouse
 tools need `"delivery_mode": "foreground"`. `launch_app` takes a command name such as
 `xfce4-terminal`. Google Chrome is installed: `launch_app` `google-chrome` with the URL in
-`additional_arguments`, then `get_window_state`, reads a page; the `browser_*` tools drive one
+`additional_arguments`, then `get_window_state`, reads a page; `browser_prepare` and `browser_cdp` drive one
 (the MCP server's instructions and the plugin skill give the call sequence). Opening a `.deb`
 (a double-click, or `xdg-open`) installs it with apt in a terminal window that closes on success.
 
@@ -81,7 +82,8 @@ at its screen once (Screen Sharing works) and unlock the login keychain.
 
 `list_desktop_tools` shows each tool's required arguments, and a call with wrong arguments returns
 the tool's argument list (a wrong tool name returns close matches). If `get_window_state` comes
-back "degraded" with no elements, act by pixels (`x`/`y` from that call's screenshot). The driver
+back with no elements, act by pixels (`x`/`y` from that call's screenshot, which must be the
+window's latest). The driver
 is pinned per image; don't update it inside a VM. If a reply starts with a reconnect note (the VM
 or its driver restarted), earlier snapshot ids and browser sessions are gone: take a new
 snapshot and run `browser_prepare` again.

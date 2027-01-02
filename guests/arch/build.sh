@@ -166,20 +166,20 @@ printf 'LABEL=archroot / ext4 defaults 0 1\nLABEL=ESP /boot vfat defaults,umask=
 # Pinned and checked like the Ubuntu image's (guests/ubuntu/user-data; keep the sha256s in
 # sync); telemetry off.
 su - agent -c 'set -e; d=$(mktemp -d); cd "$d"
-  raw=https://raw.githubusercontent.com/trycua/cua/cua-driver-rs-v0.30.3/libs/cua-driver/scripts
-  curl -fsSLO https://github.com/trycua/cua/releases/download/cua-driver-rs-v0.30.3/install.sh
-  curl -fsSLO "$raw/_install-rust.sh"
+  raw=https://raw.githubusercontent.com/trycua/cua/cua-driver-rs-v0.92.2/libs/cua-driver/scripts
+  release=https://github.com/trycua/cua/releases/download/cua-driver-rs-v0.92.2
+  curl -fsSLO "$release/install.sh"
+  curl -fsSLO "$release/_install-rust.sh"
   curl -fsSLO "$raw/_install-common.sh"
   printf "%s\n" \
-    "317ba3a49fdba10f2a7f1b9f392c1bc1b7657f3aae85e1e2e43684cf17a1bf3b  install.sh" \
-    "2d7aa18f56b33a04cf79e001f4c48abdee7b54234e5fd5868c9327b4a47568e6  _install-rust.sh" \
-    "5bc3aa010eb8667a099b582a9ada9a8f93001745b842cc7cf3cc6c472520cf29  _install-common.sh" |
+    "47715cb15dda64ce63712c7fa9fc69de4198b31e9ec77f99db2cd5bf9fe7d2ad  install.sh" \
+    "f02781801b2c29ac34d1660a85f1e3ec6c6837a14152b2cba72634b32d112bfe  _install-rust.sh" \
+    "c18784abf4da17e97db6399eb492d8c3d672b1e5a59442cad0160ea90a2e834a  _install-common.sh" |
     sha256sum -c --quiet || { echo "cua-driver installer checksum mismatch" >&2; exit 1; }
-  CUA_DRIVER_RS_VERSION=0.30.3 CUA_DRIVER_RS_TELEMETRY_ENABLED=0 bash ./install.sh >/dev/null
-  cd ~/.cua-driver/packages/releases/0.30.3-aarch64-unknown-linux-gnu
-  printf "%s\n" \
-    "b9d31159bc1358c7069173cea0e025e8b3b3febad50cfce8059548a943e87187  cua-driver" \
-    "f9f9e0db8cb12ce631bb6b74deec0ece7823bb4e3ff31d48b493e9c4b590c2b9  cua-cursor-theme" |
+  CUA_DRIVER_RS_VERSION=0.92.2 CUA_DRIVER_RS_TELEMETRY_ENABLED=0 \
+    bash ./install.sh --no-connect --no-skills --no-permissions --no-test >/dev/null
+  cd ~/.cua-driver/packages/releases/0.92.2-aarch64-unknown-linux-gnu
+  echo "7a248395caa43f64a93c4a96185090b5afe8e9e0c92cd64d7d99ce7953017d17  cua-driver" |
     sha256sum -c --quiet || { echo "installed cua-driver checksum mismatch" >&2; exit 1; }
   ~/.local/bin/cua-driver telemetry disable >/dev/null; rm -rf "$d"'
 # agentpc's readiness check looks for this, as on the cloud-init-provisioned Ubuntu image.

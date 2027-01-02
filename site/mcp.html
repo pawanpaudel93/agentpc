@@ -371,10 +371,11 @@ tool_timeout_sec = 900</code></pre>
                   <td>
                     <code translate="no">launch_app</code> takes a name such as <code translate="no">notepad</code>
                     and returns the <code translate="no">pid</code> and <code translate="no">window_id</code>s.
-                    <code translate="no">get_window_state(pid, window_id)</code> returns numbered elements and a
-                    <code translate="no">snapshot_id</code>; <code translate="no">click</code> and
-                    <code translate="no">type_text</code> take that <code translate="no">snapshot_id</code> with an
-                    <code translate="no">element_index</code>. Input goes in the background first; typing into the
+                    <code translate="no">get_window_state(pid, window_id)</code> returns a
+                    <code translate="no">snapshot_id</code> and numbered elements; <code translate="no">click</code> and
+                    <code translate="no">type_text</code> take element <code translate="no">[N]</code> as
+                    <code translate="no">"element_token": "&lt;snapshot_id&gt;:N"</code> (in an image made by agentpc 0.2.4 or older,
+                    <code translate="no">snapshot_id</code> and <code translate="no">element_index</code> instead). Input goes in the background first; typing into the
                     focused field, scroll, drag and right-click often need
                     <code translate="no">"delivery_mode": "foreground"</code>, which the driver asks for when
                     background input can't reach the target.
@@ -401,8 +402,8 @@ tool_timeout_sec = 900</code></pre>
                     <code translate="no">xfce4-terminal</code>. Google Chrome is installed: launch it with
                     <code translate="no">launch_app</code> (<code translate="no">google-chrome</code>, URL in
                     <code translate="no">additional_arguments</code>) and read the page with
-                    <code translate="no">get_window_state</code>, or drive it with the
-                    <code translate="no">browser_*</code> tools after <code translate="no">browser_prepare</code>.
+                    <code translate="no">get_window_state</code>, or drive it with
+                    <code translate="no">browser_prepare</code> and <code translate="no">browser_cdp</code>.
                     Opening a <code translate="no">.deb</code> (a double-click, or <code translate="no">xdg-open</code>)
                     installs it with apt in a terminal window.
                   </td>
@@ -422,13 +423,13 @@ tool_timeout_sec = 900</code></pre>
                 </tr>
               </tbody>
             </table>
-            <p>Open Notepad on Windows and type into it, as three <code translate="no">use_desktop_tool</code> calls. The <code translate="no">pid</code> and <code translate="no">window_id</code> come from <code translate="no">launch_app</code>; the <code translate="no">snapshot_id</code> and <code translate="no">element_index</code> from <code translate="no">get_window_state</code>:</p>
+            <p>Open Notepad on Windows and type into it, as three <code translate="no">use_desktop_tool</code> calls. The <code translate="no">pid</code> and <code translate="no">window_id</code> come from <code translate="no">launch_app</code>; the <code translate="no">element_token</code> is the <code translate="no">snapshot_id</code> and the element's number from <code translate="no">get_window_state</code>:</p>
             <div class="code-panel">
               <pre><code translate="no">{ "name": "windows-1", "tool": "launch_app", "arguments": { "name": "notepad" } }
 { "name": "windows-1", "tool": "get_window_state", "arguments": { "pid": 4120, "window_id": 65812 } }
 { "name": "windows-1", "tool": "type_text", "arguments": {
-    "pid": 4120, "window_id": 65812, "snapshot_id": "s1a2b3c4d",
-    "element_index": 7, "text": "Hello from the agent" } }</code></pre>
+    "pid": 4120, "window_id": 65812,
+    "element_token": "s1a2b3c4d:7", "text": "Hello from the agent" } }</code></pre>
             </div>
             <p>
               If a reply starts with a reconnect note (the VM or its driver restarted), earlier snapshot ids

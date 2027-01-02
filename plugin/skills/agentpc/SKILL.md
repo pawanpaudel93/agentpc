@@ -221,15 +221,17 @@ pinned driver's schema). Tools that act still go through `use_desktop_tool`.
 
 - `launch_app` takes a name such as `notepad` and returns the `pid` and `window_id`s. It
   launches without stealing focus.
-- `get_window_state(pid, window_id)` returns numbered elements and a `snapshot_id`;
-  `click` and `type_text` take that `snapshot_id` with an `element_index`.
+- `get_window_state(pid, window_id)` returns a `snapshot_id` and numbered elements; `click` and
+  `type_text` take element `[N]` as `"element_token": "<snapshot_id>:N"`. (In an image made by agentpc
+  0.2.4 or older they take `snapshot_id` and `element_index`, and pages are driven with
+  `browser_navigate`, `browser_click` and `browser_type`: see `list_desktop_tools`.)
 - `get_desktop_state` returns a screenshot of the whole screen.
 - Input goes to the app in the background. Keys typed into whatever has focus (e.g. after
   `ctrl+l`), scroll, drag and right-click often need `"delivery_mode": "foreground"`; a reply
   that says "not verified" or "retry with foreground" means use it.
-- If `get_window_state` comes back "degraded" with no elements (modern Notepad does this), act
-  by pixels: pass `x`/`y` read from the screenshot of a `get_window_state` call that included
-  one (the default). Also check for another window of the same app (a pop-up or dialog). Browser
+- If `get_window_state` comes back with no elements (modern Notepad does this), act by pixels:
+  pass `x`/`y` read from the screenshot of that window's latest `get_window_state` call, which
+  must have included one (the default). Also check for another window of the same app (a pop-up or dialog). Browser
   page content appears a few seconds after load; read again if it's missing.
 - Modern apps (Notepad, Settings) ignore raw shortcuts like `ctrl+s`: use `invoke_menu` with a
   path such as `["File", "Save as"]`, or click the menu items.
@@ -254,7 +256,7 @@ pinned driver's schema). Tools that act still go through `use_desktop_tool`.
 ## macOS (desktop tools from cua-driver)
 
 - `launch_app` takes a `bundle_id` (preferred, e.g. `com.apple.TextEdit`) or a `name` and returns
-  the `pid` and its `windows`. `get_window_state` returns numbered elements and a `snapshot_id`,
+  the `pid` and its `windows`. `get_window_state` returns a `snapshot_id` and numbered elements,
   used as on Windows.
 - Safari and Google Chrome are installed. To read a page: `launch_app` with
   `bundle_id: "com.google.Chrome"` and the URL in `urls`, then `get_window_state` on the window it
@@ -283,13 +285,13 @@ pinned driver's schema). Tools that act still go through `use_desktop_tool`.
   the URL in `additional_arguments`, then `get_window_state` on its window; the page's text,
   links and fields are in the tree.
 - To drive a page with the browser tools: `browser_prepare` with `allow_launch: true` and
-  `profile: {"mode": "isolated_new"}`, then `list_windows` with its `prepared_pid` for
-  Chrome's `window_id`, `get_browser_state` with those to get `target_id`/`tab_id`, then
-  `browser_navigate`, `browser_click`, `browser_type`. `browser_click` and `browser_pointer`
-  need a `ref` and `input_route: "dom_event"` here. Pass the same `session` label on every
+  `profile: {"mode": "isolated_new"}` returns a `target_id`, a `tab_id`, the `prepared_pid` and
+  the `window_id`; then `browser_cdp` sends the tab one DevTools command: `Page.navigate` with a
+  `url`, `Runtime.evaluate` with an `expression` and `returnByValue: true` (to read, fill or click),
+  or `Input.*` with `"delivery_mode": "foreground"`. `get_browser_state` with the pid, the window
+  and `include_snapshot: true` lists the page's elements. Pass the same `session` label on every
   call. A session ends after about 5 minutes without calls, or if the driver connection drops
-  (the reply then says so): run `browser_prepare` again. `launch_app` with `urls` returns no
-  pid; don't use the legacy `page` tool.
+  (the reply then says so): run `browser_prepare` again. `launch_app` with `urls` returns no pid.
 
 ## Arch (Arch Linux ARM: like Ubuntu, with pacman and Chromium)
 

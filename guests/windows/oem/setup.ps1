@@ -40,9 +40,8 @@ powercfg /hibernate off
 # interactive session (Session 0, where sshd runs, cannot see the desktop).
 # Pinned: the skill and docs describe this version's tools. Bump deliberately, updating every
 # sha256 below: the scripts' from the downloaded files, the binaries' from the release's
-# cua-driver-rs-<version>-windows-arm64.zip (the installer doesn't check what it downloads,
-# so the installed binaries are checked against it afterwards).
-$cuaVersion = '0.30.3'
+# cua-driver-rs-<version>-windows-arm64.zip (the installed ones are checked against it).
+$cuaVersion = '0.92.2'
 $env:CUA_DRIVER_RS_VERSION = $cuaVersion
 # Telemetry off: VMs don't report to a third party.
 $env:CUA_DRIVER_RS_TELEMETRY_ENABLED = '0'
@@ -56,10 +55,10 @@ Invoke-Critical 'cua-driver install' {
     $downloads = @(
         @{ Url = "https://github.com/trycua/cua/releases/download/cua-driver-rs-v$cuaVersion/install.ps1"
            File = 'install.ps1'
-           Sha256 = 'eff52caa1a24a99f8a68ee6798df5be4128e360d1ca284beb0152e37b4bb088f' },
+           Sha256 = '4f22afa5a26a2f4ceb9158bfdb0eaf5379db5143d22b3a8a99ed2289a28a9320' },
         @{ Url = "https://raw.githubusercontent.com/trycua/cua/cua-driver-rs-v$cuaVersion/libs/cua-driver/scripts/_install-common.psm1"
            File = '_install-common.psm1'
-           Sha256 = '324bca98ad19f0487d4afd36a9e2d06478fcfb8e1e20225cdd8ec8ef5150e720' }
+           Sha256 = '99f34a84ceab04d4b488b1db4d71536c7a7ac7e645ac2ec295b4fd85244085b6' }
     )
     foreach ($d in $downloads) {
         $path = Join-Path $dir $d.File
@@ -68,14 +67,13 @@ Invoke-Critical 'cua-driver install' {
         if ($got -ne $d.Sha256) { throw "$($d.File): sha256 $got, expected $($d.Sha256)" }
     }
     # Its own process: the installer sets ErrorActionPreference=Stop and calls exit.
-    powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$dir\install.ps1"
+    powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$dir\install.ps1" -NoConnect -NoSkills -NoTest
     Assert-Exit 'cua-driver installer'
     # bin is a junction to the installed version's directory.
     $bin = Split-Path $cua
     $installed = @{
-        'cua-driver.exe'       = '11b5e28784400d9dc67089ad9ba9ed7a3469aa11718d1f987444d2be4e8dce51'
-        'cua-cursor-theme.exe' = 'd3a0f61c0f72df5e6747b9e6d7c7552bb4f69694556fa6a8f9c6ed3e14c26745'
-        'cua-driver-uia.exe'   = '6052af93212ce0bff88bf3fa882a1dcdc232b9c45e5afec3e92199dc43c74fe0'
+        'cua-driver.exe'     = 'a2adf760071698f5c729f64b10edb547c0410c5f214d5b7d5b5a5e7c58347287'
+        'cua-driver-uia.exe' = '75d3a35cacff4fd309d5b5ed765274682a01ea80e9ccb5a9fe6afab9e6d38d52'
     }
     foreach ($f in $installed.Keys) {
         $got = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $bin $f)).Hash
