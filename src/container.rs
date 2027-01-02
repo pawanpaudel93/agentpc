@@ -276,7 +276,7 @@ exec Xvnc "$@" -geometry 1280x800 -depth 24 -dpi 96 -AlwaysShared -AcceptSetDesk
 
     /// Files that tell the guest's services so. They are in `/run`, since its disk may start in
     /// QEMU again.
-    pub const FILES: [(&str, &str); 4] = [
+    pub const FILES: [(&str, &str); 5] = [
         ("/run/systemd/network/90-agentpc.network", NETWORK),
         (
             "/run/agentpc/xdg/lightdm/lightdm.conf.d/90-agentpc.conf",
@@ -294,6 +294,13 @@ exec Xvnc "$@" -geometry 1280x800 -depth 24 -dpi 96 -AlwaysShared -AcceptSetDesk
             // Ubuntu 26.04's last step is for udev, which doesn't run here.
             "/run/systemd/system/netplan-configure.service.d/90-agentpc.conf",
             "[Service]\nExecStartPost=\n",
+        ),
+        (
+            // t3os turns it on. chrony doesn't run in a container, but this waits for it: for 3
+            // minutes at each start, as do the timers, and then the system counts as degraded.
+            // Not masked: t3os's setup, which builds its image, couldn't turn it on then.
+            "/run/systemd/system/chrony-wait.service.d/90-agentpc.conf",
+            "[Service]\nExecStart=\nExecStart=/bin/true\n",
         ),
     ];
 

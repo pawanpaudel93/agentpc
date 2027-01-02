@@ -17,17 +17,13 @@ use crate::{log, qemu};
 const UBUNTU_USER_DATA: &str = include_str!("../guests/ubuntu/user-data");
 
 /// What an x86_64 Ubuntu guest has instead of what the ARM64 one does, in the first-boot setup
-/// (the cua-driver build and the checksums of its two programs) and in `prepare.sh`. The files
+/// (the cua-driver build and the checksum of its program) and in `prepare.sh`. The files
 /// themselves stay ARM64's, so a change for x86_64 doesn't make every ARM64 image out of date.
 const UBUNTU_X86_64: &[(&str, &str)] = &[
     ("aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu"),
     (
-        "b9d31159bc1358c7069173cea0e025e8b3b3febad50cfce8059548a943e87187",
-        "af20e087a4aa538de4165b40924882a1134f28f10aaa1e7106e45ce3ca73145d",
-    ),
-    (
-        "f9f9e0db8cb12ce631bb6b74deec0ece7823bb4e3ff31d48b493e9c4b590c2b9",
-        "ed8933760b3bb9e5554e2509bda0ffb9296eba19c5403cbe244a3dc2d5ea45d2",
+        "7a248395caa43f64a93c4a96185090b5afe8e9e0c92cd64d7d99ce7953017d17",
+        "4080d24cb6438b0887ff3324253e5902c6e9f46edf16a48b7bd358d3293e5f03",
     ),
 ];
 const UBUNTU_X86_64_PREPARE: &[(&str, &str)] = &[("[arch=arm64 ", "[arch=amd64 ")];
@@ -108,16 +104,12 @@ const WINDOWS_X86_64: &[(&str, &str)] = &[(
 const WINDOWS_X86_64_SETUP: &[(&str, &str)] = &[
     ("windows-arm64.zip", "windows-x86_64.zip"),
     (
-        "11b5e28784400d9dc67089ad9ba9ed7a3469aa11718d1f987444d2be4e8dce51",
-        "daf0feed1fa4e9ecca501b7094c9df04f8c1c061febf4834823a07403b19ec91",
+        "a2adf760071698f5c729f64b10edb547c0410c5f214d5b7d5b5a5e7c58347287",
+        "c0fcb2c3126172a9dc1b84030ea53c58851c0dfce29381018384138a20f1b8ed",
     ),
     (
-        "d3a0f61c0f72df5e6747b9e6d7c7552bb4f69694556fa6a8f9c6ed3e14c26745",
-        "8ad5ab11f46ae98314b0f456fb15039c74c5b4ca4a48637bd777a190a8ab7f11",
-    ),
-    (
-        "6052af93212ce0bff88bf3fa882a1dcdc232b9c45e5afec3e92199dc43c74fe0",
-        "0632f838f3b51e828f15b310599326ba62b730c19c0f89c2f27b1c4fc4022fb8",
+        "75d3a35cacff4fd309d5b5ed765274682a01ea80e9ccb5a9fe6afab9e6d38d52",
+        "970be012d6efac5e45f874c173f41360cdfd623b3ac59b8425758d47bf9e8733",
     ),
 ];
 
@@ -133,8 +125,8 @@ const MACOS_X86_64: &[(&str, &str)] = &[
     ),
     ("darwin-arm64", "darwin-x86_64"),
     (
-        "48bb0dc46477455691a75ecea442ea2b9fb6b65151c93b8aad7ce194b64a8818",
-        "ba2cd2959b79e38bc929cbfffb5858abc5dac0e621abc43f7bdfbe329fba2c93",
+        "db22ecf7a8be8673a0f424551b4dd25c359d5db4bfb9338bad8f52c29db25308",
+        "72f39dbf67b9c21cdd482ea5da10f847dcc2fbc68342cdddc3ba3cb105b0527a",
     ),
 ];
 
@@ -1402,7 +1394,7 @@ pub struct ImageInfo {
     pub built: String,
     #[serde(default)]
     pub agentpc: String,
-    /// The desktop-control server agents drive, e.g. "cua-driver 0.30.3".
+    /// The desktop-control server agents drive, e.g. "cua-driver 0.92.2".
     #[serde(default)]
     pub desktop_server: String,
     /// Checksum of the Windows ISO it was built from.
@@ -1615,9 +1607,9 @@ pub fn write_info(image: &Image, info: &ImageInfo) -> Result<()> {
 /// The cua-driver release the guest setups install (`guests/ubuntu/user-data`,
 /// `guests/arch/build.sh`, `guests/windows/oem/setup.ps1`, `guests/macos/setup.sh`); bump it
 /// with them.
-pub const CUA_DRIVER_VERSION: &str = "0.30.3";
+pub const CUA_DRIVER_VERSION: &str = "0.92.2";
 
-/// The version in a guest's desktop-server string ("cua-driver 0.30.3", "v0.30.3").
+/// The version in a guest's desktop-server string ("cua-driver 0.92.2", "v0.92.2").
 fn desktop_server_version(server: &str) -> Option<&str> {
     let v = server.split_whitespace().last()?;
     Some(v.strip_prefix('v').unwrap_or(v))
@@ -3453,9 +3445,9 @@ mod tests {
     #[test]
     fn checks_the_desktop_server_version() {
         use super::{CUA_DRIVER_VERSION, check_desktop_server, desktop_server_version};
-        assert_eq!(desktop_server_version("cua-driver 0.30.3"), Some("0.30.3"));
-        assert_eq!(desktop_server_version("cua-driver v0.30.3"), Some("0.30.3"));
-        assert_eq!(desktop_server_version("0.30.3"), Some("0.30.3"));
+        assert_eq!(desktop_server_version("cua-driver 0.92.2"), Some("0.92.2"));
+        assert_eq!(desktop_server_version("cua-driver v0.92.2"), Some("0.92.2"));
+        assert_eq!(desktop_server_version("0.92.2"), Some("0.92.2"));
         assert_eq!(desktop_server_version(""), None);
         let image: crate::instance::Image = "ubuntu-24.04".parse().unwrap();
         let pinned = format!("cua-driver {CUA_DRIVER_VERSION}");

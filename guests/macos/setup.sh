@@ -23,8 +23,8 @@ case $(csrutil status) in
 esac
 
 # --- cua-driver ---------------------------------------------------------------------------
-version=0.30.3
-sha256=48bb0dc46477455691a75ecea442ea2b9fb6b65151c93b8aad7ce194b64a8818
+version=0.92.2
+sha256=db22ecf7a8be8673a0f424551b4dd25c359d5db4bfb9338bad8f52c29db25308
 name=cua-driver-rs-$version-darwin-arm64
 app=/Applications/CuaDriver.app
 tmp=$(mktemp -d /tmp/agentpc-setup.XXXXXX)

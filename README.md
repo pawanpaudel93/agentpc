@@ -306,6 +306,23 @@ This repository also contains project-level configs (`.mcp.json`, `.codex/config
 `.cursor/mcp.json`, `.gemini/settings.json`, `.vscode/mcp.json`), so agents opened in a clone
 pick the server up automatically.
 
+### cmux
+
+[cmux](https://cmux.com) runs agents in terminal panes on a Mac. Agents there use agentpc's MCP
+server as in any terminal, and `agentpc ssh <name>` opens a shell in a pane. To give a Linux VM a
+cmux workspace of its own, where browser panes open the VM's `localhost` and agents in the VM notify
+your sidebar, connect with [`cmux ssh`](https://cmux.com/docs/ssh):
+
+```sh
+agentpc list                         # SLOT shows the VM's number, here 1: port 47000 + 1
+cmux ssh agent@127.0.0.1 -p 47001 -i ~/.agentpc/id_ed25519 \
+  -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null
+```
+
+The last two options are needed because another VM can take the same port later, with another host
+key. They are safe here: the connection doesn't leave your Mac. mosh isn't installed in the VMs, so
+`--transport mosh` continues over SSH.
+
 ### Tools
 
 | Tool | Description |
@@ -568,7 +585,7 @@ Each image records what it is (`agentpc image info <image>`):
   "base": "Windows 11 25H2 (Home/Pro) ISO, ARM64, en-us",
   "built": "20260927",
   "agentpc": "0.1.0",
-  "desktop_server": "cua-driver 0.30.3",
+  "desktop_server": "cua-driver 0.92.2",
   "iso_sha256": "32cde007…"
 }
 ```
