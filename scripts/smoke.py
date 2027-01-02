@@ -1378,8 +1378,13 @@ def t3os_tools(m, vm, r):
             "bash -lc 'claude --version && codex --version && t3 --version'",
         "Chrome and Playwright's Chromium are installed":
             "google-chrome-stable --version && ls -d ~/.cache/ms-playwright/chromium-*",
-        # After a cold start (always, in a container) they first wait 30 s for a GPU.
+        # An image from before the desktop was t3os's: after a cold start they first wait 30 s for a GPU.
         "the agent screens answer": "for i in $(seq 50); do t3os-space list && exit; sleep 1; done; exit 1",
+        "the desktop is t3os's main screen, which :99 and its VNC port lead to":
+            "bar() { DISPLAY=$1 xdotool search --onlyvisible --class tint2; }; set -e; b=$(bar :0); "
+            "test -n \"$b\"; test \"$b\" = \"$(bar :99)\"; xdpyinfo -display :99 | grep ' 1440x900 '; "
+            "test \"$(xdotool getwindowfocus getwindowname)\" != tint2; "
+            "pgrep -x openbox; for i in $(seq 20); do ss -ltnH | grep '127.0.0.1:5999 ' && exit; sleep 1; done; exit 1",
         "T3 Code, Tailscale, Codex and Claude Code have no identity yet":
             "set -e; test \"$(ls -A ~/.t3/userdata)\" = settings.json; test ! -e ~/.codex/installation_id; "
             "test -z \"$(sudo ls -A /var/lib/tailscale)\"; jq -e '(.userID // .machineID) == null' ~/.claude.json",

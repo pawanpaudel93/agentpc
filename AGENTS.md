@@ -333,8 +333,9 @@ that act, it is marked destructive, and driver updates inside a VM stay blocked.
 - **t3os** (T3 Code, Claude Code, Codex and a private screen per agent, on Ubuntu 26.04): `create_vm(os:
   "t3os")`, 8 GB; the first one downloads the image, or builds it (~10 min) if none is published. T3 Code is installed
   but not started: `t3 up --lan --yes`, then `forward_port` 3773 and `t3 pair` for the pairing link.
-  The user signs in to the agents themselves. Its agent screens are separate X displays; the
-  desktop tools here see the usual desktop. `t3os doctor` checks the guest.
+  The user signs in to the agents themselves. The viewer and the
+  desktop tools here show t3os's main screen (1440x900, Openbox with a bar at the bottom, no XFCE; an older
+  image has the usual desktop). Its agents' screens are separate X displays. `t3os doctor` checks the guest.
 - **x86 Linux programs** (x86_64 and i386) need an x86apps VM: `create_vm(os: "ubuntu" or
   "arch", version: "x86apps")`. FEX translates them to arm64, about 2× slower (JIT runtimes like
   Node 6–7×); run them directly (`./tool`). Go programs work. x86 containers work with `docker
@@ -355,7 +356,7 @@ that act, it is marked destructive, and driver updates inside a VM stay blocked.
   x86 programs). For a paste block (`curl ... | sudo bash -s`), start `FEXBash` and paste it
   there: FEXBash's `sudo` keeps the command x86.
   `list_vms` shows `x86_tso`: `hardware` (fast; needs macOS 15+) or `emulated`.
-- Guests are 1280x800 with no audio device and a 2D-only GPU (no acceleration), except that macOS
+- Guests are 1280x800 (t3os 1440x900) with no audio device and a 2D-only GPU (no acceleration), except that macOS
   draws with Apple's paravirtual GPU.
 
 ### Rules
@@ -478,7 +479,9 @@ that act, it is marked destructive, and driver updates inside a VM stay blocked.
   On `ubuntu-26.04-t3os`, `guests/ubuntu/t3os.sh` runs after `prepare.sh` (t3os keeps the Chrome that
   installs) and follows t3os's own setup with its newest release: its `build.sh`, `late.sh`, first
   boot and `desktop.sh`, with stand-ins for the USB stick, so a new t3os needs only a new image
-  build. Don't add edits that depend on the text of its files. Nothing that identifies one machine
+  build. Last, it makes the VM's own screen (`:0`, what the viewer and the tools show) t3os's main
+  screen: a login session in place of XFCE, a second name `:99` for it, and t3os's own window manager
+  and bar services on it. Don't add edits that depend on the text of its files. Nothing that identifies one machine
   may stay in the image (T3 Code's `~/.t3/userdata`, Tailscale's state, Codex's `installation_id`):
   all VMs would share it. A change to `t3os.sh` reaches a new image only, not an existing one.
   Claude Code, Chrome (Playwright's Chromium too) and T3 Code (it contains Cursor's SDK) may not be

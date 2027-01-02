@@ -343,7 +343,7 @@ pinned driver's schema). Tools that act still go through `use_desktop_tool`.
   Mac VPNs apply automatically (the VM's NAT rides the Mac's network).
 - **No GPU acceleration** (2D virtio GPU: WebGL is software or off; macOS draws with Apple's
   paravirtual GPU), **no audio device**, fixed
-  1280x800.
+  1280x800 (t3os 1440x900).
 
 ## Rules
 
@@ -379,8 +379,9 @@ pinned driver's schema). Tools that act still go through `use_desktop_tool`.
 - **t3os** (T3 Code, Claude Code, Codex and a private screen per agent, on Ubuntu 26.04): `create_vm(os:
   "t3os")`, 8 GB; the first one downloads the image, or builds it (~10 min) if none is published. T3 Code is installed
   but not started: `t3 up --lan --yes`, then `forward_port` 3773 and `t3 pair` for the pairing link.
-  The user signs in to the agents themselves. Its agent screens are separate X displays; the
-  desktop tools here see the usual desktop. `t3os doctor` checks the guest.
+  The user signs in to the agents themselves. The viewer and the
+  desktop tools here show t3os's main screen (1440x900, Openbox with a bar at the bottom, no XFCE; an older
+  image has the usual desktop). Its agents' screens are separate X displays. `t3os doctor` checks the guest.
   It needs an agentpc newer than 0.2.1.
 - **x86 Linux programs** (x86_64 and i386) need an x86apps VM: `create_vm(os: "ubuntu" or
   "arch", version: "x86apps")`. FEX translates them to arm64, about 2× slower (JIT runtimes
