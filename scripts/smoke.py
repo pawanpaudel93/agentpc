@@ -1341,6 +1341,12 @@ def compact_observation(m, vm, r, pid, window_id, query=None):
     args = {"pid": pid, "window_id": window_id, "timeout_ms": 5000}
     full_since = len(m.log)
     full = m.call("inspect_desktop", name=vm, tool="get_window_state", arguments=dict(args))
+    for _ in range(3):  # the driver allows a capture 4 s: too little in software emulation at times
+        if not SLOW or "capture_unavailable" not in text_of(full):
+            break
+        time.sleep(2)
+        full_since = len(m.log)
+        full = m.call("inspect_desktop", name=vm, tool="get_window_state", arguments=dict(args))
     metric("inspect_desktop get_window_state, default (with screenshot)", m, full_since)
     compact = dict(args, include_screenshot=False)
     if query:

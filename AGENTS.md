@@ -17,7 +17,8 @@ libraries (`libc6:i386`). Without KVM (many cloud machines) `list_vms` has a `co
 but share the computer's kernel (no kernel modules, not for hostile programs), and `checkpoint_vm` saves their disk only. Windows and macOS VMs
 there, and all when the note is `emulated`, run in software emulation, many times slower: give commands longer timeouts or run them in the background, and make few VMs. On Windows there, `launch_app` may
 give up on a name: pass the program's `path` (`C:\Windows\System32\notepad.exe`) instead, and find its window with
-`list_windows` without a `pid`, as such a program may hand over to another process.
+`list_windows` without a `pid`, as such a program may hand over to another process. If `get_window_state` says
+`capture_unavailable` (no screenshot in time), call it again as it was: it has no `capture_timeout_ms`, whatever the message says.
 A checkpoint pauses a running VM while its memory is saved, on ext4 too: its
 disk is not copied. Space a deleted checkpoint held there can be freed a while later, as the VM runs.
 Rarely (a slow disk, much data) `checkpoint_vm` is refused after 2 minutes because the VM's disk files are

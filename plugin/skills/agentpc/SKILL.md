@@ -335,7 +335,9 @@ pinned driver's schema). Tools that act still go through `use_desktop_tool`.
   and all with an `emulated` note, run in software emulation, many times slower: give commands longer
   timeouts or run them in the background, wait longer for windows, and make few VMs. On Windows there, `launch_app` may give up on a name:
   pass the program's `path` (`C:\Windows\System32\notepad.exe`) instead, and find its window with
-  `list_windows` without a `pid`, as such a program may hand over to another process. (Needs an agentpc
+  `list_windows` without a `pid`, as such a program may hand over to another process. If `get_window_state`
+  says `capture_unavailable` (no screenshot in time), call it again as it was: it has no
+  `capture_timeout_ms`, whatever the message says. (Needs an agentpc
   newer than 0.2.2; older ones refuse to start VMs there.)
 - **Proxy / corporate CA.** On a Linux host, Ubuntu, Arch and Windows guests get its proxy (`https_proxy`, …) and added
   certificates at each start (agentpc newer than 0.2.2). macOS guests, and all on a Mac, inherit no proxy; set `HTTP(S)_PROXY` inside it and
