@@ -136,7 +136,8 @@ Web pages on Ubuntu and macOS (Google Chrome) and Arch (Chromium: use \"chromium
 - To drive a page with the browser_* tools: browser_prepare {\"allow_launch\": true, \"profile\":
   {\"mode\": \"isolated_new\"}, \"session\": \"<label>\"} -> list_windows {\"pid\": <prepared_pid>} ->
   get_browser_state {pid, window_id} for target_id/tab_id -> browser_navigate / browser_click /
-  browser_type. Pass the same session label on every call. A session ends after about 5
+  browser_type. On Ubuntu and Arch, browser_click and browser_pointer need a ref and
+  \"input_route\": \"dom_event\". Pass the same session label on every call. A session ends after about 5
   minutes without calls, or if the driver connection drops (the reply then says so): run
   browser_prepare again.
 - On Ubuntu and Arch, launch_app with `urls` opens them through the default handler and returns no

@@ -285,7 +285,8 @@ pinned driver's schema). Tools that act still go through `use_desktop_tool`.
 - To drive a page with the browser tools: `browser_prepare` with `allow_launch: true` and
   `profile: {"mode": "isolated_new"}`, then `list_windows` with its `prepared_pid` for
   Chrome's `window_id`, `get_browser_state` with those to get `target_id`/`tab_id`, then
-  `browser_navigate`, `browser_click`, `browser_type`. Pass the same `session` label on every
+  `browser_navigate`, `browser_click`, `browser_type`. `browser_click` and `browser_pointer`
+  need a `ref` and `input_route: "dom_event"` here. Pass the same `session` label on every
   call. A session ends after about 5 minutes without calls, or if the driver connection drops
   (the reply then says so): run `browser_prepare` again. `launch_app` with `urls` returns no
   pid; don't use the legacy `page` tool.
