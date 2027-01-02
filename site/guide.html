@@ -419,7 +419,7 @@ Stop-Service wuauserv; Set-Service wuauserv -StartupType Disabled</code></pre>
               <code translate="no">sudo apt install docker.io</code> on Ubuntu, <code translate="no">sudo pacman -Syu --noconfirm docker &amp;&amp; sudo systemctl start docker</code> on Arch). x86 kernel modules don't run: it's translation, not an x86 machine.
             </p>
             <h3>Hardware limits</h3>
-            <p>Guests have a fixed 1280×800 display, no audio device and a 2D-only GPU (no 3D acceleration; WebGL is software-rendered or unavailable); macOS VMs draw with Apple's paravirtual GPU instead.</p>
+            <p>Guests have a fixed 1280×800 display (t3os 1440×900, in an image built with an agentpc newer than 0.2.3), no audio device and a 2D-only GPU (no 3D acceleration; WebGL is software-rendered or unavailable); macOS VMs draw with Apple's paravirtual GPU instead.</p>
           </section>
 
           <section class="doc-section" id="troubleshooting">

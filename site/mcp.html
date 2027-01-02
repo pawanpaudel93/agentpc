@@ -356,7 +356,7 @@ tool_timeout_sec = 900</code></pre>
             <h2>Desktop control</h2>
             <p>
               All guests (Windows, macOS, Ubuntu, Arch) run <a href="https://github.com/trycua/cua">cua-driver</a> and are
-              1280×800. Work in a loop: look (<code translate="no">take_screenshot</code> or a
+              1280×800 (t3os 1440×900, see <a href="#tips">guest tips</a>). Work in a loop: look (<code translate="no">take_screenshot</code> or a
               snapshot tool, through <code translate="no">inspect_desktop</code> when you only need to look),
               act (<code translate="no">use_desktop_tool</code>), then look again to
               verify. Prefer <code translate="no">run_command</code> for anything a shell can do.
@@ -434,9 +434,10 @@ tool_timeout_sec = 900</code></pre>
               If a reply starts with a reconnect note (the VM or its driver restarted), earlier snapshot ids
               and browser sessions are gone: take a new snapshot and run <code translate="no">browser_prepare</code> again.
             </p>
-            <h3>Guest tips</h3>
+            <h3 id="tips">Guest tips</h3>
             <p>
               A <code translate="no">t3os</code> VM is Ubuntu 26.04 with T3 Code, Claude Code, Codex and a private screen per agent. It needs an agentpc newer than 0.2.1.
+              In an image built with one newer than 0.2.3, the viewer and the desktop tools show t3os's main screen (1440×900, with a bar at the bottom); in an older one, Ubuntu's XFCE desktop at 1280×800.
               T3 Code is installed but not started: run <code translate="no">t3 up --lan --yes</code>, forward port 3773, then
               <code translate="no">t3 pair</code> prints the pairing link.
             </p>

@@ -68,8 +68,10 @@ if [ ! -e "$stamp" ]; then
     cat >> "$src/stick/root/etc/t3os/AGENTS.md" <<'EOF'
 - This is an agentpc virtual machine, not a PC: it has no Wi-Fi, no GPU, Ubuntu's own kernel and one disk without LVM. The best way to a newer t3os is a new image: `agentpc image build t3os` on the computer that runs agentpc. In an update of this one, skip what is about the kernel, disks and Wi-Fi.
 - T3 Code is installed but not running. To start it: `t3 up --lan --yes`, then `t3 pair`. To join a tailnet: `sudo systemctl enable --now tailscaled`, then `sudo tailscale up --operator=$USER`.
-- The desktop on `:0` is agentpc's, which the user sees in agentpc's viewer. The VNC password of the agent screens is `agent`.
+- The main screen, `:99`, is what the user sees in agentpc's viewer. Here `:0` is another name for it. The VNC password of the screens is `agent`.
 EOF
+    # Here `:0` is the main screen too, so t3os must also give an agent that inherits it a private one.
+    sed -i '1a [[ ${DISPLAY:-} != :0 ]] || DISPLAY=:99' "$src/stick/root/usr/local/lib/t3os/agent-shell.sh"
 
     # Step 1, build.sh, on the user's computer: the files and settings for the stick. It then puts
     # them into Ubuntu's ISO, for which this `xorriso` does nothing.
@@ -163,6 +165,82 @@ EOF
     chown -R agent:agent "$src" "$work/keys"
     run as_agent bash "$src/stick/desktop.sh" t3os
 
+    # On a PC with t3os the monitor only shows text, and t3os's main screen is a virtual one, `:99`,
+    # which one opens over the network. A VM's screen, `:0`, is what agentpc's viewer, screenshots
+    # and desktop tools show. So here that one is the main screen: `:99` is a second name of it, where
+    # t3os's own services put its window manager and bar, and its VNC port shares it.
+    run apt-get -o DPkg::Lock::Timeout=300 install -y -q tigervnc-scraping-server
+    mkdir -p /etc/systemd/user/t3os-display.service.d
+    cat > /etc/systemd/user/t3os-display.service.d/agentpc.conf <<'EOF'
+# agentpc: the main screen is this VM's own screen, so this only shares it.
+[Service]
+ExecStart=
+ExecStart=/usr/bin/X0tigervnc -display :99 -localhost -rfbport 5999 -SecurityTypes VncAuth \
+  -PasswordFile %h/.config/t3os/vncpasswd -AlwaysShared -AcceptSetDesktopSize=0 -desktop %H
+EOF
+    # systemd deletes what is older than 10 days in this folder.
+    echo 'x /tmp/.X11-unix/X99' > /etc/tmpfiles.d/agentpc-t3os.conf
+    cat > /usr/local/bin/agentpc-t3os-session <<'EOF'
+#!/bin/sh
+# The login session of this VM's screen, `:0`: it makes it t3os's main screen, `:99`.
+# The size of t3os's screens. A container's screen has no such mode yet.
+out=$(xrandr | sed -n 's/ connected.*//p' | head -n 1)
+xrandr --output "$out" --mode 1440x900 || {
+    xrandr --newmode t3os-1440x900 106.5 1440 1528 1672 1904 900 903 909 934
+    xrandr --addmode "$out" t3os-1440x900
+    xrandr --output "$out" --mode t3os-1440x900
+}
+# As in t3os, the services of this user have no screen of their own accord: an agent that T3 Code
+# starts would take this one, and not a private one.
+systemctl --user unset-environment DISPLAY XAUTHORITY
+# The bar comes last: a window manager that finds it there gives it the keyboard, and new windows
+# don't get it.
+up() {
+    i=0
+    until "$@" >/dev/null 2>&1 || [ "$((i += 1))" -gt 100 ]; do sleep 0.1; done
+}
+manager() { xprop -root _NET_SUPPORTING_WM_CHECK | grep '#'; }
+# At a boot it can already wait for one, and then it ignores a stop for up to 15 s.
+systemctl --user kill -s KILL t3os-panel
+systemctl --user stop t3os-panel
+systemctl --user restart t3os-display t3os-wm
+up manager
+systemctl --user restart t3os-panel
+up xdotool search --onlyvisible --class tint2
+# The name by which agentpc finds out that the desktop is up.
+printf xfce4-session > "/proc/$$/comm"
+# The desktop ends with this script, so not when somebody's `pkill sleep` ends the sleep.
+trap 'kill $!; exit' TERM HUP
+while :; do
+    sleep infinity &
+    wait $!
+done
+EOF
+    chmod 755 /usr/local/bin/agentpc-t3os-session
+    cat > /usr/share/xsessions/agentpc-t3os.desktop <<'EOF'
+[Desktop Entry]
+Type=Application
+Name=t3os
+Exec=/usr/local/bin/agentpc-t3os-session
+EOF
+    cat > /etc/lightdm/lightdm.conf.d/60-agentpc-t3os.conf <<'EOF'
+[Seat:*]
+autologin-session=agentpc-t3os
+user-session=agentpc-t3os
+display-setup-script=ln -sfn X0 /tmp/.X11-unix/X99
+EOF
+    # Start it, with the rest of the user's services, as at a boot.
+    systemctl stop lightdm.service
+    systemctl restart "user@$(id -u agent).service"
+    systemctl start lightdm.service
+    i=0
+    until as_agent env DISPLAY=:99 sh -c 'xprop -root _NET_SUPPORTING_WM_CHECK | grep "#" &&
+        xdotool search --onlyvisible --class tint2 && pgrep -x X0tigervnc' >/dev/null 2>&1; do
+        i=$((i + 1))
+        [ "$i" -le 60 ] || { echo "t3os: its main screen did not start" >&2; exit 1; }
+        sleep 1
+    done
+
     systemctl unmask --runtime apt-daily.timer apt-daily-upgrade.timer apt-daily.service \
         apt-daily-upgrade.service >/dev/null 2>&1
     apt-get clean
@@ -208,7 +286,7 @@ runuser -u agent -- sh -c 'cd /home/agent && umask 077 && rm -rf .claude/backups
     jq "del(.userID, .machineID)" .claude.json > .claude.json.new && mv .claude.json.new .claude.json'
 
 # VMs resume from what runs now, so the agent screens must be up (their socket's file can be from
-# the last boot). They wait up to 30 s for a GPU.
+# the last boot).
 i=0
 until runuser -u agent -- t3os-space list >/dev/null 2>&1; do
     i=$((i + 1))

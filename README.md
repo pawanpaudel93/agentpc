@@ -910,9 +910,11 @@ and agentpc is not affiliated with it. It needs an agentpc newer than 0.2.1.
   address.
 - **Tailscale** is off for the same reason: `sudo systemctl enable --now tailscaled`, then
   `sudo tailscale up --operator=$USER`.
-- **Agent screens** are X displays of their own (`:99` and `:101` up), apart from the desktop in
-  agentpc's viewer. Their VNC password is `agent`. After a start that doesn't resume a saved VM (without KVM,
-  any) they take about 30 s, as t3os first looks for a GPU.
+- **The desktop** in agentpc's viewer, its screenshots and its desktop tools is t3os's main screen, with
+  its own background and bar, 1440x900. Click **t3os** in the bar, or press Super+A, to watch an agent's
+  screen or to open a browser or a terminal. Images built with agentpc 0.2.3 or older show
+  Ubuntu's XFCE desktop instead: build the image again to get this.
+- **Agent screens** are X displays of their own (`:101` up). Their VNC password is `agent`.
 - A VM gets 8 GB of memory, 4 CPUs and a 64 GB disk, which is what t3os asks for in a VM.
 - **A new t3os release** needs a new image, not a new agentpc: delete the VMs of the old one and
   run `agentpc image build t3os`, which always takes the newest release (a published image has
@@ -977,7 +979,7 @@ to arm64 as it runs; the kernel and desktop stay native. Run the program directl
 
 ### Hardware limits
 
-Guests have a fixed 1280x800 display, no audio device, and a 2D-only virtio GPU (no 3D/GPU
+Guests have a fixed 1280x800 display (t3os 1440x900), no audio device, and a 2D-only virtio GPU (no 3D/GPU
 acceleration; WebGL is software-rendered or unavailable). macOS VMs draw with Apple's
 paravirtual GPU instead.
 
