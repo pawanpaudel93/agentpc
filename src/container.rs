@@ -298,10 +298,13 @@ exec Xvnc "$@" -geometry 1280x800 -depth 24 -dpi 96 -AlwaysShared -AcceptSetDesk
     ];
 
     /// What only makes sense on a computer of its own.
-    pub const MASKED: [&str; 3] = [
+    pub const MASKED: [&str; 4] = [
         "systemd-remount-fs.service",
         "sys-kernel-debug.mount",
         "sys-kernel-tracing.mount",
+        // t3os turns it on. chrony doesn't run in a container, but this waits for it: for 3 minutes
+        // at each start, as do the timers, and then the system counts as degraded.
+        "chrony-wait.service",
     ];
 
     /// LightDM tells PAM which of the screen's terminals a session is on, as if there were any.
