@@ -98,8 +98,8 @@ that refuses non-x86_64 (uname -m) runs unmodified under the x86 bash: sudo FEXB
 for a paste block (curl ... | sudo bash -s), start FEXBash and paste it there.
 list_vms shows x86_tso: hardware (fast; needs macOS 15+) or emulated.
 A t3os guest (os \"t3os\") is Ubuntu 26.04 with T3 Code, Claude Code, Codex and a private screen
-per agent. Its desktop is t3os's main screen, 1440x900. T3 Code isn't started: t3 up --lan --yes,
-then forward_port 3773 and t3 pair.
+per agent. Its desktop is t3os's main screen, 1440x900 (in an older image XFCE, 1280x800). T3 Code
+isn't started: t3 up --lan --yes, then forward_port 3773 and t3 pair.
 An Arch Linux ARM guest (os \"arch\") works like Ubuntu (XFCE, bash, the same desktop tools), but
 packages come from pacman (sudo pacman -Syu --noconfirm <pkg>: Arch doesn't support partial
 upgrades, and an image's package lists age; the first -Syu may upgrade everything, so give

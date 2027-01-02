@@ -1384,7 +1384,11 @@ def t3os_tools(m, vm, r):
             "bar() { DISPLAY=$1 xdotool search --onlyvisible --class tint2; }; set -e; b=$(bar :0); "
             "test -n \"$b\"; test \"$b\" = \"$(bar :99)\"; xdpyinfo -display :99 | grep ' 1440x900 '; "
             "test \"$(xdotool getwindowfocus getwindowname)\" != tint2; "
-            "pgrep -x openbox; for i in $(seq 20); do ss -ltnH | grep '127.0.0.1:5999 ' && exit; sleep 1; done; exit 1",
+            "pgrep -x openbox; test -s ~/.config/t3os/vncpasswd; for i in $(seq 20); do ss -ltnH | grep '127.0.0.1:5999 ' && exit; sleep 1; done; exit 1",
+        "an agent doesn't get the main screen from T3 Code's service, nor from a shell on it":
+            "set -e; test \"$(systemctl --user show-environment | grep -cE '^(DISPLAY|XAUTHORITY)=')\" = 0; for d in :0 :99; do "
+            "test -z \"$(DISPLAY=$d CLAUDE_CODE_SESSION_ID=smoke BASH_ENV=/usr/local/lib/t3os/agent-shell.sh "
+            "bash -c 'echo $DISPLAY')\"; done",
         "T3 Code, Tailscale, Codex and Claude Code have no identity yet":
             "set -e; test \"$(ls -A ~/.t3/userdata)\" = settings.json; test ! -e ~/.codex/installation_id; "
             "test -z \"$(sudo ls -A /var/lib/tailscale)\"; jq -e '(.userID // .machineID) == null' ~/.claude.json",

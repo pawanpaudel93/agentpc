@@ -70,6 +70,8 @@ if [ ! -e "$stamp" ]; then
 - T3 Code is installed but not running. To start it: `t3 up --lan --yes`, then `t3 pair`. To join a tailnet: `sudo systemctl enable --now tailscaled`, then `sudo tailscale up --operator=$USER`.
 - The main screen, `:99`, is what the user sees in agentpc's viewer. Here `:0` is another name for it. The VNC password of the screens is `agent`.
 EOF
+    # Here `:0` is the main screen too, so t3os must also give an agent that inherits it a private one.
+    sed -i '1a [[ ${DISPLAY:-} != :0 ]] || DISPLAY=:99' "$src/stick/root/usr/local/lib/t3os/agent-shell.sh"
 
     # Step 1, build.sh, on the user's computer: the files and settings for the stick. It then puts
     # them into Ubuntu's ISO, for which this `xorriso` does nothing.
@@ -198,6 +200,8 @@ up() {
     until "$@" >/dev/null 2>&1 || [ "$((i += 1))" -gt 100 ]; do sleep 0.1; done
 }
 manager() { xprop -root _NET_SUPPORTING_WM_CHECK | grep '#'; }
+# At a boot it can already wait for one, and then it ignores a stop for up to 15 s.
+systemctl --user kill -s KILL t3os-panel
 systemctl --user stop t3os-panel
 systemctl --user restart t3os-display t3os-wm
 up manager
@@ -205,9 +209,12 @@ systemctl --user restart t3os-panel
 up xdotool search --onlyvisible --class tint2
 # The name by which agentpc finds out that the desktop is up.
 printf xfce4-session > "/proc/$$/comm"
-sleep infinity &
-trap 'kill $!' TERM HUP
-wait
+# The desktop ends with this script, so not when somebody's `pkill sleep` ends the sleep.
+trap 'kill $!; exit' TERM HUP
+while :; do
+    sleep infinity &
+    wait $!
+done
 EOF
     chmod 755 /usr/local/bin/agentpc-t3os-session
     cat > /usr/share/xsessions/agentpc-t3os.desktop <<'EOF'
@@ -227,7 +234,8 @@ EOF
     systemctl restart "user@$(id -u agent).service"
     systemctl start lightdm.service
     i=0
-    until as_agent env DISPLAY=:99 xprop -root _NET_SUPPORTING_WM_CHECK 2>/dev/null | grep -q '#'; do
+    until as_agent env DISPLAY=:99 sh -c 'xprop -root _NET_SUPPORTING_WM_CHECK | grep "#" &&
+        xdotool search --onlyvisible --class tint2 && ss -ltnH | grep "127.0.0.1:5999 "' >/dev/null 2>&1; do
         i=$((i + 1))
         [ "$i" -le 60 ] || { echo "t3os: its main screen did not start" >&2; exit 1; }
         sleep 1
